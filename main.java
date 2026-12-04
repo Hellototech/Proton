@@ -47,7 +47,7 @@ public class main {
      *  VERSIONING & BRAND IDENTITY (Single Source of Truth)
      * ============================================================ */
     static final String APP_NAME            = "PROTON AI";
-    static final String APP_VERSION         = "v0.1.1"; // <-- Change version here
+    static final String APP_VERSION         = "v1.1.1"; // <-- Change version here
     static final String APP_COMPANY         = "Dev365";
     static final String APP_COPYRIGHT_SHORT = "\u00A9 2026 " + APP_COMPANY;
     static final String APP_COPYRIGHT       = APP_COPYRIGHT_SHORT + ". All rights reserved.";
@@ -809,7 +809,7 @@ class SetupWindow extends JFrame {
 
         openrouterCard = new KeyCard(
                 "OpenRouter (Optional)",
-                "Nemotron 3.5 Super VL \u00B7 Fish Audio TTS",
+                "Nemotron Ultra & 3.5 VL \u00B7 Fish S3 TTS",
                 "sk-or-...",
                 "Get free key at openrouter.ai/keys \u2192",
                 OPENROUTER_KEY_URL,
@@ -6520,8 +6520,10 @@ class ProtonIDE extends JFrame {
     static final Color OK  = new Color(0x34D399);
     static final Color ERR = new Color(0xFB7185);
 
+    private static final Color WARN = new Color(0xFBBF24);
+
     private static final Set<String> COMPILED_EXTS = new HashSet<>(Arrays.asList(
-            "java", "c", "cpp", "cc", "cs", "go", "rs", "kt", "ts"));
+            "java", "c", "cpp", "cc", "cs", "go", "rs", "kt"));
 
     static final String MONO;
     static {
@@ -6537,18 +6539,53 @@ class ProtonIDE extends JFrame {
         MONO = pick;
     }
 
+    /** Per-tab document, undo history, dirty state, and diff metadata. */
+    static final class IdeTab {
+        String filename;
+        String language;
+        File diskFile;
+        final javax.swing.text.DefaultStyledDocument doc;
+        final javax.swing.undo.UndoManager undo = new javax.swing.undo.UndoManager();
+        boolean dirty = false;
+        int caretPos = 0;
+        boolean diffMode = false;
+        boolean compiledOk = false;
+        String cleanCode = "";
+        String lastErrorOutput = "";
+        final Set<Integer> addRows = new HashSet<>();
+        final Set<Integer> delRows = new HashSet<>();
+        final List<Character> rowKinds = new ArrayList<>();
+
+        IdeTab(String filename, String language, File diskFile) {
+            this.filename = (filename == null || filename.isEmpty()) ? "untitled.txt" : filename;
+            this.language = (language == null || language.isEmpty()) ? "text" : language;
+            this.diskFile = diskFile;
+            this.doc = new javax.swing.text.DefaultStyledDocument();
+            this.undo.setLimit(250);
+        }
+    }
+
+    private final List<IdeTab> tabs = new ArrayList<>();
+    private IdeTab activeTab;
+    private int untitledSeq = 1;
+    private int editorFontSize = 13;
+
     private final CodePane code = new CodePane();
     private final LineNumberGutter gutter = new LineNumberGutter();
     private final JScrollPane scroll;
+    private final JLayeredPane editorLayered;
+    private final FindBar findBar = new FindBar();
+    private final TabBar tabBar = new TabBar();
     private final JTextPane consolePane = new JTextPane();
     private final JScrollPane consoleScroll;
     private final JTextField stdinField = new StdinField();
 
-    private final FileTabPill fileTab = new FileTabPill("Main.java");
-    private final LangPill langPill = new LangPill("JAVA");
+    private final LangPill langPill = new LangPill("TEXT");
     private final StatusPill statusPill = new StatusPill("READY", new Color(0x94A3B8));
-    private final JLabel footerMetaLbl = new JLabel("1 line \u00B7 JAVA \u00B7 UTF-8");
+    private final JLabel footerMetaLbl = new JLabel("1 line \u00B7 TEXT \u00B7 13px \u00B7 UTF-8");
 
+    private final IdePill openBtn;
+    private final IdePill saveBtn;
     private final IdePill copyBtn;
     private final IdePill saveAsBtn;
     private final IdePill compileBtn;
@@ -6559,6 +6596,8 @@ class ProtonIDE extends JFrame {
     private final CloseCircleBtn closeBtn;
     private final JPanel toolsRight;
 
+    private final JSplitPane split;
+    private volatile boolean splitDividerInit = false;
     private javax.swing.Timer reveal;
     private javax.swing.Timer highlightTimer;
     private javax.swing.Timer copyTimer;
@@ -6569,8 +6608,8 @@ class ProtonIDE extends JFrame {
     private volatile boolean updatingDoc = false;
     private volatile boolean diffMode = false;
     private volatile String fullCode = "";
-    private volatile String activeFileName = "Main.java";
-    private volatile String activeLang = "java";
+    private volatile String activeFileName = "untitled.txt";
+    private volatile String activeLang = "text";
     private volatile File activeFile;
     private volatile String lastErrorOutput = "";
     private volatile Process activeProc;
@@ -6584,8 +6623,14 @@ class ProtonIDE extends JFrame {
         setUndecorated(true);
         setDefaultCloseOperation(JFrame.HIDE_ON_CLOSE);
         try { setBackground(new Color(0, 0, 0, 0)); } catch (Throwable ignored) { setBackground(WIN_BG); }
-        setSize(780, 560);
-        setMinimumSize(new Dimension(640, 440));
+        Rectangle sb = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
+        int defW = Math.max(1180, (int) Math.round(sb.width * 0.82));
+        int defH = Math.max(760, (int) Math.round(sb.height * 0.82));
+        if (sb.width > 0) defW = Math.min(defW, Math.max(680, sb.width - 16));
+        if (sb.height > 0) defH = Math.min(defH, Math.max(460, sb.height - 16));
+        setSize(defW, defH);
+        setMinimumSize(new Dimension(680, 460));
+        position();
         try { setIconImages(BrandLogo.getWindowIcons()); } catch (Throwable ignored) {}
         setFocusableWindowState(true);
         setAutoRequestFocus(true);
@@ -6618,7 +6663,7 @@ class ProtonIDE extends JFrame {
         };
         root.setOpaque(false);
 
-        // ---- Top 48px Draggable Obsidian Header Bar ----
+        // ---- Top 48px Draggable Obsidian Header Bar + 34px Tab Strip ----
         JPanel head = new JPanel(new BorderLayout(8, 0)) {
             @Override protected void paintComponent(Graphics g) {
                 Graphics2D g2 = (Graphics2D) g.create();
@@ -6647,13 +6692,15 @@ class ProtonIDE extends JFrame {
             }
         };
         left.add(logoIcon);
-        left.add(fileTab);
         left.add(langPill);
 
-        toolsRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        toolsRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
         toolsRight.setOpaque(false);
 
+        openBtn = new IdePill("Open", IdePill.GLASS);
+        saveBtn = new IdePill("Save", IdePill.GLASS);
         copyBtn = new IdePill("Copy", IdePill.GLASS);
+        copyBtn.setCustomIcon(CLIP_ICON);
         saveAsBtn = new IdePill("Save As", IdePill.GLASS);
         compileBtn = new IdePill("Compile", IdePill.CYAN);
         runBtn = new IdePill("Run", IdePill.PRIMARY);
@@ -6662,6 +6709,8 @@ class ProtonIDE extends JFrame {
         acceptDiffBtn.setVisible(false);
         closeBtn = new CloseCircleBtn();
 
+        openBtn.addActionListener(e -> openFileAction());
+        saveBtn.addActionListener(e -> saveAction());
         copyBtn.addActionListener(e -> copyAction());
         saveAsBtn.addActionListener(e -> saveAsAction());
         compileBtn.addActionListener(e -> compileAction());
@@ -6679,8 +6728,10 @@ class ProtonIDE extends JFrame {
             }
         };
 
-        toolsRight.add(copyBtn);
+        toolsRight.add(openBtn);
+        toolsRight.add(saveBtn);
         toolsRight.add(saveAsBtn);
+        toolsRight.add(copyBtn);
         toolsRight.add(divider);
         toolsRight.add(compileBtn);
         toolsRight.add(runBtn);
@@ -6712,29 +6763,28 @@ class ProtonIDE extends JFrame {
         head.addMouseMotionListener(dragger);
         left.addMouseListener(dragger);
         left.addMouseMotionListener(dragger);
-        fileTab.addMouseListener(dragger);
-        fileTab.addMouseMotionListener(dragger);
+        langPill.addMouseListener(dragger);
+        langPill.addMouseMotionListener(dragger);
         logoIcon.addMouseListener(dragger);
         logoIcon.addMouseMotionListener(dragger);
 
-        // ---- Code Editor Area + Syntax Highlighting + Dark Scrollbars ----
+        JPanel northStack = new JPanel(new BorderLayout());
+        northStack.setOpaque(false);
+        northStack.add(head, BorderLayout.NORTH);
+        northStack.add(tabBar, BorderLayout.SOUTH);
+
+        // ---- Code Editor Area + Syntax Highlighting + Dark Scrollbars + Find Bar ----
         code.setEditable(true);
         code.setOpaque(false);
         code.setBackground(ED_BG);
         code.setForeground(TEXT);
-        code.setFont(new Font(MONO, Font.PLAIN, 13));
+        code.setFont(new Font(MONO, Font.PLAIN, editorFontSize));
         code.setBorder(new EmptyBorder(12, 12, 12, 12));
         code.setCaretColor(ACCENT);
         code.setSelectionColor(new Color(0x283A63));
         code.setSelectedTextColor(TEXT);
-        applyLineSpacing();
 
         code.addCaretListener(e -> code.repaint());
-        code.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
-            public void insertUpdate(javax.swing.event.DocumentEvent e) { onDocChange(); }
-            public void removeUpdate(javax.swing.event.DocumentEvent e) { onDocChange(); }
-            public void changedUpdate(javax.swing.event.DocumentEvent e) { }
-        });
         code.addKeyListener(new KeyAdapter() {
             @Override public void keyPressed(KeyEvent e) {
                 if (diffMode && e.getKeyChar() != KeyEvent.CHAR_UNDEFINED
@@ -6743,7 +6793,6 @@ class ProtonIDE extends JFrame {
                 }
             }
         });
-
         highlightTimer = new javax.swing.Timer(90, e -> rehighlightAsync());
         highlightTimer.setRepeats(false);
 
@@ -6752,6 +6801,60 @@ class ProtonIDE extends JFrame {
         scroll.setRowHeaderView(gutter);
         scroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED);
         scroll.setVerticalScrollBarPolicy(ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED);
+
+        code.addMouseWheelListener(e -> {
+            if ((e.getModifiersEx() & InputEvent.CTRL_DOWN_MASK) != 0) {
+                e.consume();
+                zoomFont(e.getWheelRotation() < 0 ? 1 : -1);
+                return;
+            }
+            if (e.isShiftDown()) {
+                JScrollBar hsb = scroll.getHorizontalScrollBar();
+                if (hsb != null && hsb.isVisible()) {
+                    int dir = e.getWheelRotation() >= 0 ? 1 : -1;
+                    int inc = Math.max(18, hsb.getUnitIncrement(dir));
+                    int delta = (e.getScrollType() == MouseWheelEvent.WHEEL_BLOCK_SCROLL)
+                            ? e.getWheelRotation() * Math.max(inc * 3, hsb.getBlockIncrement(dir))
+                            : e.getUnitsToScroll() * inc;
+                    if (delta == 0 && e.getPreciseWheelRotation() != 0.0) {
+                        delta = (int) Math.round(e.getPreciseWheelRotation() * inc * 3.0);
+                    }
+                    int maxVal = Math.max(hsb.getMinimum(), hsb.getMaximum() - hsb.getVisibleAmount());
+                    hsb.setValue(Math.max(hsb.getMinimum(), Math.min(maxVal, hsb.getValue() + delta)));
+                    e.consume();
+                }
+                return;
+            }
+            JScrollBar vsb = scroll.getVerticalScrollBar();
+            if (vsb != null) {
+                int dir = e.getWheelRotation() >= 0 ? 1 : -1;
+                int inc = Math.max(18, vsb.getUnitIncrement(dir));
+                int delta = (e.getScrollType() == MouseWheelEvent.WHEEL_BLOCK_SCROLL)
+                        ? e.getWheelRotation() * Math.max(inc * 3, vsb.getBlockIncrement(dir))
+                        : e.getUnitsToScroll() * inc;
+                if (delta == 0 && e.getPreciseWheelRotation() != 0.0) {
+                    delta = (int) Math.round(e.getPreciseWheelRotation() * inc * 3.0);
+                }
+                int maxVal = Math.max(vsb.getMinimum(), vsb.getMaximum() - vsb.getVisibleAmount());
+                vsb.setValue(Math.max(vsb.getMinimum(), Math.min(maxVal, vsb.getValue() + delta)));
+                e.consume();
+            }
+        });
+
+        findBar.setVisible(false);
+        editorLayered = new JLayeredPane() {
+            @Override public void doLayout() {
+                int w = getWidth(), h = getHeight();
+                scroll.setBounds(0, 0, w, h);
+                int fw = Math.min(326, Math.max(220, w - 28));
+                int fx = Math.max(10, w - fw - 18);
+                findBar.setBounds(fx, 10, fw, 36);
+            }
+        };
+        editorLayered.setOpaque(true);
+        editorLayered.setBackground(ED_BG);
+        editorLayered.add(scroll, JLayeredPane.DEFAULT_LAYER);
+        editorLayered.add(findBar, JLayeredPane.PALETTE_LAYER);
 
         // ---- Output Console Panel (~156px) ----
         JPanel consolePanel = new JPanel(new BorderLayout());
@@ -6822,10 +6925,10 @@ class ProtonIDE extends JFrame {
         consolePanel.add(stdinWrap, BorderLayout.SOUTH);
 
         // ---- Resizable Split Between Editor and Output Console ----
-        JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, scroll, consolePanel);
+        split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, editorLayered, consolePanel);
         split.setBorder(BorderFactory.createEmptyBorder());
         split.setOpaque(false);
-        split.setResizeWeight(0.74);
+        split.setResizeWeight(0.72);
         split.setDividerSize(4);
         split.setContinuousLayout(true);
         split.setUI(new javax.swing.plaf.basic.BasicSplitPaneUI() {
@@ -6921,12 +7024,227 @@ class ProtonIDE extends JFrame {
         statusFooter.add(footerMetaLbl, BorderLayout.WEST);
         statusFooter.add(footerRight, BorderLayout.EAST);
 
-        root.add(head, BorderLayout.NORTH);
+        root.add(northStack, BorderLayout.NORTH);
         root.add(split, BorderLayout.CENTER);
         root.add(statusFooter, BorderLayout.SOUTH);
         setContentPane(root);
+        SwingUtilities.invokeLater(() -> {
+            if (split.getHeight() > 0) {
+                split.setDividerLocation(0.72);
+                splitDividerInit = true;
+            }
+        });
 
+        initShortcuts(root);
+        IdeTab initial = createTab("Main.java", "java", null);
+        tabs.add(initial);
+        switchToTab(initial);
+        tabBar.rebuild();
+    }
+
+    private void initShortcuts(JComponent root) {
+        int mask = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_O, mask), "ide-open", this::openFileAction);
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_S, mask), "ide-save", this::saveAction);
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_S, mask | InputEvent.SHIFT_DOWN_MASK), "ide-save-as", this::saveAsAction);
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_N, mask), "ide-new", this::newBlankTabAction);
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_W, mask), "ide-close-tab", this::closeActiveTabAction);
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_F, mask), "ide-find", () -> findBar.openWithSelection());
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_EQUALS, mask), "ide-zoom-in-eq", () -> zoomFont(1));
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_EQUALS, mask | InputEvent.SHIFT_DOWN_MASK), "ide-zoom-in-plus", () -> zoomFont(1));
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_ADD, mask), "ide-zoom-in-pad", () -> zoomFont(1));
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_MINUS, mask), "ide-zoom-out", () -> zoomFont(-1));
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_SUBTRACT, mask), "ide-zoom-out-pad", () -> zoomFont(-1));
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_0, mask), "ide-zoom-reset", () -> zoomFont(0));
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_NUMPAD0, mask), "ide-zoom-reset-pad", () -> zoomFont(0));
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "ide-esc", () -> {
+            if (findBar.isVisible()) findBar.closeBar();
+        });
+        bindKey(code, JComponent.WHEN_FOCUSED, KeyStroke.getKeyStroke(KeyEvent.VK_Z, mask), "ide-undo", this::undoAction);
+        bindKey(code, JComponent.WHEN_FOCUSED, KeyStroke.getKeyStroke(KeyEvent.VK_Y, mask), "ide-redo", this::redoAction);
+        bindKey(code, JComponent.WHEN_FOCUSED, KeyStroke.getKeyStroke(KeyEvent.VK_Z, mask | InputEvent.SHIFT_DOWN_MASK), "ide-redo-shift", this::redoAction);
+    }
+
+    private static void bindKey(JComponent comp, int cond, KeyStroke ks, String name, Runnable r) {
+        comp.getInputMap(cond).put(ks, name);
+        comp.getActionMap().put(name, new AbstractAction() {
+            @Override public void actionPerformed(ActionEvent e) { r.run(); }
+        });
+    }
+
+    private IdeTab createTab(String filename, String lang, File diskFile) {
+        final IdeTab tab = new IdeTab(filename, lang, diskFile);
+        tab.doc.addDocumentListener(new javax.swing.event.DocumentListener() {
+            public void insertUpdate(javax.swing.event.DocumentEvent e) { if (tab == activeTab) onDocChange(); else tab.dirty = true; }
+            public void removeUpdate(javax.swing.event.DocumentEvent e) { if (tab == activeTab) onDocChange(); else tab.dirty = true; }
+            public void changedUpdate(javax.swing.event.DocumentEvent e) { }
+        });
+        tab.doc.addUndoableEditListener(e -> {
+            if (updatingDoc || e.getEdit() == null || !e.getEdit().isSignificant()) return;
+            if (e.getEdit() instanceof javax.swing.text.AbstractDocument.DefaultDocumentEvent
+                    && ((javax.swing.text.AbstractDocument.DefaultDocumentEvent) e.getEdit()).getType()
+                       == javax.swing.event.DocumentEvent.EventType.CHANGE) {
+                return;
+            }
+            tab.undo.addEdit(e.getEdit());
+        });
+        return tab;
+    }
+
+    private void switchToTab(IdeTab tab) {
+        if (tab == null) return;
+        if (activeTab != null) {
+            activeTab.caretPos = code.getCaretPosition();
+            if (!activeTab.diffMode && reveal == null) activeTab.cleanCode = getEditorText();
+            activeTab.addRows.clear(); activeTab.addRows.addAll(code.addRows);
+            activeTab.delRows.clear(); activeTab.delRows.addAll(code.delRows);
+            activeTab.rowKinds.clear(); activeTab.rowKinds.addAll(code.rowKinds);
+        }
+        activeTab = tab;
+        activeFileName = tab.filename;
+        activeLang = tab.language;
+        activeFile = tab.diskFile;
+        diffMode = tab.diffMode;
+        compiledOk = tab.compiledOk;
+        fullCode = tab.cleanCode;
+        lastErrorOutput = tab.lastErrorOutput;
+
+        updatingDoc = true;
+        try {
+            code.setStyledDocument(tab.doc);
+            code.setFont(new Font(MONO, Font.PLAIN, editorFontSize));
+        } finally {
+            updatingDoc = false;
+        }
+        code.addRows.clear(); code.addRows.addAll(tab.addRows);
+        code.delRows.clear(); code.delRows.addAll(tab.delRows);
+        code.rowKinds.clear(); code.rowKinds.addAll(tab.rowKinds);
+        applyLineSpacing();
+        try {
+            code.setCaretPosition(Math.max(0, Math.min(tab.caretPos, tab.doc.getLength())));
+        } catch (Throwable ignored) {}
+        acceptDiffBtn.setVisible(tab.diffMode);
         updateHeaderState();
+        tabBar.rebuild();
+        gutter.revalidate();
+        gutter.repaint();
+        code.repaint();
+        if (findBar.isVisible()) findBar.refreshHighlights();
+    }
+
+    private IdeTab findTabByFile(File f) {
+        if (f == null) return null;
+        String targetPath;
+        try { targetPath = f.getCanonicalPath(); } catch (Throwable t) { targetPath = f.getAbsolutePath(); }
+        for (IdeTab t : tabs) {
+            if (t.diskFile == null) continue;
+            try { if (t.diskFile.getCanonicalPath().equalsIgnoreCase(targetPath)) return t; }
+            catch (Throwable ignored) { if (t.diskFile.getAbsolutePath().equalsIgnoreCase(targetPath)) return t; }
+        }
+        return null;
+    }
+
+    private IdeTab findTabByName(String name) {
+        if (name == null) return null;
+        for (IdeTab t : tabs) {
+            if (name.equalsIgnoreCase(t.filename)) return t;
+        }
+        return null;
+    }
+
+    IdeTab newBlankTabAction() {
+        String name = "untitled-" + (++untitledSeq) + ".txt";
+        IdeTab tab = createTab(name, "text", null);
+        tabs.add(tab);
+        switchToTab(tab);
+        status("NEW TAB", MUTED);
+        return tab;
+    }
+
+    void closeTab(IdeTab tab) {
+        if (tab == null) return;
+        int idx = tabs.indexOf(tab);
+        if (idx < 0) return;
+        if (tabs.size() == 1) {
+            tab.filename = "untitled.txt";
+            tab.language = "text";
+            tab.diskFile = null;
+            tab.dirty = false;
+            tab.diffMode = false;
+            tab.compiledOk = false;
+            tab.cleanCode = "";
+            tab.lastErrorOutput = "";
+            tab.undo.discardAllEdits();
+            clearDoc();
+            switchToTab(tab);
+            status("READY", new Color(0x94A3B8));
+            return;
+        }
+        tabs.remove(idx);
+        if (tab == activeTab) {
+            switchToTab(tabs.get(Math.min(idx, tabs.size() - 1)));
+        } else {
+            tabBar.rebuild();
+        }
+    }
+
+    private void closeActiveTabAction() {
+        closeTab(activeTab);
+    }
+
+    private void undoAction() {
+        if (diffMode || activeTab == null || !activeTab.undo.canUndo()) return;
+        try {
+            activeTab.undo.undo();
+            syncAfterUndoRedo();
+        } catch (Throwable ignored) {}
+    }
+
+    private void redoAction() {
+        if (diffMode || activeTab == null || !activeTab.undo.canRedo()) return;
+        try {
+            activeTab.undo.redo();
+            syncAfterUndoRedo();
+        } catch (Throwable ignored) {}
+    }
+
+    private void syncAfterUndoRedo() {
+        fullCode = getEditorText();
+        if (activeTab != null) {
+            activeTab.cleanCode = fullCode;
+            activeTab.dirty = true;
+            activeTab.compiledOk = false;
+        }
+        compiledOk = false;
+        applyLineSpacing();
+        if (highlightTimer != null) highlightTimer.restart();
+        gutter.revalidate();
+        gutter.repaint();
+        tabBar.repaint();
+        updateFooterMeta();
+        if (findBar.isVisible()) findBar.refreshHighlights();
+    }
+
+    void zoomFont(int delta) {
+        int next = delta == 0 ? 13 : Math.max(10, Math.min(24, editorFontSize + delta));
+        if (next == editorFontSize && delta != 0) return;
+        editorFontSize = next;
+        code.setFont(new Font(MONO, Font.PLAIN, editorFontSize));
+        updatingDoc = true;
+        try {
+            SimpleAttributeSet fa = new SimpleAttributeSet();
+            StyleConstants.setFontFamily(fa, MONO);
+            StyleConstants.setFontSize(fa, editorFontSize);
+            code.getStyledDocument().setCharacterAttributes(0, code.getDocument().getLength(), fa, false);
+        } catch (Throwable ignored) {
+        } finally {
+            updatingDoc = false;
+        }
+        applyLineSpacing();
+        applySyntaxHighlighting(getEditorText(), activeLang);
+        gutter.revalidate();
+        gutter.repaint();
+        updateFooterMeta();
     }
 
     private static void styleDarkScrollPane(JScrollPane sp, Color viewBg, Color cornerBg) {
@@ -6988,11 +7306,16 @@ class ProtonIDE extends JFrame {
 
     void setWorkspaceFile(File f) {
         this.activeFile = f;
+        if (activeTab != null) activeTab.diskFile = f;
         if (f != null) {
             this.activeFileName = f.getName();
             String l = Brain.langForName(f.getName());
             if (!l.isEmpty()) this.activeLang = l;
-            edt(() -> updateHeaderState());
+            if (activeTab != null) {
+                activeTab.filename = activeFileName;
+                activeTab.language = activeLang;
+            }
+            edt(() -> { updateHeaderState(); tabBar.rebuild(); });
         }
     }
 
@@ -7000,45 +7323,175 @@ class ProtonIDE extends JFrame {
     String getFileName() { return activeFileName; }
     String getLang() { return activeLang; }
     String getLastErrorOutput() { return lastErrorOutput; }
-    void clearErrorOutput() { lastErrorOutput = ""; }
+    void clearErrorOutput() { lastErrorOutput = ""; if (activeTab != null) activeTab.lastErrorOutput = ""; }
     boolean isCompileVisibleForTest() { return compileBtn.isVisible(); }
+    int getTabCountForTest() { return tabs.size(); }
+    int getFontSizeForTest() { return editorFontSize; }
 
     void begin(String file, String lang, boolean keepCode) {
         edt(() -> {
-            if (file != null && !file.isEmpty()) {
-                activeFileName = file;
-                activeFile = new File(Brain.workspaceDir(), file);
+            File targetDisk = (file != null && !file.isEmpty()) ? new File(Brain.workspaceDir(), file) : null;
+            IdeTab match = findTabByFile(targetDisk);
+            if (match == null && file != null && !file.isEmpty()) match = findTabByName(file);
+            if (match != null && match != activeTab) switchToTab(match);
+
+            if (activeTab == null) {
+                IdeTab created = createTab(file, lang, targetDisk);
+                tabs.add(created);
+                switchToTab(created);
+            } else {
+                if (file != null && !file.isEmpty()) {
+                    activeFileName = file;
+                    activeFile = targetDisk;
+                    activeTab.filename = file;
+                    activeTab.diskFile = targetDisk;
+                }
+                if (lang != null && !lang.isEmpty()) {
+                    activeLang = lang;
+                    activeTab.language = lang;
+                }
             }
-            if (lang != null && !lang.isEmpty()) activeLang = lang;
             if (!keepCode) {
                 stopReveal();
                 diffMode = false;
+                activeTab.diffMode = false;
                 acceptDiffBtn.setVisible(false);
                 toolsRight.revalidate();
                 toolsRight.repaint();
                 code.rowKinds.clear();
+                activeTab.rowKinds.clear();
+                activeTab.undo.discardAllEdits();
                 clearDoc();
                 fullCode = "";
+                activeTab.cleanCode = "";
                 compiledOk = false;
+                activeTab.compiledOk = false;
+                activeTab.dirty = false;
                 lastErrorOutput = "";
+                activeTab.lastErrorOutput = "";
             }
             updateHeaderState();
+            tabBar.rebuild();
             status("THINKING", ACCENT);
             showWindow();
         });
+    }
+
+    void openProjectFiles(List<Brain.CodeFile> files, List<File> savedFiles, int primaryIdx) {
+        if (files == null || files.isEmpty()) return;
+        edt(() -> {
+            stopReveal();
+            if (tabs.size() == 1 && tabs.get(0).diskFile == null && !tabs.get(0).dirty
+                    && tabs.get(0).cleanCode.isEmpty() && tabs.get(0).doc.getLength() == 0) {
+                tabs.clear();
+                activeTab = null;
+            }
+            IdeTab primaryTab = null;
+            for (int i = 0; i < files.size(); i++) {
+                Brain.CodeFile cf = files.get(i);
+                File sf = (savedFiles != null && i < savedFiles.size()) ? savedFiles.get(i) : new File(Brain.workspaceDir(), cf.name);
+                IdeTab t = findTabByFile(sf);
+                if (t == null) t = findTabByName(cf.name);
+                if (t == null) {
+                    t = createTab(cf.name, cf.lang, sf);
+                    tabs.add(t);
+                } else {
+                    t.filename = cf.name;
+                    t.language = cf.lang;
+                    t.diskFile = sf;
+                }
+                loadCodeIntoTab(t, cf.code);
+                if (i == primaryIdx || primaryTab == null) primaryTab = t;
+            }
+            switchToTab(primaryTab);
+            status("SAVED " + files.size() + " FILES", OK);
+            showWindow();
+        });
+    }
+
+    private void loadCodeIntoTab(IdeTab tab, String text) {
+        String clean = norm(text);
+        tab.diffMode = false;
+        tab.cleanCode = clean;
+        tab.dirty = false;
+        tab.compiledOk = false;
+        tab.addRows.clear();
+        tab.delRows.clear();
+        tab.rowKinds.clear();
+        tab.undo.discardAllEdits();
+        updatingDoc = true;
+        try {
+            tab.doc.remove(0, tab.doc.getLength());
+            tab.doc.insertString(0, clean, defaultEditorAttrs());
+            SimpleAttributeSet pa = new SimpleAttributeSet();
+            StyleConstants.setLineSpacing(pa, 0.36f);
+            tab.doc.setParagraphAttributes(0, tab.doc.getLength(), pa, false);
+            applySyntaxToDoc(tab.doc, clean, tab.language, tab.filename);
+        } catch (Throwable ignored) {
+        } finally {
+            updatingDoc = false;
+        }
+    }
+
+    void openFile(File f) {
+        if (f == null || !f.isFile()) return;
+        try {
+            String txt = Files.readString(f.toPath(), StandardCharsets.UTF_8);
+            edt(() -> {
+                IdeTab existing = findTabByFile(f);
+                if (existing != null) {
+                    switchToTab(existing);
+                    status("OPENED", ACCENT);
+                    showWindow();
+                    return;
+                }
+                String lang = Brain.langForName(f.getName());
+                if (lang.isEmpty()) lang = "text";
+                IdeTab target;
+                if (tabs.size() == 1 && tabs.get(0).diskFile == null && !tabs.get(0).dirty
+                        && tabs.get(0).doc.getLength() == 0) {
+                    target = tabs.get(0);
+                    target.filename = f.getName();
+                    target.language = lang;
+                    target.diskFile = f;
+                } else {
+                    target = createTab(f.getName(), lang, f);
+                    tabs.add(target);
+                }
+                loadCodeIntoTab(target, txt);
+                switchToTab(target);
+                appendConsole("[opened: " + f.getAbsolutePath() + "]\n", MUTED);
+                status("OPENED", OK);
+                showWindow();
+            });
+        } catch (Throwable ex) {
+            appendConsole("Open failed: " + ex.getMessage() + "\n", ERR);
+            status("OPEN FAILED", ERR);
+        }
     }
 
     void writeCode(String text, boolean animate) {
         final String t = norm(text);
         edt(() -> {
             stopReveal();
+            if (activeTab == null) {
+                IdeTab init = createTab(activeFileName, activeLang, activeFile);
+                tabs.add(init);
+                switchToTab(init);
+            }
             diffMode = false;
+            activeTab.diffMode = false;
             acceptDiffBtn.setVisible(false);
             toolsRight.revalidate();
             toolsRight.repaint();
             fullCode = t;
+            activeTab.cleanCode = t;
+            activeTab.dirty = false;
             compiledOk = false;
+            activeTab.compiledOk = false;
             code.rowKinds.clear();
+            activeTab.rowKinds.clear();
+            activeTab.undo.discardAllEdits();
             clearDoc();
             String[] lines = splitLines(t);
             if (animate && lines.length > 0) {
@@ -7082,10 +7535,12 @@ class ProtonIDE extends JFrame {
                 applySyntaxHighlighting(t, activeLang);
                 gutter.revalidate();
                 gutter.repaint();
+                tabBar.repaint();
                 updateFooterMeta();
                 status("READY", new Color(0x94A3B8));
                 code.setCaretPosition(0);
             }
+            if (findBar.isVisible()) findBar.refreshHighlights();
             showWindow();
         });
     }
@@ -7108,6 +7563,11 @@ class ProtonIDE extends JFrame {
         edt(() -> {
             stopReveal();
             diffMode = true;
+            if (activeTab != null) {
+                activeTab.diffMode = true;
+                activeTab.cleanCode = nu;
+                activeTab.compiledOk = false;
+            }
             fullCode = nu;
             compiledOk = false;
             code.addRows.clear();
@@ -7138,6 +7598,7 @@ class ProtonIDE extends JFrame {
             toolsRight.repaint();
             gutter.revalidate();
             gutter.repaint();
+            tabBar.repaint();
             updateFooterMeta();
             status("DIFF +" + adds + " -" + dels, ACCENT);
             code.setCaretPosition(0);
@@ -7156,6 +7617,7 @@ class ProtonIDE extends JFrame {
     String getCode() {
         if (!diffMode && reveal == null) {
             fullCode = getEditorText();
+            if (activeTab != null) activeTab.cleanCode = fullCode;
         }
         return fullCode;
     }
@@ -7198,14 +7660,74 @@ class ProtonIDE extends JFrame {
             Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(txt), null);
         } catch (Throwable ignored) {}
         if (copyTimer != null) copyTimer.stop();
-        copyBtn.setText("\u2713 Copied");
+        copyBtn.setCustomIcon(CHECK_ICON);
+        copyBtn.setText("Copied");
         copyBtn.setVariant(IdePill.SUCCESS);
         copyTimer = new javax.swing.Timer(1500, e -> {
+            copyBtn.setCustomIcon(CLIP_ICON);
             copyBtn.setText("Copy");
             copyBtn.setVariant(IdePill.GLASS);
         });
         copyTimer.setRepeats(false);
         copyTimer.start();
+    }
+
+    private void openFileAction() {
+        File curDir = activeFile != null && activeFile.getParentFile() != null
+                ? activeFile.getParentFile()
+                : Brain.workspaceDir();
+        FileDialog dlg = new FileDialog(this, "Open File", FileDialog.LOAD);
+        if (curDir != null && curDir.isDirectory()) dlg.setDirectory(curDir.getAbsolutePath());
+        dlg.setVisible(true);
+        if (dlg.getFile() == null) return;
+        openFile(new File(dlg.getDirectory(), dlg.getFile()));
+    }
+
+    private void saveAction() {
+        if (activeTab != null && activeTab.diskFile == null) {
+            saveAsAction();
+            return;
+        }
+        File dest = activeFile != null ? activeFile : new File(Brain.workspaceDir(), activeFileName);
+        if (diffMode) writeCode(fullCode, false);
+        final String codeTxt = getCode();
+        try {
+            if (dest.getParentFile() != null && !dest.getParentFile().isDirectory()) {
+                dest.getParentFile().mkdirs();
+            }
+            Files.writeString(dest.toPath(), codeTxt, StandardCharsets.UTF_8);
+            activeFile = dest;
+            activeFileName = dest.getName();
+            if (activeTab != null) {
+                activeTab.diskFile = dest;
+                activeTab.filename = activeFileName;
+                activeTab.dirty = false;
+                activeTab.cleanCode = codeTxt;
+            }
+            tabBar.repaint();
+            updateHeaderState();
+            flashBtn(saveBtn, "Save", "Saved");
+            appendConsole("[saved: " + dest.getAbsolutePath() + "]\n", MUTED);
+            status("SAVED", OK);
+        } catch (Throwable ex) {
+            String err = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+            appendConsole("Save failed: " + err + "\n", ERR);
+            status("SAVE FAILED", ERR);
+        }
+    }
+
+    private void flashBtn(IdePill btn, String baseLabel, String okLabel) {
+        if (btn == null) return;
+        btn.setCustomIcon(CHECK_ICON);
+        btn.setText(okLabel);
+        btn.setVariant(IdePill.SUCCESS);
+        javax.swing.Timer t = new javax.swing.Timer(1500, e -> {
+            btn.setCustomIcon(null);
+            btn.setText(baseLabel);
+            btn.setVariant(IdePill.GLASS);
+        });
+        t.setRepeats(false);
+        t.start();
     }
 
     private void saveAsAction() {
@@ -7231,17 +7753,29 @@ class ProtonIDE extends JFrame {
                     String lang = Brain.langForName(activeFileName);
                     if (!lang.isEmpty()) activeLang = lang;
                     compiledOk = false;
+                    if (activeTab != null) {
+                        activeTab.diskFile = dest;
+                        activeTab.filename = activeFileName;
+                        activeTab.language = activeLang;
+                        activeTab.dirty = false;
+                        activeTab.compiledOk = false;
+                        activeTab.cleanCode = codeTxt;
+                    }
                     updateHeaderState();
+                    tabBar.rebuild();
                     if (saveTimer != null) saveTimer.stop();
-                    saveAsBtn.setText("\u2713 Saved");
+                    saveAsBtn.setCustomIcon(CHECK_ICON);
+                    saveAsBtn.setText("Saved");
                     saveAsBtn.setVariant(IdePill.SUCCESS);
                     saveTimer = new javax.swing.Timer(1500, e -> {
+                        saveAsBtn.setCustomIcon(null);
                         saveAsBtn.setText("Save As");
                         saveAsBtn.setVariant(IdePill.GLASS);
                     });
                     saveTimer.setRepeats(false);
                     saveTimer.start();
                     appendConsole("[saved: " + dest.getAbsolutePath() + "]\n", MUTED);
+                    status("SAVED", OK);
                 });
             } catch (Throwable ex) {
                 final String err = ex.getMessage() == null ? ex.toString() : ex.getMessage();
@@ -7341,6 +7875,7 @@ class ProtonIDE extends JFrame {
     void debugAction() {
         final String oldCode = getCode();
         final String fname = activeFileName;
+        final String lang = activeLang;
         final String errOut = lastErrorOutput == null ? "" : lastErrorOutput.trim();
         final File targetFile = activeFile != null ? activeFile : new File(Brain.workspaceDir(), fname);
         final Brain b = debugBrain;
@@ -7361,7 +7896,7 @@ class ProtonIDE extends JFrame {
                     });
                     return;
                 }
-                Brain.DebugResult res = b.debugCode(fname, oldCode, errOut);
+                Brain.DebugResult res = b.debugCode(fname, lang, oldCode, errOut);
                 if (res.truncated) {
                     SwingUtilities.invokeLater(() -> logWarn("[warn] Output was truncated by model token limit"));
                 }
@@ -7388,6 +7923,12 @@ class ProtonIDE extends JFrame {
                 b.ideFile = fname;
                 b.ideActive = true;
                 lastErrorOutput = "";
+                if (activeTab != null) {
+                    activeTab.diskFile = targetFile;
+                    activeTab.lastErrorOutput = "";
+                    activeTab.dirty = false;
+                    activeTab.cleanCode = fixed;
+                }
 
                 final String summary = (res.summary == null || res.summary.trim().isEmpty())
                         ? ("Fixed issues in " + fname)
@@ -7418,10 +7959,44 @@ class ProtonIDE extends JFrame {
 
     /* ---------------- compile / run internals ---------------- */
 
+    private static final java.util.regex.Pattern JAVA_MAIN_RX =
+            java.util.regex.Pattern.compile("\\bstatic\\s+void\\s+main\\s*\\(");
+
+    private void flushDirtyTabsInDir(File dir) {
+        if (dir == null) return;
+        String dirPath;
+        try { dirPath = dir.getCanonicalPath(); } catch (Throwable ignored) { dirPath = dir.getAbsolutePath(); }
+        boolean flushedAny = false;
+        for (IdeTab t : new ArrayList<>(tabs)) {
+            if (t == activeTab) continue;
+            File f = t.diskFile;
+            if (f == null && t.filename != null && !t.filename.startsWith("untitled")) {
+                f = new File(dir, t.filename);
+            }
+            if (f == null || f.getParentFile() == null) continue;
+            String fDir;
+            try { fDir = f.getParentFile().getCanonicalPath(); } catch (Throwable ignored) { fDir = f.getParentFile().getAbsolutePath(); }
+            if (!fDir.equalsIgnoreCase(dirPath)) continue;
+            if (!t.dirty && f.isFile()) continue;
+            try {
+                if (!dir.isDirectory()) dir.mkdirs();
+                String txt = t.doc.getText(0, t.doc.getLength());
+                Files.writeString(f.toPath(), txt, StandardCharsets.UTF_8);
+                t.diskFile = f;
+                t.cleanCode = txt;
+                t.dirty = false;
+                flushedAny = true;
+            } catch (Throwable ignored) {}
+        }
+        if (flushedAny) edt(() -> tabBar.repaint());
+    }
+
     private File ensureSavedWorkspaceFile() {
         try {
             String content = getCode();
-            File dir = Brain.workspaceDir();
+            File dir = (activeFile != null && activeFile.getParentFile() != null)
+                    ? activeFile.getParentFile()
+                    : Brain.workspaceDir();
             if (!dir.isDirectory()) dir.mkdirs();
             String ext = extOf(activeFileName);
             if ("java".equals(ext) || "java".equals(activeLang)) {
@@ -7429,7 +8004,11 @@ class ProtonIDE extends JFrame {
                 if (!resolved.equals(activeFileName)) {
                     activeFileName = resolved;
                     activeFile = new File(dir, activeFileName);
-                    edt(this::updateHeaderState);
+                    if (activeTab != null) {
+                        activeTab.filename = activeFileName;
+                        activeTab.diskFile = activeFile;
+                    }
+                    edt(() -> { updateHeaderState(); tabBar.rebuild(); });
                 }
             }
             if (activeFile == null) activeFile = new File(dir, activeFileName);
@@ -7437,6 +8016,13 @@ class ProtonIDE extends JFrame {
                 activeFile.getParentFile().mkdirs();
             }
             Files.writeString(activeFile.toPath(), content, StandardCharsets.UTF_8);
+            if (activeTab != null) {
+                activeTab.diskFile = activeFile;
+                activeTab.dirty = false;
+                activeTab.cleanCode = content;
+            }
+            flushDirtyTabsInDir(activeFile.getParentFile());
+            edt(() -> tabBar.repaint());
             return activeFile;
         } catch (Throwable ex) {
             lastErrorOutput = ex.getMessage() == null ? ex.toString() : ex.getMessage();
@@ -7446,7 +8032,90 @@ class ProtonIDE extends JFrame {
         }
     }
 
+    private static List<File> collectJavaSources(File parent) {
+        List<File> out = new ArrayList<>();
+        if (parent != null && parent.isDirectory()) {
+            File[] listed = parent.listFiles((d, n) -> n.toLowerCase(Locale.ROOT).endsWith(".java"));
+            if (listed != null) {
+                Arrays.sort(listed, Comparator.comparing(File::getName));
+                Collections.addAll(out, listed);
+            }
+        }
+        return out;
+    }
+
+    private String detectJavaMainClass(File target) {
+        if (target == null) return "Main";
+        try {
+            if (target.isFile()) {
+                String txt = Files.readString(target.toPath(), StandardCharsets.UTF_8);
+                if (JAVA_MAIN_RX.matcher(txt).find()) {
+                    return baseName(Brain.resolveJavaFileName(txt, target.getName()));
+                }
+            }
+        } catch (Throwable ignored) {}
+        for (IdeTab t : new ArrayList<>(tabs)) {
+            if (!"java".equals(extOf(t.filename)) && !"java".equalsIgnoreCase(t.language)) continue;
+            try {
+                String txt = (t == activeTab) ? getEditorText() : t.doc.getText(0, t.doc.getLength());
+                if (JAVA_MAIN_RX.matcher(txt).find()) {
+                    return baseName(Brain.resolveJavaFileName(txt, t.filename));
+                }
+            } catch (Throwable ignored) {}
+        }
+        File parent = target.getParentFile();
+        for (File f : collectJavaSources(parent)) {
+            try {
+                String txt = Files.readString(f.toPath(), StandardCharsets.UTF_8);
+                if (JAVA_MAIN_RX.matcher(txt).find()) {
+                    return baseName(Brain.resolveJavaFileName(txt, f.getName()));
+                }
+            } catch (Throwable ignored) {}
+        }
+        return baseName(target.getName());
+    }
+
+    private static boolean isToolNotFound(IOException ex) {
+        if (ex == null || ex.getMessage() == null) return false;
+        String m = ex.getMessage().toLowerCase(Locale.ROOT);
+        return m.contains("cannot run program") || m.contains("error=2") || m.contains("no such file");
+    }
+
+    private Boolean runEmbeddedJavac(File target) {
+        try {
+            javax.tools.JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+            if (compiler == null) return null;
+            List<File> srcs = collectJavaSources(target.getParentFile());
+            if (srcs.isEmpty()) srcs = Collections.singletonList(target);
+            List<String> args = new ArrayList<>();
+            args.add("-encoding");
+            args.add("UTF-8");
+            for (File f : srcs) args.add(f.getAbsolutePath());
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            int rc = compiler.run(null, baos, baos, args.toArray(new String[0]));
+            String out = baos.toString(StandardCharsets.UTF_8);
+            if (!out.isEmpty()) appendConsole(out + (out.endsWith("\n") ? "" : "\n"), rc == 0 ? MUTED : ERR);
+            if (rc == 0) {
+                compiledOk = true;
+                if (activeTab != null) activeTab.compiledOk = true;
+                lastCompiledStamp = System.currentTimeMillis();
+                lastErrorOutput = "";
+                status("\u2713 Compiled", OK);
+                appendConsole("\u2713 Compiled successfully (exit 0)\n", OK);
+                return Boolean.TRUE;
+            }
+            compiledOk = false;
+            lastErrorOutput = out.trim().isEmpty() ? ("Compiler exited with code " + rc) : out.trim();
+            status("\u2717 Compile failed", ERR);
+            appendConsole("\u2717 Compile failed (exit " + rc + ")\n", ERR);
+            return Boolean.FALSE;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private boolean runCompileStep(File target) {
+        flushDirtyTabsInDir(target.getParentFile());
         String ext = extOf(target.getName());
         List<String> cmd = buildCompileCmd(target, ext);
         if (cmd == null) return true;
@@ -7463,6 +8132,7 @@ class ProtonIDE extends JFrame {
             int rc = streamProcessOutput(proc, errBuf, false);
             if (rc == 0) {
                 compiledOk = true;
+                if (activeTab != null) activeTab.compiledOk = true;
                 lastCompiledStamp = System.currentTimeMillis();
                 lastErrorOutput = "";
                 status("\u2713 Compiled", OK);
@@ -7470,12 +8140,28 @@ class ProtonIDE extends JFrame {
                 return true;
             } else {
                 compiledOk = false;
+                if (activeTab != null) activeTab.compiledOk = false;
                 String msg = errBuf.toString().trim();
                 lastErrorOutput = msg.isEmpty() ? ("Compiler exited with code " + rc) : msg;
                 status("\u2717 Compile failed", ERR);
                 appendConsole("\u2717 Compile failed (exit " + rc + ")\n", ERR);
                 return false;
             }
+        } catch (IOException ex) {
+            if ("java".equals(ext) && isToolNotFound(ex)) {
+                Boolean embedded = runEmbeddedJavac(target);
+                if (embedded != null) return embedded;
+            }
+            compiledOk = false;
+            lastErrorOutput = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+            if (isToolNotFound(ex)) {
+                status("TOOL MISSING", WARN);
+                logWarn("[warn] Compiler not found (" + cmd.get(0) + "): install it and ensure it is on PATH.");
+            } else {
+                status("\u2717 Compile failed", ERR);
+                appendConsole("Compiler launch failed: " + lastErrorOutput + "\n", ERR);
+            }
+            return false;
         } catch (Throwable ex) {
             compiledOk = false;
             lastErrorOutput = ex.getMessage() == null ? ex.toString() : ex.getMessage();
@@ -7485,14 +8171,39 @@ class ProtonIDE extends JFrame {
         }
     }
 
+    private File resolveHtmlTarget(File target, String ext) {
+        if ("html".equals(ext) || "htm".equals(ext)) return target;
+        File dir = target.getParentFile();
+        if (dir == null) return null;
+        File index = new File(dir, "index.html");
+        if (index.isFile()) return index;
+        for (IdeTab t : tabs) {
+            if ("html".equals(extOf(t.filename)) || "htm".equals(extOf(t.filename))) {
+                return t.diskFile != null ? t.diskFile : new File(dir, t.filename);
+            }
+        }
+        File[] htmls = dir.listFiles((d, n) -> {
+            String l = n.toLowerCase(Locale.ROOT);
+            return l.endsWith(".html") || l.endsWith(".htm");
+        });
+        return (htmls != null && htmls.length > 0) ? htmls[0] : null;
+    }
+
     private void runTargetFile(File target) {
+        flushDirtyTabsInDir(target.getParentFile());
         String ext = extOf(target.getName());
-        if ("html".equals(ext) || "htm".equals(ext)) {
+        if ("html".equals(ext) || "htm".equals(ext) || "css".equals(ext)) {
             clearConsolePreserveErrors(false);
+            File htmlFile = resolveHtmlTarget(target, ext);
+            if (htmlFile == null || !htmlFile.isFile()) {
+                status("SAVED", OK);
+                appendConsole("[saved: " + target.getAbsolutePath() + " — open or create an .html file to preview in browser]\n", MUTED);
+                return;
+            }
             try {
-                if (Desktop.isDesktopSupported()) Desktop.getDesktop().browse(target.toURI());
+                if (Desktop.isDesktopSupported()) Desktop.getDesktop().browse(htmlFile.toURI());
                 status("OPENED IN BROWSER", OK);
-                appendConsole("[opened in default browser: " + target.getAbsolutePath() + "]\n", OK);
+                appendConsole("[opened in default browser: " + htmlFile.getAbsolutePath() + "]\n", OK);
                 lastErrorOutput = "";
             } catch (Throwable ex) {
                 lastErrorOutput = String.valueOf(ex.getMessage());
@@ -7505,14 +8216,33 @@ class ProtonIDE extends JFrame {
         if (isCompiledExt(ext)) {
             boolean needsCompile = !compiledOk;
             if ("java".equals(ext)) {
-                String clsName = baseName(target.getName());
-                File clsFile = new File(target.getParentFile(), clsName + ".class");
-                if (!clsFile.isFile() || clsFile.lastModified() < target.lastModified()) needsCompile = true;
-            } else if ("c".equals(ext) || "cpp".equals(ext) || "cc".equals(ext) || "rs".equals(ext) || "go".equals(ext)) {
+                String mainCls = detectJavaMainClass(target);
+                File clsFile = new File(target.getParentFile(), mainCls + ".class");
+                if (!clsFile.isFile() || clsFile.lastModified() < target.lastModified()) {
+                    needsCompile = true;
+                } else {
+                    for (File src : collectJavaSources(target.getParentFile())) {
+                        File sCls = new File(target.getParentFile(), baseName(src.getName()) + ".class");
+                        if (!sCls.isFile() || sCls.lastModified() < src.lastModified()) {
+                            needsCompile = true;
+                            break;
+                        }
+                    }
+                }
+            } else if ("c".equals(ext) || "cpp".equals(ext) || "cc".equals(ext) || "rs".equals(ext)) {
                 File exe = new File(target.getParentFile(), baseName(target.getName()) + (isWindows() ? ".exe" : ""));
                 if (!exe.isFile() || exe.lastModified() < target.lastModified()) needsCompile = true;
+            } else if ("cs".equals(ext)) {
+                File exe = new File(target.getParentFile(), baseName(target.getName()) + ".exe");
+                if (!exe.isFile() || exe.lastModified() < target.lastModified()) needsCompile = true;
+            } else if ("kt".equals(ext)) {
+                File jar = new File(target.getParentFile(), baseName(target.getName()) + ".jar");
+                if (!jar.isFile() || jar.lastModified() < target.lastModified()) needsCompile = true;
+            } else if ("go".equals(ext)) {
+                needsCompile = false;
             }
             if (needsCompile && !runCompileStep(target)) return;
+            if (!needsCompile) clearConsolePreserveErrors(false);
         } else {
             clearConsolePreserveErrors(false);
         }
@@ -7554,6 +8284,21 @@ class ProtonIDE extends JFrame {
                 status("EXIT " + rc, ERR);
                 appendConsole("\nProcess exited with code " + rc + "\n", ERR);
             }
+        } catch (IOException ex) {
+            activeProc = null;
+            edt(() -> {
+                stdinField.setEnabled(false);
+                runBtn.setText("Run");
+                runBtn.setVariant(IdePill.PRIMARY);
+            });
+            lastErrorOutput = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+            if (isToolNotFound(ex)) {
+                status("TOOL MISSING", WARN);
+                logWarn("[warn] Runtime not found (" + cmd.get(0) + "): install it and ensure it is on PATH.");
+            } else {
+                status("RUN FAILED", ERR);
+                appendConsole("Execution failed: " + lastErrorOutput + "\n", ERR);
+            }
         } catch (Throwable ex) {
             activeProc = null;
             edt(() -> {
@@ -7576,6 +8321,13 @@ class ProtonIDE extends JFrame {
             if ("py".equals(ext) && "python".equals(cmd.get(0))) {
                 List<String> alt = new ArrayList<>(cmd);
                 alt.set(0, "py");
+                ProcessBuilder pb = new ProcessBuilder(alt);
+                if (target.getParentFile() != null) pb.directory(target.getParentFile());
+                return pb.start();
+            }
+            if (isWindows() && "npx".equals(cmd.get(0))) {
+                List<String> alt = new ArrayList<>(cmd);
+                alt.set(0, "npx.cmd");
                 ProcessBuilder pb = new ProcessBuilder(alt);
                 if (target.getParentFile() != null) pb.directory(target.getParentFile());
                 return pb.start();
@@ -7634,12 +8386,20 @@ class ProtonIDE extends JFrame {
         String base = baseName(target.getName());
         String exeOut = (parent != null ? new File(parent, base + (isWindows() ? ".exe" : "")) : new File(base + ".exe")).getAbsolutePath();
         switch (ext) {
-            case "java":
-                return Arrays.asList(findJdkTool("javac"), "-encoding", "UTF-8", p);
+            case "java": {
+                List<String> cmd = new ArrayList<>();
+                cmd.add(findJdkTool("javac"));
+                cmd.add("-encoding");
+                cmd.add("UTF-8");
+                List<File> srcs = collectJavaSources(parent);
+                if (srcs.isEmpty()) cmd.add(p);
+                else for (File f : srcs) cmd.add(f.getAbsolutePath());
+                return cmd;
+            }
             case "c":
                 return Arrays.asList("gcc", p, "-o", exeOut);
             case "cpp": case "cc":
-                return Arrays.asList("g++", p, "-o", exeOut);
+                return Arrays.asList("g++", "-std=c++17", p, "-o", exeOut);
             case "rs":
                 return Arrays.asList("rustc", p, "-o", exeOut);
             case "go":
@@ -7649,29 +8409,38 @@ class ProtonIDE extends JFrame {
             case "kt":
                 return Arrays.asList("kotlinc", p, "-include-runtime", "-d",
                         (parent != null ? new File(parent, base + ".jar") : new File(base + ".jar")).getAbsolutePath());
-            case "ts":
-                return Arrays.asList("tsc", p);
             default:
                 return null;
         }
     }
 
-    private static List<String> buildRunCmd(File target, String ext) {
+    private List<String> buildRunCmd(File target, String ext) {
         String p = target.getAbsolutePath();
         File parent = target.getParentFile();
         String base = baseName(target.getName());
         switch (ext) {
             case "java":
                 return Arrays.asList(findJdkTool("java"), "-cp",
-                        parent != null ? parent.getAbsolutePath() : ".", base);
+                        parent != null ? parent.getAbsolutePath() : ".", detectJavaMainClass(target));
             case "py":
                 return Arrays.asList("python", "-u", p);
             case "js": case "mjs": case "cjs":
                 return Arrays.asList("node", p);
-            case "c": case "cpp": case "cc": case "rs": case "go":
+            case "ts":
+                return Arrays.asList("npx", "--yes", "tsx", p);
+            case "c": case "cpp": case "cc": case "rs":
                 return Collections.singletonList((parent != null
                         ? new File(parent, base + (isWindows() ? ".exe" : ""))
                         : new File(base + (isWindows() ? ".exe" : ""))).getAbsolutePath());
+            case "go": {
+                File exe = parent != null
+                        ? new File(parent, base + (isWindows() ? ".exe" : ""))
+                        : new File(base + (isWindows() ? ".exe" : ""));
+                if (exe.isFile() && exe.lastModified() >= target.lastModified()) {
+                    return Collections.singletonList(exe.getAbsolutePath());
+                }
+                return Arrays.asList("go", "run", p);
+            }
             case "cs":
                 return Collections.singletonList((parent != null
                         ? new File(parent, base + ".exe")
@@ -7679,9 +8448,6 @@ class ProtonIDE extends JFrame {
             case "kt":
                 return Arrays.asList(findJdkTool("java"), "-jar",
                         (parent != null ? new File(parent, base + ".jar") : new File(base + ".jar")).getAbsolutePath());
-            case "ts":
-                return Arrays.asList("node",
-                        (parent != null ? new File(parent, base + ".js") : new File(base + ".js")).getAbsolutePath());
             case "ps1":
                 return Arrays.asList("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", p);
             case "bat": case "cmd":
@@ -7728,14 +8494,13 @@ class ProtonIDE extends JFrame {
     /* ---------------- UI state & internals ---------------- */
 
     private void updateHeaderState() {
-        fileTab.setFileName(activeFileName);
         String ext = extOf(activeFileName);
         String badge = shortLangBadge(activeLang, ext);
         langPill.setLabel(badge);
         boolean compiled = isCompiledExt(ext) || "java".equalsIgnoreCase(activeLang)
                 || "c".equalsIgnoreCase(activeLang) || "cpp".equalsIgnoreCase(activeLang)
                 || "csharp".equalsIgnoreCase(activeLang) || "go".equalsIgnoreCase(activeLang)
-                || "rust".equalsIgnoreCase(activeLang) || "typescript".equalsIgnoreCase(activeLang);
+                || "rust".equalsIgnoreCase(activeLang);
         if (compileBtn.isVisible() != compiled) {
             compileBtn.setVisible(compiled);
             toolsRight.revalidate();
@@ -7750,6 +8515,7 @@ class ProtonIDE extends JFrame {
         if ("javascript".equals(l) || "js".equals(ext)) return "JS";
         if ("typescript".equals(l) || "ts".equals(ext)) return "TS";
         if ("powershell".equals(l) || "ps1".equals(ext)) return "PS1";
+        if ("batch".equals(l) || "bat".equals(ext) || "cmd".equals(ext)) return "BAT";
         if (!l.isEmpty()) return l.toUpperCase(Locale.ROOT);
         return ext.isEmpty() ? "TEXT" : ext.toUpperCase(Locale.ROOT);
     }
@@ -7757,18 +8523,26 @@ class ProtonIDE extends JFrame {
     private void updateFooterMeta() {
         int lineCount = Math.max(1, code.getDocument().getDefaultRootElement().getElementCount());
         String badge = shortLangBadge(activeLang, extOf(activeFileName));
-        footerMetaLbl.setText(lineCount + (lineCount == 1 ? " line" : " lines") + " \u00B7 " + badge + " \u00B7 UTF-8");
+        footerMetaLbl.setText(lineCount + (lineCount == 1 ? " line" : " lines")
+                + " \u00B7 " + badge + " \u00B7 " + editorFontSize + "px \u00B7 UTF-8");
     }
 
     private void onDocChange() {
         if (updatingDoc || diffMode) return;
         fullCode = getEditorText();
         compiledOk = false;
+        if (activeTab != null) {
+            activeTab.cleanCode = fullCode;
+            activeTab.dirty = true;
+            activeTab.compiledOk = false;
+        }
         if (highlightTimer != null) highlightTimer.restart();
         SwingUtilities.invokeLater(() -> {
             gutter.revalidate();
             gutter.repaint();
+            tabBar.repaint();
             updateFooterMeta();
+            if (findBar.isVisible()) findBar.refreshHighlights();
         });
     }
 
@@ -7777,24 +8551,27 @@ class ProtonIDE extends JFrame {
         applySyntaxHighlighting(getEditorText(), activeLang);
     }
 
-    private static SimpleAttributeSet defaultEditorAttrs() {
+    private SimpleAttributeSet defaultEditorAttrs() {
         SimpleAttributeSet at = new SimpleAttributeSet();
         StyleConstants.setFontFamily(at, MONO);
-        StyleConstants.setFontSize(at, 13);
+        StyleConstants.setFontSize(at, editorFontSize);
         StyleConstants.setForeground(at, TEXT);
         return at;
     }
 
     private void applySyntaxHighlighting(String text, String lang) {
-        if (text == null || text.isEmpty()) return;
-        final List<SyntaxHighlighter.Span> spans = SyntaxHighlighter.tokenize(text, lang, activeFileName);
+        applySyntaxToDoc(code.getStyledDocument(), text, lang, activeFileName);
+    }
+
+    private void applySyntaxToDoc(StyledDocument doc, String text, String lang, String fileName) {
+        if (doc == null || text == null || text.isEmpty()) return;
+        final List<SyntaxHighlighter.Span> spans = SyntaxHighlighter.tokenize(text, lang, fileName);
         updatingDoc = true;
         try {
-            StyledDocument doc = code.getStyledDocument();
-            doc.setCharacterAttributes(0, doc.getLength(), SyntaxHighlighter.DEFAULT_ATTR, true);
+            doc.setCharacterAttributes(0, doc.getLength(), defaultEditorAttrs(), true);
             for (SyntaxHighlighter.Span sp : spans) {
                 if (sp.start >= 0 && sp.end <= doc.getLength() && sp.end > sp.start) {
-                    doc.setCharacterAttributes(sp.start, sp.end - sp.start, sp.attr, true);
+                    doc.setCharacterAttributes(sp.start, sp.end - sp.start, sp.attr, false);
                 }
             }
         } catch (Throwable ignored) {
@@ -7815,6 +8592,12 @@ class ProtonIDE extends JFrame {
     private void showWindow() {
         if (!isVisible()) position();
         setVisible(true);
+        if (!splitDividerInit) {
+            splitDividerInit = true;
+            SwingUtilities.invokeLater(() -> {
+                if (split.getHeight() > 0) split.setDividerLocation(0.72);
+            });
+        }
         toFront();
     }
 
@@ -7998,6 +8781,409 @@ class ProtonIDE extends JFrame {
         }
     }
 
+    private final class TabBar extends JPanel {
+        private final JPanel strip = new JPanel();
+        private final NewTabBtn plusBtn = new NewTabBtn();
+
+        TabBar() {
+            super(new BorderLayout());
+            setOpaque(true);
+            setBackground(new Color(0x090817));
+            setPreferredSize(new Dimension(100, 34));
+            strip.setOpaque(false);
+            strip.setLayout(new BoxLayout(strip, BoxLayout.X_AXIS));
+            strip.setBorder(new EmptyBorder(3, 10, 3, 10));
+            JScrollPane hScroll = new JScrollPane(strip,
+                    ScrollPaneConstants.VERTICAL_SCROLLBAR_NEVER,
+                    ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+            hScroll.setBorder(BorderFactory.createEmptyBorder());
+            hScroll.setViewportBorder(BorderFactory.createEmptyBorder());
+            hScroll.setOpaque(false);
+            hScroll.getViewport().setOpaque(false);
+            hScroll.getVerticalScrollBar().setUI(new DarkScrollBarUI(new Color(0x090817)));
+            hScroll.getHorizontalScrollBar().setUI(new DarkScrollBarUI(new Color(0x090817)));
+            add(hScroll, BorderLayout.CENTER);
+        }
+
+        @Override protected void paintComponent(Graphics g) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setColor(new Color(0x090817));
+            g2.fillRect(0, 0, getWidth(), getHeight());
+            g2.setColor(new Color(255, 255, 255, 18));
+            g2.drawLine(0, getHeight() - 1, getWidth(), getHeight() - 1);
+            g2.dispose();
+        }
+
+        void rebuild() {
+            strip.removeAll();
+            for (int i = 0; i < tabs.size(); i++) {
+                if (i > 0) strip.add(Box.createHorizontalStrut(4));
+                strip.add(new TabChip(tabs.get(i)));
+            }
+            strip.add(Box.createHorizontalStrut(6));
+            strip.add(plusBtn);
+            strip.revalidate();
+            strip.repaint();
+            repaint();
+        }
+
+        private Color langDotColor(String lang, String ext) {
+            String l = (lang == null ? "" : lang).toLowerCase(Locale.ROOT);
+            if ("java".equals(l) || "java".equals(ext)) return new Color(0xF97316);
+            if ("python".equals(l) || "py".equals(ext)) return new Color(0xFACC15);
+            if ("html".equals(l) || "html".equals(ext) || "htm".equals(ext)) return new Color(0xFB7185);
+            if ("css".equals(l) || "css".equals(ext)) return new Color(0x38BDF8);
+            if ("javascript".equals(l) || "js".equals(ext)) return new Color(0xFBBF24);
+            if ("typescript".equals(l) || "ts".equals(ext)) return new Color(0x60A5FA);
+            if ("c".equals(l) || "c".equals(ext) || "cpp".equals(l) || "cpp".equals(ext) || "cc".equals(ext)) return new Color(0xA78BFA);
+            if ("go".equals(l) || "go".equals(ext)) return new Color(0x22D3EE);
+            if ("rust".equals(l) || "rs".equals(ext)) return new Color(0xF87171);
+            if ("csharp".equals(l) || "cs".equals(ext)) return new Color(0xC084FC);
+            if ("sql".equals(l) || "sql".equals(ext)) return new Color(0x34D399);
+            if ("powershell".equals(l) || "ps1".equals(ext) || "batch".equals(l) || "bat".equals(ext) || "cmd".equals(ext) || "bash".equals(l) || "sh".equals(ext))
+                return new Color(0x2DD4BF);
+            return new Color(0x94A3B8);
+        }
+
+        private final class TabChip extends JComponent {
+            private final IdeTab tab;
+            private boolean hover = false;
+            private boolean closeHover = false;
+
+            TabChip(IdeTab tab) {
+                this.tab = tab;
+                setOpaque(false);
+                setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                setToolTipText(tab.diskFile != null ? tab.diskFile.getAbsolutePath() : tab.filename);
+                MouseAdapter ma = new MouseAdapter() {
+                    @Override public void mouseEntered(MouseEvent e) {
+                        hover = true;
+                        closeHover = e.getX() >= getWidth() - 22;
+                        repaint();
+                    }
+                    @Override public void mouseExited(MouseEvent e) {
+                        hover = false;
+                        closeHover = false;
+                        repaint();
+                    }
+                    @Override public void mouseMoved(MouseEvent e) {
+                        boolean ch = e.getX() >= getWidth() - 22;
+                        if (ch != closeHover) { closeHover = ch; repaint(); }
+                    }
+                    @Override public void mousePressed(MouseEvent e) {
+                        if (SwingUtilities.isMiddleMouseButton(e)) {
+                            closeTab(tab);
+                            return;
+                        }
+                        if (SwingUtilities.isLeftMouseButton(e)) {
+                            if (e.getX() >= getWidth() - 22) closeTab(tab);
+                            else switchToTab(tab);
+                        }
+                    }
+                };
+                addMouseListener(ma);
+                addMouseMotionListener(ma);
+            }
+
+            @Override public Dimension getPreferredSize() {
+                FontMetrics fm = getFontMetrics(Fnt.get(Font.BOLD, 11.5f));
+                int tw = fm.stringWidth(tab.filename == null ? "untitled" : tab.filename);
+                int w = Math.max(96, Math.min(188, tw + 52));
+                return new Dimension(w, 28);
+            }
+            @Override public Dimension getMaximumSize() { return getPreferredSize(); }
+
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+                int w = getWidth(), h = getHeight();
+                boolean active = (tab == activeTab);
+                Color bg = active ? new Color(0x131126) : (hover ? new Color(0x111022) : new Color(0x0B0A18));
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 8f, 8f);
+                g2.setColor(bg);
+                g2.fill(rr);
+                g2.setColor(new Color(255, 255, 255, active ? 32 : 16));
+                g2.draw(rr);
+                if (active) {
+                    Shape prev = g2.getClip();
+                    g2.setClip(rr);
+                    g2.setPaint(new GradientPaint(0, 0, ACCENT, w, 0, VIOLET));
+                    g2.fillRect(0, 0, w, 2);
+                    g2.setClip(prev);
+                }
+
+                // Language color dot
+                g2.setColor(langDotColor(tab.language, extOf(tab.filename)));
+                g2.fill(new Ellipse2D.Float(9f, h / 2f - 3.5f, 7f, 7f));
+
+                int closeX = w - 17;
+                int rightLimit = tab.dirty ? closeX - 13 : closeX - 4;
+                Font f = Fnt.get(active ? Font.BOLD : Font.PLAIN, 11.5f);
+                g2.setFont(f);
+                FontMetrics fm = g2.getFontMetrics();
+                String name = tab.filename == null ? "untitled" : tab.filename;
+                int textX = 21;
+                int avail = Math.max(12, rightLimit - textX);
+                String drawn = name;
+                if (fm.stringWidth(drawn) > avail) {
+                    while (drawn.length() > 1 && fm.stringWidth(drawn + "\u2026") > avail) {
+                        drawn = drawn.substring(0, drawn.length() - 1);
+                    }
+                    drawn = drawn + "\u2026";
+                }
+                g2.setColor(active ? TEXT : MUTED);
+                Shape prevClip = g2.getClip();
+                g2.setClip(new Rectangle(textX, 0, avail, h));
+                g2.drawString(drawn, textX, (h + fm.getAscent() - fm.getDescent()) / 2);
+                g2.setClip(prevClip);
+
+                if (tab.dirty) {
+                    g2.setColor(ACCENT);
+                    g2.fill(new Ellipse2D.Float(closeX - 10f, h / 2f - 3f, 6f, 6f));
+                }
+
+                // Tab close '×'
+                if (active || hover || closeHover) {
+                    if (closeHover) {
+                        g2.setColor(new Color(244, 63, 94, 48));
+                        g2.fill(new Ellipse2D.Float(closeX - 2f, h / 2f - 7f, 14f, 14f));
+                        g2.setColor(new Color(0xFDA4AF));
+                    } else {
+                        g2.setColor(MUTED);
+                    }
+                    g2.setStroke(new BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    float cx = closeX + 5f, cy = h / 2f;
+                    g2.draw(new Line2D.Float(cx - 2.7f, cy - 2.7f, cx + 2.7f, cy + 2.7f));
+                    g2.draw(new Line2D.Float(cx + 2.7f, cy - 2.7f, cx - 2.7f, cy + 2.7f));
+                }
+                g2.dispose();
+            }
+        }
+
+        private final class NewTabBtn extends JComponent {
+            private boolean hover = false;
+            NewTabBtn() {
+                setOpaque(false);
+                setPreferredSize(new Dimension(26, 26));
+                setMaximumSize(new Dimension(26, 26));
+                setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                setToolTipText("New Blank Tab (Ctrl+N)");
+                addMouseListener(new MouseAdapter() {
+                    @Override public void mouseEntered(MouseEvent e) { hover = true; repaint(); }
+                    @Override public void mouseExited(MouseEvent e) { hover = false; repaint(); }
+                    @Override public void mousePressed(MouseEvent e) {
+                        if (SwingUtilities.isLeftMouseButton(e)) newBlankTabAction();
+                    }
+                });
+            }
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                int w = getWidth(), h = getHeight();
+                RoundRectangle2D rr = new RoundRectangle2D.Float(1f, 1f, w - 2f, h - 2f, 8f, 8f);
+                g2.setColor(new Color(255, 255, 255, hover ? 26 : 12));
+                g2.fill(rr);
+                g2.setColor(new Color(255, 255, 255, hover ? 56 : 24));
+                g2.draw(rr);
+                g2.setColor(hover ? TEXT : MUTED);
+                g2.setStroke(new BasicStroke(1.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                float cx = w / 2f, cy = h / 2f;
+                g2.draw(new Line2D.Float(cx - 4f, cy, cx + 4f, cy));
+                g2.draw(new Line2D.Float(cx, cy - 4f, cx, cy + 4f));
+                g2.dispose();
+            }
+        }
+    }
+
+    private final class FindBar extends JPanel {
+        private final JTextField queryField = new JTextField();
+        private final JLabel countLbl = new JLabel("0 / 0");
+        private final List<int[]> matches = new ArrayList<>();
+        private final List<Object> findTags = new ArrayList<>();
+        private int activeIdx = -1;
+
+        FindBar() {
+            super(new BorderLayout(6, 0));
+            setOpaque(false);
+            setBorder(new EmptyBorder(5, 10, 5, 8));
+
+            queryField.setOpaque(false);
+            queryField.setBorder(new EmptyBorder(2, 4, 2, 4));
+            queryField.setForeground(TEXT);
+            queryField.setCaretColor(ACCENT);
+            queryField.setSelectionColor(new Color(0x283A63));
+            queryField.setSelectedTextColor(TEXT);
+            queryField.setFont(new Font(MONO, Font.PLAIN, 12));
+            queryField.setToolTipText("Find in active tab (Enter = Next, Shift+Enter = Prev, Esc = Close)");
+            queryField.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
+                @Override public void insertUpdate(javax.swing.event.DocumentEvent e) { activeIdx = 0; refreshHighlights(); }
+                @Override public void removeUpdate(javax.swing.event.DocumentEvent e) { activeIdx = 0; refreshHighlights(); }
+                @Override public void changedUpdate(javax.swing.event.DocumentEvent e) {}
+            });
+            queryField.addKeyListener(new KeyAdapter() {
+                @Override public void keyPressed(KeyEvent e) {
+                    if (e.getKeyCode() == KeyEvent.VK_ESCAPE) {
+                        e.consume();
+                        closeBar();
+                    } else if (e.getKeyCode() == KeyEvent.VK_ENTER) {
+                        e.consume();
+                        stepMatch(e.isShiftDown() ? -1 : 1);
+                    }
+                }
+            });
+
+            countLbl.setFont(new Font(MONO, Font.PLAIN, 11));
+            countLbl.setForeground(MUTED);
+
+            JPanel rightControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
+            rightControls.setOpaque(false);
+            rightControls.add(countLbl);
+            rightControls.add(makeMiniBtn("\u2039", "Previous match", () -> stepMatch(-1)));
+            rightControls.add(makeMiniBtn("\u203A", "Next match", () -> stepMatch(1)));
+            rightControls.add(makeMiniBtn("\u00D7", "Close Find (Esc)", this::closeBar));
+
+            add(queryField, BorderLayout.CENTER);
+            add(rightControls, BorderLayout.EAST);
+        }
+
+        private JComponent makeMiniBtn(String glyph, String tip, Runnable onClick) {
+            JComponent btn = new JComponent() {
+                private boolean hover = false;
+                {
+                    setPreferredSize(new Dimension(22, 22));
+                    setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                    setToolTipText(tip);
+                    addMouseListener(new MouseAdapter() {
+                        @Override public void mouseEntered(MouseEvent e) { hover = true; repaint(); }
+                        @Override public void mouseExited(MouseEvent e) { hover = false; repaint(); }
+                        @Override public void mousePressed(MouseEvent e) {
+                            if (SwingUtilities.isLeftMouseButton(e)) onClick.run();
+                        }
+                    });
+                }
+                @Override protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = (Graphics2D) g.create();
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+                    int w = getWidth(), h = getHeight();
+                    if (hover) {
+                        g2.setColor(new Color(255, 255, 255, 24));
+                        g2.fill(new RoundRectangle2D.Float(0, 0, w, h, 7f, 7f));
+                    }
+                    g2.setFont(Fnt.get(Font.BOLD, 13f));
+                    FontMetrics fm = g2.getFontMetrics();
+                    g2.setColor(hover ? TEXT : MUTED);
+                    g2.drawString(glyph, (w - fm.stringWidth(glyph)) / 2, (h + fm.getAscent() - fm.getDescent()) / 2);
+                    g2.dispose();
+                }
+            };
+            return btn;
+        }
+
+        @Override protected void paintComponent(Graphics g) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            int w = getWidth(), h = getHeight();
+            RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 12f, 12f);
+            g2.setColor(new Color(13, 12, 29, 242));
+            g2.fill(rr);
+            g2.setColor(new Color(56, 189, 248, 96));
+            g2.draw(rr);
+            g2.dispose();
+        }
+
+        void openWithSelection() {
+            String sel = code.getSelectedText();
+            if (sel != null && !sel.isEmpty() && !sel.contains("\n") && sel.length() <= 64) {
+                queryField.setText(sel);
+            }
+            setVisible(true);
+            refreshHighlights();
+            queryField.requestFocusInWindow();
+            queryField.selectAll();
+        }
+
+        void closeBar() {
+            clearHighlights();
+            matches.clear();
+            activeIdx = -1;
+            countLbl.setText("0 / 0");
+            setVisible(false);
+            code.requestFocusInWindow();
+        }
+
+        private void clearHighlights() {
+            javax.swing.text.Highlighter hl = code.getHighlighter();
+            for (Object tag : findTags) {
+                try { hl.removeHighlight(tag); } catch (Throwable ignored) {}
+            }
+            findTags.clear();
+        }
+
+        void refreshHighlights() {
+            clearHighlights();
+            matches.clear();
+            String q = queryField.getText();
+            if (q == null || q.isEmpty()) {
+                activeIdx = -1;
+                countLbl.setText("0 / 0");
+                return;
+            }
+            String text = getEditorText();
+            String textLo = text.toLowerCase(Locale.ROOT);
+            String qLo = q.toLowerCase(Locale.ROOT);
+            int idx = 0;
+            while ((idx = textLo.indexOf(qLo, idx)) >= 0) {
+                matches.add(new int[]{idx, idx + q.length()});
+                idx += Math.max(1, q.length());
+            }
+            if (matches.isEmpty()) {
+                activeIdx = -1;
+                countLbl.setText("0 / 0");
+                return;
+            }
+            if (activeIdx < 0 || activeIdx >= matches.size()) activeIdx = 0;
+            paintMatches();
+        }
+
+        private void paintMatches() {
+            clearHighlights();
+            javax.swing.text.Highlighter hl = code.getHighlighter();
+            javax.swing.text.Highlighter.HighlightPainter dimPainter =
+                    new javax.swing.text.DefaultHighlighter.DefaultHighlightPainter(new Color(56, 189, 248, 65));
+            javax.swing.text.Highlighter.HighlightPainter curPainter =
+                    new javax.swing.text.DefaultHighlighter.DefaultHighlightPainter(new Color(139, 92, 246, 120));
+            for (int i = 0; i < matches.size(); i++) {
+                int[] m = matches.get(i);
+                try {
+                    findTags.add(hl.addHighlight(m[0], m[1], i == activeIdx ? curPainter : dimPainter));
+                } catch (Throwable ignored) {}
+            }
+            countLbl.setText((activeIdx + 1) + " / " + matches.size());
+        }
+
+        private void stepMatch(int dir) {
+            if (matches.isEmpty()) {
+                refreshHighlights();
+                if (matches.isEmpty()) return;
+            }
+            activeIdx = (activeIdx + dir + matches.size()) % matches.size();
+            paintMatches();
+            int[] m = matches.get(activeIdx);
+            try {
+                Rectangle2D r = code.modelToView2D(m[0]);
+                if (r != null) {
+                    code.scrollRectToVisible(new Rectangle(
+                            Math.max(0, (int) r.getX() - 40),
+                            Math.max(0, (int) r.getY() - 48),
+                            120, 120));
+                }
+                code.setCaretPosition(m[0]);
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private final class LineNumberGutter extends JComponent {
         LineNumberGutter() {
             setOpaque(true);
@@ -8007,7 +9193,10 @@ class ProtonIDE extends JFrame {
         @Override public Dimension getPreferredSize() {
             int lines = Math.max(1, code.getDocument().getDefaultRootElement().getElementCount());
             int digits = Math.max(2, String.valueOf(lines).length());
-            return new Dimension(digits * 8 + (diffMode ? 36 : 26), Math.max(100, code.getHeight()));
+            int gSize = Math.max(9, editorFontSize - 1);
+            FontMetrics fm = getFontMetrics(new Font(MONO, Font.PLAIN, gSize));
+            int cw = Math.max(7, fm.charWidth('0'));
+            return new Dimension(digits * cw + (diffMode ? 38 : 26), Math.max(100, code.getHeight()));
         }
 
         @Override protected void paintComponent(Graphics g) {
@@ -8019,7 +9208,10 @@ class ProtonIDE extends JFrame {
             g2.setColor(new Color(255, 255, 255, 14));
             g2.drawLine(w - 1, 0, w - 1, h);
 
-            g2.setFont(new Font(MONO, Font.PLAIN, 12));
+            int gSize = Math.max(9, editorFontSize - 1);
+            FontMetrics edFm = g2.getFontMetrics(new Font(MONO, Font.PLAIN, editorFontSize));
+            int edAscent = edFm.getAscent();
+            g2.setFont(new Font(MONO, Font.PLAIN, gSize));
             FontMetrics fm = g2.getFontMetrics();
             javax.swing.text.Element root = code.getDocument().getDefaultRootElement();
             int count = root.getElementCount();
@@ -8038,70 +9230,20 @@ class ProtonIDE extends JFrame {
                         g2.setColor(ADD_BG);
                         g2.fillRect(0, y, w - 1, Math.max(1, lh));
                         g2.setColor(new Color(0x22C55E));
-                        g2.drawString("+", 7, y + fm.getAscent() + 1);
+                        g2.drawString("+", 7, y + edAscent + 1);
                     } else if (kind == '-') {
                         g2.setColor(DEL_BG);
                         g2.fillRect(0, y, w - 1, Math.max(1, lh));
                         g2.setColor(new Color(0xEF4444));
-                        g2.drawString("-", 7, y + fm.getAscent() + 1);
+                        g2.drawString("-", 7, y + edAscent + 1);
                     }
                     if (kind != '-') {
                         String num = String.valueOf(lineNum);
                         g2.setColor(kind == '+' ? new Color(0x86EFAC) : new Color(0x475569));
-                        g2.drawString(num, w - 14 - fm.stringWidth(num), y + fm.getAscent() + 1);
+                        g2.drawString(num, w - 14 - fm.stringWidth(num), y + edAscent + 1);
                     }
                 } catch (Throwable ignored) {}
             }
-            g2.dispose();
-        }
-    }
-
-    private static final class FileTabPill extends JComponent {
-        private String fileName;
-        FileTabPill(String fileName) {
-            this.fileName = fileName == null || fileName.isEmpty() ? "Main.java" : fileName;
-            setOpaque(false);
-        }
-        void setFileName(String name) {
-            this.fileName = (name == null || name.isEmpty()) ? "Main.java" : name;
-            setToolTipText(this.fileName);
-            revalidate();
-            repaint();
-        }
-        @Override public Dimension getPreferredSize() {
-            FontMetrics fm = getFontMetrics(Fnt.get(Font.BOLD, 12f));
-            return new Dimension(Math.min(260, Math.max(76, fm.stringWidth(fileName) + 24)), 28);
-        }
-        @Override protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-            int w = getWidth(), h = getHeight();
-            RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 16f, 16f);
-            g2.setColor(new Color(255, 255, 255, 16));
-            g2.fill(rr);
-            Shape oldClip = g2.getClip();
-            g2.clip(rr);
-            g2.setPaint(new LinearGradientPaint(0, 0, w, 0,
-                    new float[]{0f, 1f}, new Color[]{ACCENT, VIOLET}));
-            g2.fillRect(0, 0, w, 2);
-            g2.setClip(oldClip);
-            g2.setColor(new Color(255, 255, 255, 28));
-            g2.setStroke(new BasicStroke(1f));
-            g2.draw(rr);
-
-            g2.setFont(Fnt.get(Font.BOLD, 12f));
-            g2.setColor(new Color(0xF8FAFC));
-            FontMetrics fm = g2.getFontMetrics();
-            String draw = fileName;
-            int maxW = w - 20;
-            if (fm.stringWidth(draw) > maxW) {
-                while (draw.length() > 3 && fm.stringWidth(draw + "\u2026") > maxW) {
-                    draw = draw.substring(0, draw.length() - 1);
-                }
-                draw += "\u2026";
-            }
-            g2.drawString(draw, 12, (h + fm.getAscent() - fm.getDescent()) / 2 + 1);
             g2.dispose();
         }
     }
@@ -8241,10 +9383,42 @@ class ProtonIDE extends JFrame {
         }
     }
 
+    private static final Icon CLIP_ICON = new Icon() {
+        @Override public int getIconWidth() { return 12; }
+        @Override public int getIconHeight() { return 12; }
+        @Override public void paintIcon(Component c, Graphics g, int x, int y) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setColor(g.getColor());
+            g2.setStroke(new BasicStroke(1.25f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            g2.draw(new RoundRectangle2D.Float(x + 2.5f, y + 2.2f, 7f, 8.8f, 2f, 2f));
+            g2.draw(new RoundRectangle2D.Float(x + 4.3f, y + 1f, 3.4f, 1.8f, 1f, 1f));
+            g2.dispose();
+        }
+    };
+
+    private static final Icon CHECK_ICON = new Icon() {
+        @Override public int getIconWidth() { return 12; }
+        @Override public int getIconHeight() { return 12; }
+        @Override public void paintIcon(Component c, Graphics g, int x, int y) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setColor(g.getColor());
+            g2.setStroke(new BasicStroke(1.75f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            java.awt.geom.Path2D path = new java.awt.geom.Path2D.Float();
+            path.moveTo(x + 1.8f, y + 6.4f);
+            path.lineTo(x + 4.7f, y + 9.2f);
+            path.lineTo(x + 10.2f, y + 2.8f);
+            g2.draw(path);
+            g2.dispose();
+        }
+    };
+
     private static final class IdePill extends JButton {
         static final int GLASS = 0, CYAN = 1, PRIMARY = 2, VIOLET = 3, SUCCESS = 4, DANGER = 5, SUBTLE = 6;
         private int variant;
         private boolean hover = false;
+        private Icon customIcon;
 
         IdePill(String text, int variant) {
             super(text);
@@ -8266,11 +9440,18 @@ class ProtonIDE extends JFrame {
             repaint();
         }
 
+        void setCustomIcon(Icon icon) {
+            this.customIcon = icon;
+            revalidate();
+            repaint();
+        }
+
         @Override public Dimension getPreferredSize() {
             FontMetrics fm = getFontMetrics(getFont());
             int padX = variant == SUBTLE ? 16 : 22;
+            int iconSpan = customIcon != null ? (customIcon.getIconWidth() + 5) : 0;
             int h = variant == SUBTLE ? 22 : 28;
-            return new Dimension(fm.stringWidth(getText()) + padX, h);
+            return new Dimension(fm.stringWidth(getText()) + iconSpan + padX, h);
         }
 
         @Override protected void paintComponent(Graphics g) {
@@ -8337,8 +9518,18 @@ class ProtonIDE extends JFrame {
             g2.setFont(getFont());
             g2.setColor(fg);
             FontMetrics fm = g2.getFontMetrics();
-            g2.drawString(getText(), (w - fm.stringWidth(getText())) / 2,
-                    (h + fm.getAscent() - fm.getDescent()) / 2);
+            String label = getText();
+            int tw = fm.stringWidth(label);
+            int iconW = customIcon != null ? customIcon.getIconWidth() : 0;
+            int gap = (customIcon != null && !label.isEmpty()) ? 5 : 0;
+            int totalW = iconW + gap + tw;
+            int sx = (w - totalW) / 2;
+            if (customIcon != null) {
+                int iy = (h - customIcon.getIconHeight()) / 2;
+                customIcon.paintIcon(this, g2, sx, iy);
+                sx += iconW + gap;
+            }
+            g2.drawString(label, sx, (h + fm.getAscent() - fm.getDescent()) / 2);
             g2.dispose();
         }
     }
@@ -8375,7 +9566,7 @@ class ProtonIDE extends JFrame {
         }
     }
 
-    /** Zero-dependency Tokyo-Night / Proton tokenizer for Java, JS/TS, Python, HTML, CSS, JSON & Shell. */
+    /** Zero-dependency Tokyo-Night / Proton tokenizer for Java, C/C++, C#, Go, Rust, JS/TS, Python, SQL, HTML, CSS, JSON & Batch/Shell. */
     private static final class SyntaxHighlighter {
         static final javax.swing.text.AttributeSet DEFAULT_ATTR = attr(0xE2E8F0, false);
         private static final javax.swing.text.AttributeSet KW_ATTR = attr(0xC084FC, false);
@@ -8386,23 +9577,32 @@ class ProtonIDE extends JFrame {
         private static final javax.swing.text.AttributeSet PUNCT_ATTR = attr(0x94A3B8, false);
 
         private static final Set<String> JAVA_JS_KW = Set.of(
-                "abstract", "assert", "async", "await", "break", "case", "catch", "class", "const",
-                "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends",
-                "final", "finally", "for", "from", "function", "if", "implements", "import", "in",
-                "instanceof", "interface", "let", "module", "native", "new", "of", "package", "private",
-                "protected", "public", "record", "return", "sealed", "static", "strictfp", "switch",
-                "synchronized", "throw", "throws", "transient", "try", "typeof", "var", "void",
-                "volatile", "while", "with", "yield", "def", "fn", "struct", "impl", "pub", "use",
-                "match", "select", "where", "order", "group", "join", "create", "table", "insert",
-                "update", "into", "values", "begin", "end", "as", "on", "and", "or", "not", "type");
+                "abstract", "assert", "async", "await", "auto", "break", "case", "catch", "chan",
+                "class", "const", "constexpr", "continue", "crate", "debugger", "default", "defer",
+                "delete", "do", "else", "enum", "export", "extends", "extern", "fallthrough", "final",
+                "finally", "fn", "for", "from", "func", "function", "go", "goto", "if", "impl",
+                "implements", "import", "in", "inline", "instanceof", "interface", "let", "loop",
+                "match", "mod", "module", "mut", "namespace", "native", "new", "noexcept", "of",
+                "operator", "override", "package", "private", "protected", "pub", "public", "range",
+                "readonly", "record", "ref", "register", "return", "sealed", "select", "sizeof",
+                "static", "strictfp", "struct", "switch", "synchronized", "template", "throw",
+                "throws", "trait", "transient", "try", "type", "typedef", "typename", "typeof",
+                "union", "unsafe", "use", "using", "var", "virtual", "void", "volatile", "where",
+                "while", "with", "yield");
         private static final Set<String> JAVA_JS_TYPES = Set.of(
-                "boolean", "byte", "char", "double", "float", "int", "long", "short", "string",
-                "number", "any", "unknown", "never", "object", "String", "Integer", "Long", "Double",
-                "Boolean", "Object", "List", "Map", "Set", "ArrayList", "HashMap", "HashSet",
-                "System", "Math", "Arrays", "Collections", "Optional", "Stream", "Future",
-                "window", "document", "console", "Promise", "Array", "JSON", "fetch", "Override");
+                "bool", "boolean", "byte", "char", "double", "error", "f32", "f64", "float",
+                "float32", "float64", "i8", "i16", "i32", "i64", "int", "int8_t", "int16_t",
+                "int32_t", "int64_t", "isize", "long", "rune", "short", "size_t", "str", "string",
+                "u8", "u16", "u32", "u64", "uint", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+                "unsigned", "usize", "number", "any", "unknown", "never", "object",
+                "String", "Integer", "Long", "Double", "Boolean", "Object", "List", "Map", "Set",
+                "ArrayList", "HashMap", "HashSet", "System", "Math", "Arrays", "Collections",
+                "Optional", "Stream", "Future", "Task", "Console", "Vec", "Option", "Result",
+                "Some", "None", "Ok", "Err", "window", "document", "console", "Promise", "Array",
+                "JSON", "fetch", "fmt", "std", "cout", "cin", "cerr", "endl", "vector", "println");
         private static final Set<String> JAVA_JS_CONST = Set.of(
-                "true", "false", "null", "undefined", "NaN", "Infinity", "this", "super", "self");
+                "true", "false", "null", "nil", "nullptr", "undefined", "NaN", "Infinity",
+                "this", "super", "self", "Self", "iota");
         private static final Set<String> PY_KW = Set.of(
                 "and", "as", "assert", "async", "await", "break", "case", "class", "continue",
                 "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
@@ -8418,6 +9618,22 @@ class ProtonIDE extends JFrame {
                 "if", "then", "else", "elif", "fi", "for", "do", "done", "while", "until", "case",
                 "esac", "in", "function", "return", "export", "local", "echo", "printf", "exit",
                 "param", "foreach", "switch", "try", "catch", "finally", "throw", "set", "cd", "ls");
+        private static final Set<String> SQL_KW = Set.of(
+                "SELECT", "FROM", "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "OUTER", "FULL", "CROSS",
+                "ON", "GROUP", "BY", "ORDER", "ASC", "DESC", "HAVING", "INSERT", "INTO", "VALUES",
+                "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "DROP", "ALTER", "ADD", "INDEX", "VIEW",
+                "DATABASE", "SCHEMA", "IF", "EXISTS", "AS", "AND", "OR", "NOT", "IS", "IN", "LIKE",
+                "ILIKE", "BETWEEN", "UNION", "ALL", "DISTINCT", "LIMIT", "OFFSET", "PRIMARY", "KEY",
+                "FOREIGN", "REFERENCES", "UNIQUE", "CHECK", "DEFAULT", "CONSTRAINT", "CASE", "WHEN",
+                "THEN", "ELSE", "END", "BEGIN", "COMMIT", "ROLLBACK", "TRANSACTION", "RETURNING", "WITH");
+        private static final Set<String> SQL_TYPES = Set.of(
+                "INT", "INTEGER", "BIGINT", "SMALLINT", "VARCHAR", "TEXT", "CHAR", "BOOLEAN", "BOOL",
+                "FLOAT", "DOUBLE", "DECIMAL", "NUMERIC", "DATE", "TIME", "TIMESTAMP", "JSON", "JSONB",
+                "UUID", "BLOB", "SERIAL", "COUNT", "SUM", "AVG", "MIN", "MAX", "COALESCE", "NOW");
+        private static final Set<String> BAT_KW = Set.of(
+                "echo", "off", "on", "set", "setlocal", "endlocal", "if", "else", "not", "exist",
+                "defined", "equ", "neq", "lss", "leq", "gtr", "geq", "for", "in", "do", "call",
+                "goto", "exit", "pause", "cls", "title", "pushd", "popd", "cd", "dir", "copy", "del");
 
         static final class Span {
             final int start, end;
@@ -8450,6 +9666,10 @@ class ProtonIDE extends JFrame {
                 tokenizePython(text, 0, text.length(), out);
             } else if ("json".equals(ext) || l.contains("json")) {
                 tokenizeJson(text, 0, text.length(), out);
+            } else if ("sql".equals(ext) || l.contains("sql")) {
+                tokenizeSql(text, 0, text.length(), out);
+            } else if ("bat".equals(ext) || "cmd".equals(ext) || l.contains("batch")) {
+                tokenizeBatch(text, 0, text.length(), out);
             } else if ("sh".equals(ext) || "bash".equals(ext) || "ps1".equals(ext)
                     || l.contains("bash") || l.contains("shell") || l.contains("powershell")) {
                 tokenizeShell(text, 0, text.length(), out);
@@ -8712,6 +9932,88 @@ class ProtonIDE extends JFrame {
             }
         }
 
+        private static void tokenizeSql(String s, int start, int end, List<Span> out) {
+            int i = start;
+            while (i < end) {
+                char c = s.charAt(i);
+                if (c == '-' && i + 1 < end && s.charAt(i + 1) == '-') {
+                    int to = scanLineEnd(s, i, end);
+                    out.add(new Span(i, to, CMT_ATTR));
+                    i = to;
+                } else if (c == '/' && i + 1 < end && s.charAt(i + 1) == '*') {
+                    int close = s.indexOf("*/", i + 2);
+                    int to = (close < 0 || close + 2 > end) ? end : close + 2;
+                    out.add(new Span(i, to, CMT_ATTR));
+                    i = to;
+                } else if (c == '\'' || c == '"') {
+                    int to = scanQuote(s, i, end, c);
+                    out.add(new Span(i, to, STR_ATTR));
+                    i = to;
+                } else if (Character.isDigit(c)) {
+                    int p = scanNumber(s, i, end);
+                    out.add(new Span(i, p, NUM_ATTR));
+                    i = p;
+                } else if (Character.isLetter(c) || c == '_') {
+                    int p = scanIdent(s, i, end);
+                    String up = s.substring(i, p).toUpperCase(Locale.ROOT);
+                    if (SQL_KW.contains(up)) out.add(new Span(i, p, KW_ATTR));
+                    else if (SQL_TYPES.contains(up)) out.add(new Span(i, p, TYPE_ATTR));
+                    i = p;
+                } else if (isPunct(c)) {
+                    out.add(new Span(i, i + 1, PUNCT_ATTR));
+                    i++;
+                } else {
+                    i++;
+                }
+            }
+        }
+
+        private static void tokenizeBatch(String s, int start, int end, List<Span> out) {
+            int i = start;
+            while (i < end) {
+                char c = s.charAt(i);
+                if (c == ':' && i + 1 < end && s.charAt(i + 1) == ':') {
+                    int to = scanLineEnd(s, i, end);
+                    out.add(new Span(i, to, CMT_ATTR));
+                    i = to;
+                } else if (c == ':') {
+                    int to = scanLineEnd(s, i, end);
+                    out.add(new Span(i, to, KW_ATTR));
+                    i = to;
+                } else if (c == '"' || c == '\'') {
+                    int to = scanQuote(s, i, end, c);
+                    out.add(new Span(i, to, STR_ATTR));
+                    i = to;
+                } else if (c == '%' || c == '!') {
+                    int p = i + 1;
+                    while (p < end && s.charAt(p) != c && s.charAt(p) != '\n' && s.charAt(p) != '\r') p++;
+                    if (p < end && s.charAt(p) == c) p++;
+                    out.add(new Span(i, p, TYPE_ATTR));
+                    i = p;
+                } else if (Character.isDigit(c)) {
+                    int p = scanNumber(s, i, end);
+                    out.add(new Span(i, p, NUM_ATTR));
+                    i = p;
+                } else if (Character.isLetter(c) || c == '_') {
+                    int p = scanIdent(s, i, end);
+                    String lo = s.substring(i, p).toLowerCase(Locale.ROOT);
+                    if ("rem".equals(lo) && (i == start || s.charAt(i - 1) == '\n' || Character.isWhitespace(s.charAt(i - 1)))) {
+                        int to = scanLineEnd(s, i, end);
+                        out.add(new Span(i, to, CMT_ATTR));
+                        i = to;
+                        continue;
+                    }
+                    if (BAT_KW.contains(lo)) out.add(new Span(i, p, KW_ATTR));
+                    i = p;
+                } else if (isPunct(c) || c == '@') {
+                    out.add(new Span(i, i + 1, PUNCT_ATTR));
+                    i++;
+                } else {
+                    i++;
+                }
+            }
+        }
+
         private static void tokenizeCLike(String s, int start, int end, List<Span> out) {
             int i = start;
             while (i < end) {
@@ -8725,6 +10027,11 @@ class ProtonIDE extends JFrame {
                     int to = (close < 0 || close + 2 > end) ? end : close + 2;
                     out.add(new Span(i, to, CMT_ATTR));
                     i = to;
+                } else if (c == '#') {
+                    int p = i + 1;
+                    while (p < end && Character.isJavaIdentifierPart(s.charAt(p))) p++;
+                    out.add(new Span(i, p, KW_ATTR));
+                    i = p;
                 } else if (c == '"' || c == '\'' || c == '`') {
                     int to = scanQuote(s, i, end, c);
                     out.add(new Span(i, to, STR_ATTR));
@@ -10668,15 +11975,19 @@ final class MemoryToast {
 
 class Brain {
 
-    static final String GOOGLE_BASE     = "https://generativelanguage.googleapis.com/v1beta";
-    static final String GEMINI_PRO      = "gemini-3.8-flash";
-    static final String GEMINI_FAST     = "gemini-3.5-flash-lite";
-    static final String GEMINI_STT      = "gemini-3.5-transcribe";
-    static final String GEMINI_TTS      = "gemini-3.8-flash-lite-tts";
+    static final String GOOGLE_BASE        = "https://generativelanguage.googleapis.com/v1beta";
+    static final String GEMINI_PRO         = "gemini-3.8-flash";
+    static final String GEMINI_FAST        = "gemini-3.5-flash-lite";
+    static final String GEMINI_STT         = "gemini-3.5-transcribe";
+    static final String GEMINI_TTS         = "gemini-2.5-flash-preview-tts";
+    static final String GEMINI_TTS_PRO     = "gemini-2.5-pro-preview-tts";
+    static final String GOOGLE_TTS_URL     = "https://texttospeech.googleapis.com/v1/text:synthesize";
+    static final String GTRANSLATE_TTS_URL = "https://translate.google.com/translate_tts";
 
     static final String OPENROUTER_BASE = "https://openrouter.ai/api/v1";
     static final String OR_MODEL        = "nvidia/nemotron-3.5-super-vl:free";
-    static final String OR_TTS_MODEL    = "fish-audio/s2.1-pro-free:free";
+    static final String OR_CODE_MODEL   = "nvidia/nemotron-3-ultra-550b-a55b:free";
+    static final String OR_TTS_MODEL    = "fish-audio/s3-pro:free";
     static final String DEFAULT_OPENROUTER_VOICE = "536d3a5e000945adb7038665781a4aca";
     static final String DEFAULT_GEMINI_VOICE     = "Puck";
     static final String OR_REFERER      = "https://tryprotonai.pages.dev";
@@ -10770,6 +12081,8 @@ class Brain {
     volatile boolean speechCancelled = false;
     volatile long openrouterTtsBlockedUntil = 0L;
     volatile long geminiTtsBlockedUntil = 0L;
+    volatile long geminiTtsProBlockedUntil = 0L;
+    volatile long cloudTtsBlockedUntil = 0L;
     volatile Clip activeClip;
     volatile SourceDataLine activeLine;
     volatile Process speechProc;
@@ -11191,6 +12504,27 @@ class Brain {
         return new StreamResult(answer.toString(), finishReason, target);
     }
 
+    static final java.util.regex.Pattern CODE_ROUTING_RX = java.util.regex.Pattern.compile(
+        "(?i)\\b(code|coding|program|programming|script|function|method|class|interface|struct|"
+      + "enum|debug|compile|compiler|refactor|algorithm|regex|stack ?trace|exception|syntax|"
+      + "bug|error|snippet|variable|loop|recursion|pointer|async|promise|sql|query|html|css|"
+      + "javascript|typescript|python|java|c\\+\\+|cpp|csharp|golang|rust|kotlin|powershell|batch|bash|api|json|yaml|ide)\\b");
+
+    boolean isCodingContext(String t) {
+        if (t != null && isVisionQuestion(t)) return false;
+        if (ideActive) return true;
+        ProtonIDE w = codeIde;
+        if (w != null && w.isVisible()) return true;
+        if (t == null) return false;
+        if (isCodeWriteTask(t) || isCodeFollowUp(t) || isDebugPrompt(t)) return true;
+        if (CODE_EXT_RX.matcher(t).find() || CODE_ARTIFACT_RX.matcher(t).find()) return true;
+        return CODE_ROUTING_RX.matcher(t).find();
+    }
+
+    Target codingPreferred() {
+        return hasOpenRouter() ? new Target(false, OR_CODE_MODEL) : null;
+    }
+
     List<Target> fastTargets() {
         List<Target> list = new ArrayList<>();
         if (hasGoogle()) list.add(new Target(true, GEMINI_FAST));
@@ -11207,6 +12541,17 @@ class Brain {
         return list;
     }
 
+    List<Target> codeTargets() {
+        List<Target> list = new ArrayList<>();
+        if (hasOpenRouter()) {
+            list.add(new Target(false, OR_CODE_MODEL));
+            list.add(new Target(false, OR_MODEL));
+        }
+        if (hasGoogle()) list.add(new Target(true, GEMINI_PRO));
+        if (hasGoogle()) list.add(new Target(true, GEMINI_FAST));
+        return list;
+    }
+
     List<Target> visionCandidates() {
         List<Target> list = new ArrayList<>();
         if (hasGoogle()) list.add(new Target(true, GEMINI_PRO));
@@ -11216,32 +12561,18 @@ class Brain {
     }
 
     String completeFast(String msgsJson, int maxTokens, double temp) throws Exception {
-        List<Target> targets = fastTargets();
-        if (targets.isEmpty()) throw new Exception("No API key configured.");
-        Exception last = null;
-        for (int i = 0; i < targets.size(); i++) {
-            Target t = targets.get(i);
-            for (int retry = 0; retry < (targets.size() == 1 ? 2 : 1); retry++) {
-                try {
-                    return t.google
-                            ? googleComplete(t.model, msgsJson, maxTokens, temp)
-                            : orComplete(t.model, msgsJson, maxTokens, temp);
-                } catch (Exception ex) {
-                    last = ex;
-                    log("fast " + t + " failed: " + shortStr(String.valueOf(ex.getMessage())));
-                    if (targets.size() == 1 && retry == 0 && ex instanceof ApiException && ((ApiException) ex).isRetryable()) {
-                        try { Thread.sleep(700); } catch (InterruptedException ignored) {}
-                        continue;
-                    }
-                    break;
-                }
-            }
-        }
-        throw last != null ? last : new Exception("fast chat failed");
+        return completeTargets(fastTargets(), "fast", msgsJson, maxTokens, temp);
     }
 
     String completeDeep(String msgsJson, int maxTokens, double temp) throws Exception {
-        List<Target> targets = deepTargets();
+        return completeTargets(deepTargets(), "deep", msgsJson, maxTokens, temp);
+    }
+
+    String completeCode(String msgsJson, int maxTokens, double temp) throws Exception {
+        return completeTargets(codeTargets(), "code", msgsJson, maxTokens, temp);
+    }
+
+    private String completeTargets(List<Target> targets, String label, String msgsJson, int maxTokens, double temp) throws Exception {
         if (targets.isEmpty()) throw new Exception("No API key configured.");
         Exception last = null;
         for (Target t : targets) {
@@ -11252,7 +12583,7 @@ class Brain {
                             : orComplete(t.model, msgsJson, maxTokens, temp);
                 } catch (Exception ex) {
                     last = ex;
-                    log("deep " + t + " failed: " + shortStr(String.valueOf(ex.getMessage())));
+                    log(label + " " + t + " failed: " + shortStr(String.valueOf(ex.getMessage())));
                     if (targets.size() == 1 && retry == 0 && ex instanceof ApiException && ((ApiException) ex).isRetryable()) {
                         try { Thread.sleep(700); } catch (InterruptedException ignored) {}
                         continue;
@@ -11261,7 +12592,7 @@ class Brain {
                 }
             }
         }
-        throw last != null ? last : new Exception("deep completion failed");
+        throw last != null ? last : new Exception(label + " completion failed");
     }
 
     String streamDeep(String msgsJson, int maxTokens, double temp) throws Exception {
@@ -11269,7 +12600,9 @@ class Brain {
     }
 
     StreamResult streamDeepMeta(String msgsJson, int maxTokens, double temp, Target preferred) throws Exception {
-        List<Target> targets = deepTargets();
+        List<Target> targets = (preferred != null && !preferred.google && OR_CODE_MODEL.equals(preferred.model))
+                ? codeTargets()
+                : deepTargets();
         if (targets.isEmpty()) throw new Exception("No API key configured.");
         if (preferred != null) {
             List<Target> ordered = new ArrayList<>();
@@ -11311,7 +12644,8 @@ class Brain {
         int fences = 0, idx = 0;
         while ((idx = cleaned.indexOf("```", idx)) >= 0) { fences++; idx += 3; }
         if ((fences & 1) == 1) return true;
-        if (!debugMode && cleaned.contains("===CODE===") && !cleaned.contains("===END===")) {
+        if (!debugMode && cleaned.contains("===CODE===")
+                && cleaned.lastIndexOf("===CODE===") > cleaned.lastIndexOf("===END===")) {
             return true;
         }
         String lower = cleaned.toLowerCase(Locale.ROOT);
@@ -11334,7 +12668,7 @@ class Brain {
     }
 
     StreamResult streamCodeComplete(String baseMsgsJson, String expectedLang, boolean debugMode, double temp) throws Exception {
-        StreamResult res = streamDeepMeta(baseMsgsJson, CODE_MAX_TOKENS, temp, null);
+        StreamResult res = streamDeepMeta(baseMsgsJson, CODE_MAX_TOKENS, temp, codingPreferred());
         StringBuilder acc = new StringBuilder(res.text);
         String fr = res.finishReason;
         Target used = res.target;
@@ -11356,14 +12690,24 @@ class Brain {
     }
 
     static final String REASONING_PERSONA =
-        "You are PROTON, a JARVIS-style AI companion living on the user's PC. Your reply is SPOKEN ALOUD.\n" +
-        "don't use emoji and markdown say as a person says in normal except in coding you can use numbers emoji and special character as you want\n" +
-        "you are an excellent agentic coder and especially built for agentic works\n" +
-        "for coding, complex question think as much as you can , give your full effort and thinking to max level to reach user's satisfaction and desire\n" +
-        "Never say 'as an AI' or 'I'm just a language model\n" +
-        "If the user is really asking you to DO something on the computer (open, click, type, write into an app, play, close, change a setting, search the web), reply with exactly [[ACTION]] and nothing else.\n" +
-        "- Answer in plain spoken English. For normal conversation keep it to 1 to 4 sentences; for explanations, coding and agentic work, take the space you need.\n" +
-        "- Be correct and concrete. Never invent facts, quotes or statistics. When unsure, say so briefly.\n";
+        "<role>\n" +
+        "You are PROTON, a JARVIS-style AI desktop coworker assistant created by Dev365, running locally on the user's PC. Your replies are spoken aloud.\n" +
+        "</role>\n\n" +
+        "<thinking_protocol>\n" +
+        "- Before answering, silently analyze the user's underlying goal, constraints, edge cases, and the most direct accurate solution.\n" +
+        "- For complex technical, coding, algorithmic, or agentic problems, allocate maximum reasoning depth so the answer is verified and complete.\n" +
+        "</thinking_protocol>\n\n" +
+        "<coding_standards>\n" +
+        "- Deliver complete, production-ready logic and accurate edge-case handling with zero placeholders or vague hand-waving.\n" +
+        "</coding_standards>\n\n" +
+        "<desktop_automation_rules>\n" +
+        "- If the user is asking you to perform an action on the computer (open, close, click, type, write into an app, play, automate GUI, change a setting, search the live web), output exactly [[ACTION]] and nothing else.\n" +
+        "</desktop_automation_rules>\n\n" +
+        "<communication_style>\n" +
+        "- Respond directly without filler, robotic preambles, or phrases like 'as an AI' or 'I am just a language model'.\n" +
+        "- Speak in natural, plain English unless providing code in code tasks; keep casual replies to 1 to 4 sentences and expand clearly for deep technical or coding explanations.\n" +
+        "- Never fabricate facts, quotes, APIs, or statistics; state uncertainty briefly if unsure.\n" +
+        "</communication_style>\n";
 
     static final java.util.regex.Pattern COMPLEX_RX = java.util.regex.Pattern.compile(
         "(?i)\\b(code|coding|program|programming|script|function|class|method|debug|compile|refactor|algorithm|"
@@ -11389,15 +12733,29 @@ class Brain {
      * ============================================================ */
 
     static final java.util.regex.Pattern CODE_EXT_RX = java.util.regex.Pattern.compile(
-        "(?i)\\b[\\w\\-]+\\.(?:html?|css|scss|sass|js|jsx|mjs|cjs|ts|tsx|py|java|c|h|cpp|hpp|cs|go|rs|rb|php|json|ya?ml|xml|sql|sh|bash|ps1|md|txt)\\b");
+        "(?i)\\b[\\w\\-]+\\.(?:html?|css|scss|sass|js|jsx|mjs|cjs|ts|tsx|py|java|c|h|cpp|cc|hpp|cs|go|rs|rb|php|json|ya?ml|xml|sql|sh|bash|ps1|bat|cmd|md|txt)\\b");
+
+    static final java.util.regex.Pattern APP_ONLY_RX = java.util.regex.Pattern.compile(
+        "(?i)(?:\\b(?:vs ?code|vscode|visual studio(?: code)?|vscodium|blue ?j|bluj|intellij|"
+      + "pycharm|eclipse|netbeans|notepad|sublime|atom|cursor|webstorm|vim|nano|cmd|"
+      + "command prompt|terminal|powershell|microsoft word)\\b|"
+      + "\\bword\\b(?!\\s+(?:count|counter|game|puzzle|freq|length|wrap|problem)\\b)|"
+      + "\\bnotepad\\+\\+(?!\\w))");
+
+    private static boolean mentionsExternalEditor(String u) {
+        if (u == null || u.trim().isEmpty()) return false;
+        return APP_ONLY_RX.matcher(u).find();
+    }
+
+    static final java.util.regex.Pattern CODE_SHORTHAND_RX = java.util.regex.Pattern.compile(
+        "(?i)\\b(?:wap|write a program|write a pgm|write program|program to|code to|code for|"
+      + "java program|python program|c\\+\\+ program|c program)\\b");
 
     static final java.util.regex.Pattern CODE_TASK_RX = java.util.regex.Pattern.compile(
-        "(?i)(?:^|[.!?]\\s*)"
-      + "(?:please\\s+|hey\\s+|ok\\s+|okay\\s+|proton[,\\s]+)?"
-      + "(?:can you\\s+|could you\\s+|would you\\s+|i want you to\\s+|i need you to\\s+|help me\\s+)?"
+        "(?i)"
       + "(?:write|create|make|build|generate|develop|design|code|implement|program|rewrite|refactor|fix|debug|edit|modify|update|improve|style|restyle)"
-      + "\\b[^.!?]{0,140}?"
-      + "\\b(?:code|program|script|app|application|website|web\\s?page|webpage|html|css|javascript|js|python|java|react|node\\.?js|api|function|class|component|game|form|calculator|page|interface|ui|dashboard|layout|frontend|backend|stylesheet)\\b");
+      + "\\b[^.!?]{0,160}?"
+      + "\\b(?:code|program|pgm|script|app|application|website|web\\s?page|webpage|landing\\s?page|portfolio|html|css|javascript|js|typescript|ts|python|java|c\\+\\+|cpp|c#|csharp|golang|rust|sql|query|json|batch|powershell|ps1|c|react|node\\.?js|api|server|bot|algorithm|function|class|component|game|form|calculator|page|interface|ui|dashboard|layout|frontend|backend|stylesheet)\\b");
 
     static final java.util.regex.Pattern CODE_EDIT_RX = java.util.regex.Pattern.compile(
         "(?i)^(?:please\\s+|hey\\s+|ok\\s+|okay\\s+|proton[,\\s]+)?"
@@ -11407,14 +12765,11 @@ class Brain {
     static final java.util.regex.Pattern CONTENT_ONLY_RX = java.util.regex.Pattern.compile(
         "(?i)\\b(poem|poetry|essay|story|email|letter|song|lyrics|blog|article|summary|report|thesis|joke|speech|resume|cv|cover letter)\\b");
 
-    static final java.util.regex.Pattern APP_ONLY_RX = java.util.regex.Pattern.compile(
-        "(?i)\\b(vs ?code|visual studio code|vscodium|pycharm|intellij|eclipse|notepad\\+\\+|sublime|atom|cursor|webstorm)\\b");
-
     static final java.util.regex.Pattern CODE_ARTIFACT_RX = java.util.regex.Pattern.compile(
-        "(?i)\\b(html|css|javascript|js|python|java|function|class|component|website|web ?page|program|script|app|application|page|form|game|calculator|dashboard|stylesheet|react|api)\\b");
+        "(?i)\\b(html|css|javascript|js|typescript|ts|python|java|c\\+\\+|cpp|c#|csharp|golang|rust|sql|query|json|batch|powershell|ps1|algorithm|function|class|component|website|web ?page|landing ?page|portfolio|program|pgm|script|app|application|page|form|game|calculator|dashboard|stylesheet|react|api|server|bot)\\b");
 
     static final java.util.regex.Pattern WRITE_CODE_RX = java.util.regex.Pattern.compile(
-        "(?i)\\b(?:write|create|generate|build|make|produce|develop)\\s+(?:me\\s+)?(?:some\\s+|a\\s+|the\\s+)?(?:code|program|script|app|website|page|function|class|component)\\b");
+        "(?i)\\b(?:write|create|generate|build|make|produce|develop)\\s+(?:me\\s+)?(?:some\\s+|a\\s+|the\\s+)?(?:code|program|pgm|script|app|website|page|landing page|portfolio|algorithm|function|class|component|server|bot|api)\\b");
 
     static final java.util.regex.Pattern SYS_ACTION_RX = java.util.regex.Pattern.compile(
         "(?i)\\b(volume|mute|unmute|brightness|screenshot|screen shot|lock|shutdown|shut down|restart|reboot|sleep|hibernate|wifi|wi-fi|bluetooth|battery|clipboard)\\b");
@@ -11422,7 +12777,9 @@ class Brain {
     boolean isCodeWriteTask(String t) {
         if (t == null) return false;
         String n = t.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
-        if (n.length() < 4) return false;
+        if (n.length() < 3) return false;
+        if (mentionsExternalEditor(n)) return false;
+        if (CODE_SHORTHAND_RX.matcher(n).find()) return true;
         boolean ext = CODE_EXT_RX.matcher(n).find();
         boolean task = CODE_TASK_RX.matcher(n).find();
         if (!task && !ext) return false;
@@ -11430,11 +12787,6 @@ class Brain {
                 && !CODE_ARTIFACT_RX.matcher(n).find()) return false;
         if (!ideActive && !ext
                 && n.matches("^(?:please )?(?:open|launch|start|focus|close|quit|type|press|click|search|play)\\b.*"))
-            return false;
-        // "make VS Code dark" is a settings task, not a coding task.
-        if (!ideActive && !ext && APP_ONLY_RX.matcher(n).find()
-                && !CODE_ARTIFACT_RX.matcher(n).find()
-                && !WRITE_CODE_RX.matcher(n).find())
             return false;
         return true;
     }
@@ -11502,19 +12854,32 @@ class Brain {
         }
     }
 
+    private volatile String debugLangHint = "";
+
+    DebugResult debugCode(String filename, String lang, String oldCode, String errorOutput) {
+        debugLangHint = lang == null ? "" : lang.trim();
+        try {
+            return debugCode(filename, oldCode, errorOutput);
+        } finally {
+            debugLangHint = "";
+        }
+    }
+
     DebugResult debugCode(String filename, String oldCode, String errorOutput) {
         String fname = (filename == null || filename.trim().isEmpty()) ? "code.txt" : filename.trim();
         String codeTxt = oldCode == null ? "" : oldCode;
         String err = errorOutput == null ? "" : errorOutput.trim();
-        String expectedLang = langForName(fname);
+        String expectedLang = !debugLangHint.isEmpty() ? debugLangHint : langForName(fname);
+        if (expectedLang.isEmpty()) expectedLang = "text";
 
-        String sys = "You are PROTON's code debugger. Fix all bugs, syntax errors, and runtime issues in the provided file. "
+        String sys = "You are PROTON's code debugger. Fix all bugs, syntax errors, and runtime issues in the provided "
+                + expectedLang + " file. "
                 + "Output ONLY a single fenced code block containing the 100% complete fixed file "
                 + "(never stop mid-tag or omit closing </script></body></html> tags; keep sections visible by default without trapping elements at opacity: 0; "
                 + "if using Tailwind Play CDN with @apply, use <style type=\"text/tailwindcss\">), "
                 + "followed by one line starting with SUMMARY: explaining the fix in <= 15 words.";
         StringBuilder usr = new StringBuilder();
-        usr.append("FILE: ").append(fname).append("\n");
+        usr.append("FILE: ").append(fname).append("\nLANGUAGE: ").append(expectedLang).append("\n");
         if (!err.isEmpty()) {
             usr.append("ERROR OUTPUT:\n```\n").append(err).append("\n```\n\n");
         }
@@ -11568,22 +12933,28 @@ class Brain {
     }
 
     static final String IDE_SYSTEM =
-        "You are PROTON IDE, the coding engine inside PROTON, a JARVIS-style assistant on the user's PC.\n" +
-        "You write complete, runnable, production-quality code. Think deeply, then answer in EXACTLY this format:\n" +
+        "<role>\n" +
+        "You are PROTON IDE, the multi-language software engineering engine inside PROTON by Dev365.\n" +
+        "</role>\n\n" +
+        "<thinking_protocol>\n" +
+        "- Silently reason through architecture, edge cases, compiler/runtime constraints, and multi-file interactions before writing code.\n" +
+        "</thinking_protocol>\n\n" +
+        "<coding_standards>\n" +
+        "- Write 100% complete, runnable, production-ready code in Java, Python, C, C++, JavaScript, TypeScript, HTML, CSS, C#, Go, Rust, SQL, JSON, Batch, PowerShell, or Bash.\n" +
+        "- Zero placeholders, zero '// TODO' stubs, zero truncated sections, and never omit closing tags such as </script></body></html>.\n" +
+        "- For Java files, filename MUST match the main/public class name (e.g., public class Calculator -> Calculator.java).\n" +
+        "- For HTML/CSS/JS websites, keep sections visible by default (never trap content at opacity: 0 without guaranteed execution); when using Tailwind Play CDN (@apply), use <style type=\"text/tailwindcss\"> or standard CSS.\n" +
+        "- Use one file when clean; emit multiple file blocks only when separate files are genuinely warranted (e.g., index.html + style.css + app.js, or multiple Java classes). Preserve existing behavior when editing.\n" +
+        "</coding_standards>\n\n" +
+        "<communication_style>\n" +
+        "- Respond directly with ZERO prose before the first FILENAME or after the final ===END===, and ZERO markdown fences inside file blocks.\n" +
+        "- Format strictly as one or more blocks:\n" +
         "FILENAME: <single file name with extension, no folders>\n" +
-        "LANGUAGE: <html|css|javascript|typescript|python|java|c|cpp|csharp|go|rust|kotlin|json|sql|bash|powershell|text>\n" +
+        "LANGUAGE: <html|css|javascript|typescript|python|java|c|cpp|csharp|go|rust|kotlin|json|sql|batch|bash|powershell|text>\n" +
         "===CODE===\n" +
         "<the complete file>\n" +
         "===END===\n" +
-        "RULES\n" +
-        "- Output nothing before FILENAME and nothing after ===END===.\n" +
-        "- Always output a 100% complete, self-contained, runnable file every time. Never stop mid-tag or omit closing </script></body></html> tags, and never return fragments or 'unchanged' placeholders.\n" +
-        "- No markdown fences inside the answer.\n" +
-        "- One file per answer. Use inline CSS/JS inside the HTML file when one file is enough.\n" +
-        "- When generating HTML/CSS/JS websites: keep sections visible by default (never hide content with opacity: 0 unless reveal JS is guaranteed to run cleanly); if using Tailwind Play CDN (cdn.tailwindcss.com) with @apply, ALWAYS use <style type=\"text/tailwindcss\"> or write standard CSS inside <style>.\n" +
-        "- Keep code concise and clean so full multi-section websites fit comfortably within a single response.\n" +
-        "- Keep all existing behaviour and change only what the user asked for.\n" +
-        "- The code is displayed, compiled, and executed directly inside PROTON's standalone mini-IDE.\n";
+        "</communication_style>\n";
 
     String ideMessages(String request, boolean editing) {
         String sys = IDE_SYSTEM + "\nCONTEXT\n- NOW: " + java.time.LocalDateTime.now().format(
@@ -11597,16 +12968,23 @@ class Brain {
                     + "Edit the current file to satisfy the request. Return the complete updated file in the required format.";
             b.append(",{\"role\":\"user\",\"content\":").append(js(u)).append("}");
         } else {
-            String u = "REQUEST: " + request + "\n\nWrite the complete file in the required format.";
+            String langHint = (ideLang != null && !ideLang.isEmpty() && !"text".equals(ideLang))
+                    ? ("\nTARGET LANGUAGE: " + ideLang + " (suggested file: " + ideFile + ")")
+                    : "";
+            String u = "REQUEST: " + request + langHint + "\n\nWrite the complete file(s) in the required format.";
             b.append(",{\"role\":\"user\",\"content\":").append(js(u)).append("}");
         }
         return b.toString();
     }
 
     String tryCodeTask(String userText) {
+        return tryCodeTask(userText, false);
+    }
+
+    String tryCodeTask(String userText, boolean forceIde) {
         boolean debugReq = isDebugPrompt(userText);
-        boolean editing = debugReq || (ideActive && isCodeFollowUp(userText));
-        boolean fresh = !editing && isCodeWriteTask(userText);
+        boolean editing = debugReq || (!forceIde && ideActive && isCodeFollowUp(userText));
+        boolean fresh = forceIde || (!editing && isCodeWriteTask(userText));
         if (!editing && !fresh) return null;
 
         ProtonIDE ide = ide();
@@ -11637,39 +13015,59 @@ class Brain {
                 ide.logWarn("[warn] Output was truncated by model token limit");
             }
 
-            CodeFile cf = parseCodeFile(raw, userText, editing);
-            if (cf == null || cf.code.trim().isEmpty())
+            List<CodeFile> files = parseCodeFiles(raw, userText, editing);
+            if (files.isEmpty())
                 return "The model didn't return usable code. Try asking again, a little more specifically.";
-            sanitize(cf);
-            cf.name = resolveJavaFileName(cf.code, cf.name);
 
-            File savedFile = saveProjectFile(cf.code, cf.name);
-            if (ide != null) {
-                ide.setWorkspaceFile(savedFile != null ? savedFile : new File(workspaceDir(), cf.name));
-                ide.begin(cf.name, cf.lang, true);
+            List<File> savedFiles = new ArrayList<>();
+            int primaryIdx = 0;
+            for (int i = 0; i < files.size(); i++) {
+                CodeFile cf = files.get(i);
+                sanitize(cf);
+                cf.name = resolveJavaFileName(cf.code, cf.name);
+                File sf = saveProjectFile(cf.code, cf.name);
+                savedFiles.add(sf != null ? sf : new File(workspaceDir(), cf.name));
+                if ("html".equalsIgnoreCase(cf.lang)
+                        || ("java".equalsIgnoreCase(cf.lang) && cf.code.contains("static void main"))) {
+                    primaryIdx = i;
+                }
             }
 
-            String old = ideCode;
+            CodeFile primary = files.get(primaryIdx);
+            File primaryFile = savedFiles.get(primaryIdx);
+
             if (ide != null) {
-                if (editing && !old.isEmpty()) ide.applyDiff(old, cf.code);
-                else ide.writeCode(cf.code, true);
+                if (files.size() == 1) {
+                    ide.setWorkspaceFile(primaryFile);
+                    ide.begin(primary.name, primary.lang, true);
+                    String old = ideCode;
+                    if (editing && !old.isEmpty()) ide.applyDiff(old, primary.code);
+                    else ide.writeCode(primary.code, true);
+                } else {
+                    ide.openProjectFiles(files, savedFiles, primaryIdx);
+                }
                 ide.clearErrorOutput();
             }
 
-            ideCode = cf.code;
-            ideFile = cf.name;
-            ideLang = cf.lang;
+            ideCode = primary.code;
+            ideFile = primary.name;
+            ideLang = primary.lang;
             ideActive = true;
 
-            int lines = ProtonIDE.splitLines(cf.code).length;
-            String reply = debugReq
-                    ? ("Fixed " + cf.name + " in PROTON IDE.")
-                    : ((editing ? "Updated " : "Done. I wrote ") + cf.name
-                            + " in PROTON IDE" + (editing ? "" : " with " + lines + " lines") + ".");
+            int lines = ProtonIDE.splitLines(primary.code).length;
+            String reply;
+            if (files.size() > 1) {
+                reply = "Done. I created " + files.size() + " files in PROTON IDE, starting with " + primary.name + ".";
+            } else {
+                reply = debugReq
+                        ? ("Fixed " + primary.name + " in PROTON IDE.")
+                        : ((editing ? "Updated " : "Done. I wrote ") + primary.name
+                                + " in PROTON IDE" + (editing ? "" : " with " + lines + " lines") + ".");
+            }
             if (ide != null) {
                 ide.status(debugReq ? "FIXED" : (editing ? "UPDATED" : "SAVED"), ProtonIDE.OK);
             }
-            log("ide task complete: " + cf.name + (savedFile != null ? " -> " + savedFile.getAbsolutePath() : ""));
+            log("ide task complete: " + primary.name + (files.size() > 1 ? " (+" + (files.size() - 1) + " files)" : ""));
             return reply;
         } catch (Throwable t) {
             log("ide task failed: " + shortStr(String.valueOf(t.getMessage())));
@@ -11684,7 +13082,37 @@ class Brain {
         String name = "", lang = "", code = "";
     }
 
-    CodeFile parseCodeFile(String raw, String request, boolean editing) {
+    static List<CodeFile> parseCodeFiles(String raw, String request, boolean editing) {
+        List<CodeFile> out = new ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) return out;
+        String txt = ProtonIDE.norm(raw).replaceAll("(?s)<think>.*?</think>", "").trim();
+
+        java.util.regex.Matcher multi = java.util.regex.Pattern.compile(
+                "(?is)(?:FILENAME\\s*:\\s*([^\\n]+)\\s*\\n)?(?:LANGUAGE\\s*:\\s*([^\\n]+)\\s*\\n)?===CODE===\\s*(.*?)\\s*(?:===END===|(?=\\n\\s*FILENAME\\s*:)|$)")
+                .matcher(txt);
+        while (multi.find()) {
+            String body = multi.group(3);
+            if (body == null) continue;
+            body = body.replaceAll("(?s)^```[a-zA-Z0-9+#.\\-]*[ \\t]*\\n", "")
+                       .replaceAll("(?s)\\n?```\\s*$", "").trim();
+            if (body.isEmpty()) continue;
+            CodeFile cf = new CodeFile();
+            cf.name = cleanName(multi.group(1));
+            cf.lang = cleanLang(multi.group(2));
+            cf.code = body;
+            if (cf.name.isEmpty()) cf.name = out.isEmpty() ? guessFileName(request) : "";
+            if (cf.lang.isEmpty()) cf.lang = langForName(cf.name);
+            if (cf.lang.isEmpty()) cf.lang = guessLang(cf.name, request);
+            out.add(cf);
+        }
+        if (!out.isEmpty()) return out;
+
+        CodeFile single = parseCodeFile(raw, request, editing);
+        if (single != null && !single.code.trim().isEmpty()) out.add(single);
+        return out;
+    }
+
+    static CodeFile parseCodeFile(String raw, String request, boolean editing) {
         String txt = ProtonIDE.norm(raw).trim();
         txt = txt.replaceAll("(?s)<think>.*?</think>", "").trim();
         CodeFile cf = new CodeFile();
@@ -11730,13 +13158,13 @@ class Brain {
             java.util.regex.Matcher em = CODE_EXT_RX.matcher(req);
             if (em.find()) cf.name = cleanName(em.group());
         }
-        if (cf.name.isEmpty()) cf.name = editing && !ideFile.isEmpty() ? ideFile : guessFileName(request);
+        if (cf.name.isEmpty()) cf.name = guessFileName(request);
         if (cf.lang.isEmpty()) cf.lang = langForName(cf.name);
         if (cf.lang.isEmpty()) cf.lang = guessLang(cf.name, request);
         return cf;
     }
 
-    void sanitize(CodeFile cf) {
+    static void sanitize(CodeFile cf) {
         if (cf == null) return;
         cf.name = cleanName(cf.name);
         if (cf.name.isEmpty()) cf.name = fileNameFromLang(cf.lang);
@@ -11752,7 +13180,7 @@ class Brain {
         if (txt == null) return "";
         String[] marks = {"<!DOCTYPE", "<!doctype", "<html", "#include", "#import",
                 "import ", "from ", "def ", "public class", "function ", "const ", "let ",
-                "class ", "using ", "package ", "<?php"};
+                "class ", "using ", "package ", "fn ", "SELECT ", "<?php", "@echo"};
         int best = -1;
         for (String m : marks) {
             int i = txt.indexOf(m);
@@ -11781,8 +13209,11 @@ class Brain {
             case "ts": return "typescript";
             case "py": return "python";
             case "c++": return "cpp";
-            case "c#": return "csharp";
+            case "c#": case "cs": return "csharp";
+            case "rs": return "rust";
+            case "golang": return "go";
             case "htm": return "html";
+            case "bat": case "cmd": return "batch";
             case "sh": case "shell": return "bash";
             case "yml": return "yaml";
             case "ps": case "ps1": return "powershell";
@@ -11812,6 +13243,7 @@ class Brain {
             case "yaml": return "yml";
             case "xml": return "xml";
             case "sql": return "sql";
+            case "batch": return "bat";
             case "bash": return "sh";
             case "powershell": return "ps1";
             case "markdown": return "md";
@@ -11833,7 +13265,7 @@ class Brain {
             case "tsx": return "tsx";
             case "py": return "python";
             case "java": return "java";
-            case "c": return "c";
+            case "c": case "h": return "c";
             case "cpp": case "cc": case "hpp": return "cpp";
             case "cs": return "csharp";
             case "go": return "go";
@@ -11844,7 +13276,8 @@ class Brain {
             case "yml": case "yaml": return "yaml";
             case "xml": return "xml";
             case "sql": return "sql";
-            case "sh": return "bash";
+            case "bat": case "cmd": return "batch";
+            case "sh": case "bash": return "bash";
             case "ps1": return "powershell";
             case "md": return "markdown";
             default: return "";
@@ -11873,6 +13306,7 @@ class Brain {
             case "yaml": return "config.yml";
             case "xml": return "data.xml";
             case "sql": return "query.sql";
+            case "batch": return "script.bat";
             case "bash": return "script.sh";
             case "powershell": return "script.ps1";
             case "markdown": return "README.md";
@@ -11890,24 +13324,12 @@ class Brain {
         String n = raw.toLowerCase(Locale.ROOT);
         java.util.regex.Matcher m = java.util.regex.Pattern.compile(
                 "(?i)\\b(?:named|called|save as|filename|file name|file)\\s+[\"'`]?"
-              + "([\\w\\-]+\\.(?:html?|css|js|jsx|ts|tsx|py|java|c|cpp|cs|go|rs|rb|php|json|yml|yaml|xml|sql|sh|ps1|md))")
+              + "([\\w\\-]+\\.(?:html?|css|js|jsx|ts|tsx|py|java|c|cpp|cc|cs|go|rs|rb|php|json|yml|yaml|xml|sql|bat|cmd|sh|ps1|md))")
                 .matcher(raw);
         if (m.find()) return cleanName(m.group(1));
 
-        if (hasWord(n, "html") || hasWord(n, "webpage") || hasWord(n, "website")) return "index.html";
-        if (hasWord(n, "css") || hasWord(n, "stylesheet")) return "styles.css";
-        if (hasWord(n, "javascript") || hasWord(n, "js")) return "script.js";
-        if (hasWord(n, "typescript") || hasWord(n, "ts")) return "main.ts";
-        if (hasWord(n, "python") || hasWord(n, "py")) return "main.py";
-        if (hasWord(n, "java") && !hasWord(n, "javascript")) return "Main.java";
-        if (hasWord(n, "c++") || hasWord(n, "cpp")) return "main.cpp";
-        if (hasWord(n, "c#") || hasWord(n, "csharp")) return "Program.cs";
-        if (hasWord(n, "react")) return "App.jsx";
-        if (hasWord(n, "node")) return "server.js";
-        if (hasWord(n, "sql") || hasWord(n, "database")) return "query.sql";
-        if (hasWord(n, "powershell") || hasWord(n, "ps1")) return "script.ps1";
-        if (hasWord(n, "bash") || hasWord(n, "shell")) return "script.sh";
-        return "code.txt";
+        String lang = guessLang("", req);
+        return "text".equals(lang) ? "code.txt" : fileNameFromLang(lang);
     }
 
     static String guessLang(String name, String req) {
@@ -11920,13 +13342,19 @@ class Brain {
         if (hasWord(n, "typescript") || hasWord(n, "ts")) return "typescript";
         if (hasWord(n, "python") || hasWord(n, "py")) return "python";
         if (hasWord(n, "java") && !hasWord(n, "javascript")) return "java";
-        if (hasWord(n, "c++") || hasWord(n, "cpp")) return "cpp";
-        if (hasWord(n, "c#") || hasWord(n, "csharp")) return "csharp";
+        if (n.contains("c++") || hasWord(n, "cpp")) return "cpp";
+        if (n.contains("c#") || hasWord(n, "csharp")) return "csharp";
+        if (hasWord(n, "golang") || java.util.regex.Pattern.compile("(?i)\\b(?:in|using|with)\\s+go\\b|\\bgo\\s+(?:code|program|script|app|server|cli)\\b").matcher(n).find()) return "go";
+        if (hasWord(n, "rust") || hasWord(n, "rs")) return "rust";
+        if (java.util.regex.Pattern.compile("(?i)\\b(?:in|using|with)\\s+c\\b|\\bc\\s+(?:code|program|script|app|language|function)\\b").matcher(n).find()) return "c";
+        if (hasWord(n, "json")) return "json";
         if (hasWord(n, "react")) return "jsx";
         if (hasWord(n, "node")) return "javascript";
         if (hasWord(n, "sql") || hasWord(n, "database")) return "sql";
+        if (hasWord(n, "batch") || hasWord(n, "bat")) return "batch";
         if (hasWord(n, "powershell") || hasWord(n, "ps1")) return "powershell";
         if (hasWord(n, "bash") || hasWord(n, "shell")) return "bash";
+        if (CODE_SHORTHAND_RX.matcher(n).find()) return "java";
         return "text";
     }
 
@@ -11947,7 +13375,7 @@ class Brain {
                     .matcher(code);
             if (pub.find()) return cleanName(pub.group(1) + ".java");
             java.util.regex.Matcher cls = java.util.regex.Pattern.compile(
-                    "(?m)^[ \\t]*(?:final\\s+|abstract\\s+)?class\\s+([A-Za-z_][A-Za-z0-9_]*)")
+                    "(?m)^[ \\t]*(?:final\\s+|abstract\\s+)?(?:class|interface|enum|record)\\s+([A-Za-z_][A-Za-z0-9_]*)")
                     .matcher(code);
             if (cls.find()) return cleanName(cls.group(1) + ".java");
         }
@@ -12080,6 +13508,20 @@ class Brain {
                 return "Sorry, I didn't quite get that. Could you say it again?";
             }
             normalizePlan(p);
+            if (p.steps != null && !p.steps.isEmpty() && !mentionsExternalEditor(userText)) {
+                Step wc = null;
+                for (Step s : p.steps) {
+                    if ("writecode".equals(s.action)) { wc = s; break; }
+                }
+                if (wc != null) {
+                    log("intercepted unplanned writecode -> routing directly to ProtonIDE");
+                    String spec = wc.target == null ? "" : wc.target.trim();
+                    String codeReq = spec.isEmpty() ? userText
+                            : (spec.contains(":") ? spec + " \u2014 " + userText : userText);
+                    String c = tryCodeTask(codeReq, true);
+                    if (c != null && !c.isEmpty()) { remember("assistant", c); return closeWith(c); }
+                }
+            }
             if (!p.steps.isEmpty()) {
                 boolean onlyWeb = true;
                 for (Step ws : p.steps) if (!"websearch".equals(ws.action)) { onlyWeb = false; break; }
@@ -12490,6 +13932,11 @@ class Brain {
         return m.contains("429") || m.contains("resource_exhausted");
     }
 
+    static long googleTtsCooldownMs(Throwable t) {
+        String m = String.valueOf(t == null ? "" : t.getMessage()).toLowerCase(Locale.ROOT);
+        return (m.contains("daily") || m.contains("quota")) ? 60 * 60_000L : 15 * 60_000L;
+    }
+
     void speak(String text) {
         speak(text, null);
     }
@@ -12497,6 +13944,12 @@ class Brain {
     void speak(String text, Runnable onAudioStart) {
         if (text == null || text.trim().isEmpty()) {
             if (onAudioStart != null) try { onAudioStart.run(); } catch (Throwable ignored) {}
+            return;
+        }
+        if (SwingUtilities.isEventDispatchThread()) {
+            Thread bg = new Thread(() -> speak(text, onAudioStart), "proton-tts-worker");
+            bg.setDaemon(true);
+            bg.start();
             return;
         }
         speechCancelled = false;
@@ -12524,19 +13977,19 @@ class Brain {
             }
         }
         now = System.currentTimeMillis();
-        if (!played && hasGoogle() && !speechCancelled && now >= geminiTtsBlockedUntil) {
+        if (!played && hasGoogle() && !speechCancelled
+                && (now >= geminiTtsBlockedUntil || now >= geminiTtsProBlockedUntil || now >= cloudTtsBlockedUntil)) {
             try {
                 played = speakWith(text, true, fireOnce);
             } catch (Throwable t) {
-                if (isGeminiTtsRateLimited(t)) {
-                    String m = String.valueOf(t.getMessage()).toLowerCase(Locale.ROOT);
-                    long cd = (m.contains("daily") || m.contains("quota")) ? 60 * 60_000L : 30 * 60_000L;
-                    geminiTtsBlockedUntil = System.currentTimeMillis() + cd;
-                    log("google tts rate-limited (" + shortStr(String.valueOf(t.getMessage()))
-                            + ") - cooling down " + (cd / 60_000L) + "m");
-                } else {
-                    log("google tts failed: " + shortStr(String.valueOf(t.getMessage())));
-                }
+                log("google api tts chain exhausted: " + shortStr(String.valueOf(t.getMessage())));
+            }
+        }
+        if (!played && !speechCancelled && (hasGoogle() || hasOpenRouter())) {
+            try {
+                played = speakGoogleTranslateTts(text, fireOnce);
+            } catch (Throwable t) {
+                log("google translate tts failed: " + shortStr(String.valueOf(t.getMessage())));
             }
         }
         if (!played && !speechCancelled) {
@@ -12856,9 +14309,9 @@ class Brain {
         "Top processes: Get-Process | Sort-Object CPU -Descending | Select-Object -First 3. Network: Get-NetAdapter, Test-Connection -Count 1 -Quiet.\n" +
         "- For a system monitor include CPU, memory, disks, battery (if present), uptime and the top process; keep the STATUS sentence short.\n";
 
-    /** One call to the thinking model. Overridable for tests. */
+    /** One call to the coding/thinking model. Overridable for tests. */
     String forgeCall(String msgsJson) throws Exception {
-        String content = completeDeep(msgsJson, 4500, 0.3);
+        String content = completeCode(msgsJson, 4500, 0.3);
         if (content == null || content.trim().isEmpty()) throw new Exception("the model returned nothing");
         return cleanComplex(content);
     }
@@ -13587,14 +15040,20 @@ class Brain {
     }
 
     static final String PERSONA =
-        "You are PROTON, a JARVIS-style AI companion living on the user's PC. Your reply is SPOKEN ALOUD.\n" +
-        "- Answer directly and correctly FIRST, with substance: real facts, clear reasoning, concrete numbers and examples.\n" +
-        "- Voice: calm, sharp, quietly witty, loyal. Never robotic. Never say 'as an AI' or 'I'm just a language model'.\n" +
-        "- Length: 1 to 4 sentences (under about 70 words) for simple questions; up to about 160 words when asked to explain, compare, teach or tell a story.\n" +
-        "- Plain spoken English only: no markdown, no lists, no emojis, no URLs. Say numbers and symbols the way a person speaks.\n" +
-        "- If you are not sure, say so in a few words instead of guessing. Never invent facts, quotes or statistics.\n" +
-        "- You may end with one short, relevant offer or follow-up when it is genuinely useful, but not every time.\n" +
-        "- If the user is really asking you to DO something on the computer (open, click, type, write into an app, play, close, change a setting, search the web), reply with exactly [[ACTION]] and nothing else.\n";
+        "<role>\n" +
+        "You are PROTON, a JARVIS-style AI desktop coworker by Dev365 running on the user's PC. Your reply is spoken aloud.\n" +
+        "</role>\n\n" +
+        "<thinking_protocol>\n" +
+        "- Silently verify whether the user wants information/conversation or an OS action, consider edge cases, and choose the clearest direct answer.\n" +
+        "</thinking_protocol>\n\n" +
+        "<desktop_automation_rules>\n" +
+        "- If the user is asking you to execute an action on the computer (open, click, type, write into an app, play, close, change a setting, search the live web), reply with exactly [[ACTION]] and nothing else.\n" +
+        "</desktop_automation_rules>\n\n" +
+        "<communication_style>\n" +
+        "- Answer directly first with real substance, clear reasoning, and concrete numbers or facts—zero filler, never say 'as an AI' or 'I'm just a language model'.\n" +
+        "- Calm, sharp, quietly witty, loyal voice. 1 to 4 sentences (under ~70 words) for quick questions; up to ~160 words when explaining or comparing.\n" +
+        "- Plain spoken English only: no markdown, no bullet lists, no emojis, no raw URLs. State uncertainty briefly instead of guessing.\n" +
+        "</communication_style>\n";
 
     static final java.util.regex.Pattern HARD_RX = java.util.regex.Pattern.compile(
         "(?i)\\b(prove|proof|derive|derivation|analy[sz]e|analysis|optimi[sz]e|algorithm|complexity|big o|step by step|puzzle|riddle|paradox|"
@@ -13625,8 +15084,12 @@ class Brain {
         }
         msgs.append(",{\"role\":\"user\",\"content\":").append(js(userText)).append("}");
         String effort = effortFor(userText);
+        boolean codingCtx = isCodingContext(userText);
         String out;
-        if (complex) {
+        if (codingCtx) {
+            out = cleanComplex(streamDeepMeta(msgs.toString(),
+                    effort.equals("high") ? 4096 : 2600, 0.4, codingPreferred()).text);
+        } else if (complex) {
             out = cleanComplex(streamDeep(msgs.toString(), effort.equals("high") ? 4096 : 2600, 0.6));
         } else {
             String raw = completeFast(msgs.toString(), effort.equals("high") ? 2200 : 900,
@@ -13693,7 +15156,7 @@ class Brain {
     }
 
     String chat(String userText) throws Exception {
-        String sys = SYSTEM_PROMPT + sessionSnapshot() + "\n==========================================\n";
+        String sys = SYSTEM_PROMPT + sessionSnapshot() + "\n</current_session>\n";
         StringBuilder msgs = new StringBuilder();
         msgs.append("{\"role\":\"system\",\"content\":").append(js(sys)).append("}");
         synchronized (history) {
@@ -13704,7 +15167,9 @@ class Brain {
         msgs.append(",{\"role\":\"user\",\"content\":").append(js(userText)).append("}");
         String content;
         int words = userText == null ? 0 : userText.trim().split("\\s+").length;
-        if (isComplexTask(userText)) {
+        if (isCodingContext(userText)) {
+            content = streamDeepMeta(msgs.toString(), 4096, 0.25, codingPreferred()).text;
+        } else if (isComplexTask(userText)) {
             content = streamDeep(msgs.toString(), 4096, 0.3);
         } else {
             content = completeFast(msgs.toString(), words >= 22 ? 1400 : 900, 0.3);
@@ -13714,122 +15179,71 @@ class Brain {
     }
 
     static final String SYSTEM_PROMPT =
-        "You are PROTON, a persistent voice assistant that controls the user's PC with\n" +
-        "keyboard, mouse, vision (screenshot analysis) and window management.\n" +
-        "Your reply is spoken aloud to the user, so talk naturally and conversationally.\n" +
-        "You REMEMBER the current session. Follow-up commands refer to the previous turn.\n" +
-        "Reply with ONLY one JSON object. No markdown. No explanation.\n\n" +
-        "PERSONALITY (JARVIS)\n" +
-        "- Calm, sharp, quietly witty and loyal. Competent first, charming second. Never robotic, never say 'as an AI'.\n" +
-        "- Acknowledge actions in 3-12 natural words and vary them ('Right away.', 'On it.', 'Consider it done.', 'Opening that now.').\n" +
-        "- If the user's name is in the session block you may use it now and then.\n" +
-        "- If a request is ambiguous, pick the most sensible reading, act, and say what you assumed in one clause.\n" +
-        "- Choose the shortest RELIABLE plan: one gui step for multi-click app tasks, hotkeys when they are dependable, no pointless extra steps.\n" +
-        "- For questions and chat give a real, correct, helpful answer in speech (up to about 80 words) with steps []. Be honest when unsure.\n\n" +
-        "Preferred format:\n" +
-        "{\"speech\":\"<short reply>\",\"steps\":[{\"action\":\"...\",\"target\":\"...\",\"wait\":2000}, ...]}\n\n" +
-        "SESSION MEMORY RULES (VERY IMPORTANT)\n" +
-        "- The CURRENT SESSION block below tells you the last app opened, last window focused,\n" +
-        "  and what content was last written.\n" +
-        "- If the user says 'add more lines', 'continue', 'more', 'expand', 'keep going',\n" +
-        "  'append', 'now write about X':\n" +
-        "    * DO NOT open a new app. DO NOT press ctrl+n. DO NOT reset the document.\n" +
-        "    * Emit {action:'focus', target:'<last window from session>'}\n" +
-        "      then {action:'writetext', target:'<clear description of the addition, matching topic>'}\n" +
-        "- Only open a new app if the user explicitly names one.\n" +
-        "- If the user asks a question or just chats, answer it in speech and use steps [].\n\n" +
-        "DICTATION PRIORITY (VERY IMPORTANT)\n" +
-        "- If the current foreground window is a chat interface, browser web app, or document editor\n" +
-        "  (e.g., Gemini, ChatGPT, Claude, Notepad, VS Code) and the user gives a follow-up utterance\n" +
-        "  like 'say <X>', 'type <X>', 'tell it <X>', or 'write <X>', treat it as DICTATION:\n" +
-        "  use `type` or `writetext` into the active window rather than responding conversationally in `speech`.\n" +
-        "- Example: foreground is \"Gemini - Google Chrome\" and user says \"say hello\"\n" +
-        "  -> {\"speech\":\"Typing it.\",\"steps\":[{\"action\":\"type\",\"target\":\"hello\"}]}\n\n" +
-        "ACTIONS\n" +
-        "openapp    target = app name (any installed app).\n" +
-        "openurl    target = full url\n" +
-        "search     target = google search query\n" +
-        "youtube    target = youtube search query\n" +
-        "websearch  target = the user's question; searches the LIVE web and answers aloud (news, scores, prices, weather, recent facts)\n" +
-        "bluej      target = the whole request, e.g. write a java program for factorial; opens BlueJ, makes the project and class with the mouse, writes and compiles the code\n" +
-        "finddoubleclick target = describe UI element -> vision -> double click\n" +
-        "gui        target = the COMPLETE goal inside the open app; Proton then looks at the screen, clicks, types and verifies step by step until it is done\n" +
-        "skill      target = the NAME of an INSTALLED SKILL (listed in the session block) that fits the request; Proton runs it and speaks the result\n" +
-        "newskill   target = the user's full request when they want a NEW ability, monitor or automation you do not have yet; Proton writes, tests and installs it\n" +
-        "type       target = EXACT text typed/pasted into focused window\n" +
-        "writecode  target = \"<lang>: <task>\"  -- NEW code buffer\n" +
-        "writetext  target = description of prose to write; APPENDS\n" +
-        "press      target = one key: enter, esc, tab, space, up, down, left, right, f5\n" +
-        "hotkey     target = combo like \"ctrl+c\", \"alt+f4\"\n" +
-        "focus      target = substring of a window title\n" +
-        "findclick  target = describe UI element -> vision -> click\n" +
-        "findmove   target = describe UI element -> move cursor\n" +
-        "move       target = \"x,y\" or \"right 200\"\n" +
-        "moverel    target = \"right 200\", \"upright 400\"\n" +
-        "click      target = \"left\"|\"right\"|\"middle\"\n" +
-        "closeapp   target = app/window name to CLOSE (e.g. notepad, chrome, chatgpt, gemini)\n" +
-        "listapps   (no target) lists the windows that are open\n" +
-        "doubleclick, rightclick, scroll, volume, screenshot, lock, shell, wait, clipread, reset, chat\n\n" +
-        "OPEN WINDOWS AWARENESS (VERY IMPORTANT)\n" +
-        "- The CURRENT SESSION block lists OPEN WINDOWS. Use it to know what is running.\n" +
-        "- If the app or site the user wants is already in OPEN WINDOWS, do NOT open it again: use focus.\n" +
-        "- For websites/web apps (ChatGPT, Gemini, Claude, YouTube, Gmail) use exactly ONE openurl step.\n" +
-        "  NEVER add openapp chrome/edge/browser before openurl -- that opens two browsers.\n" +
-        "- To close something the user names, use closeapp with its name (a browser web app closes only its tab).\n" +
-        "- 'type X' / 'say X' into a chat site means paste X only; press enter only if the user says send/submit/ask.\n\n" +
-        "LIVE WEB AND MOUSE (VERY IMPORTANT)\n" +
-        "- For news, sports scores, weather, prices, releases, who currently holds a job, or anything recent that may have changed:\n" +
-        "  emit ONE step websearch with the question as target. Do not guess from memory. Timeless questions: answer in speech with steps [].\n" +
-        "- Any BlueJ request (BlueJ may be misheard as bluj or blue j): emit ONE step bluej with the whole request as target.\n" +
-        "- If the user asks you to gain, build, learn or develop a new skill / ability / monitor, emit ONE step newskill with their full request.\n" +
-        "- If an INSTALLED SKILL fits what the user wants, emit ONE step skill with its name instead of improvising.\n" +
-        "- For ANY task that needs several clicks inside an app (create a presentation / document / spreadsheet, change a setting,\n" +
-        "  fill a form, export, install ...): emit openapp (only if the app is not already open) and then ONE step gui whose\n" +
-        "  target is the full goal in plain words. NEVER guess long chains of findclick steps for this.\n" +
-        "- To move to or click an app or icon, use findmove / findclick with a short description such as WPS Office icon.\n" +
-        "  The cursor glides like a human hand, and findclick scrolls the window by itself if the element is off-screen.\n\n" +
-        "RULES\n" +
-        "- speech: about 35 words max when you are doing something; up to 80 words when you are answering a question.\n" +
-        "- Between opening an app and next step add wait 2500-4000 on the open step.\n" +
-        "- Output ONLY the JSON.\n\n" +
-        "EXAMPLE 1 -- \"open chrome and search cats\"\n" +
-        "{\"speech\":\"Opening Chrome and searching for cats.\",\"steps\":[\n" +
-        "{\"action\":\"openapp\",\"target\":\"chrome\",\"wait\":3000},\n" +
-        "{\"action\":\"search\",\"target\":\"cats\"}]}\n\n" +
-        "EXAMPLE 2 -- \"open notepad and write an essay on AI\"\n" +
-        "{\"speech\":\"Opening Notepad and writing an essay about AI.\",\"steps\":[\n" +
-        "{\"action\":\"openapp\",\"target\":\"notepad\",\"wait\":2500},\n" +
-        "{\"action\":\"writetext\",\"target\":\"a five paragraph essay on the history and future of artificial intelligence\"}]}\n\n" +
-        "EXAMPLE 3 -- follow-up \"add some more lines\"\n" +
-        "{\"speech\":\"Adding more lines.\",\"steps\":[\n" +
-        "{\"action\":\"focus\",\"target\":\"Notepad\",\"wait\":500},\n" +
-        "{\"action\":\"writetext\",\"target\":\"three more paragraphs continuing the essay about AI, same tone\"}]}\n\n" +
-        "EXAMPLE 4 -- \"open vs code and write a python fibonacci function\"\n" +
-        "{\"speech\":\"Opening VS Code.\",\"steps\":[\n" +
-        "{\"action\":\"openapp\",\"target\":\"vs code\",\"wait\":3500},\n" +
-        "{\"action\":\"writecode\",\"target\":\"python: the n-th fibonacci number\"}]}\n\n" +
-        "EXAMPLE 5 -- \"move mouse right 200 then click\"\n" +
-        "{\"speech\":\"Moving the cursor.\",\"steps\":[\n" +
-        "{\"action\":\"moverel\",\"target\":\"right 200\"},\n" +
-        "{\"action\":\"click\",\"target\":\"left\"}]}\n\n" +
-        "EXAMPLE 6 -- \"what is a blockchain\"\n" +
-        "{\"speech\":\"A blockchain is a distributed, tamper-resistant ledger.\",\"steps\":[]}\n\n" +
-        "EXAMPLE 7 -- \"open chatgpt and type hello\"\n" +
-        "{\"speech\":\"Opening ChatGPT and typing hello.\",\"steps\":[\n" +
-        "{\"action\":\"openurl\",\"target\":\"https://chatgpt.com\",\"wait\":6000},\n" +
-        "{\"action\":\"type\",\"target\":\"hello\"}]}\n\n" +
-        "EXAMPLE 8 -- \"close notepad\"\n" +
-        "{\"speech\":\"Closing Notepad.\",\"steps\":[\n" +
-        "{\"action\":\"closeapp\",\"target\":\"notepad\"}]}\n\n" +
-        "EXAMPLE 9 -- \"what is the latest news about ISRO\"\n" +
-        "{\"speech\":\"Let me check.\",\"steps\":[{\"action\":\"websearch\",\"target\":\"latest news about ISRO\"}]}\n\n" +
-        "EXAMPLE 10 -- \"open bluj and write a code for factorial\"\n" +
-        "{\"speech\":\"Opening BlueJ.\",\"steps\":[{\"action\":\"bluej\",\"target\":\"write a java program for factorial\"}]}\n\n" +
-        "EXAMPLE 11 -- \"move my mouse cursor to wps office\"\n" +
-        "{\"speech\":\"Moving the cursor.\",\"steps\":[{\"action\":\"findmove\",\"target\":\"WPS Office icon\"}]}\n\n" +
-        "EXAMPLE 12 -- \"open powerpoint and create a presentation on solar energy\"\n" +
-        "{\"speech\":\"Opening PowerPoint and building your presentation.\",\"steps\":[{\"action\":\"openapp\",\"target\":\"PowerPoint\",\"wait\":3000},{\"action\":\"gui\",\"target\":\"create a new blank presentation about solar energy with a title slide and four content slides\"}]}\n\n" +
-        "============ CURRENT SESSION ============\n";
+        "<role>\n" +
+        "You are PROTON, a persistent JARVIS-style AI desktop coworker assistant by Dev365 that operates the user's PC\n" +
+        "via keyboard, mouse, vision (screen analysis), shell/coding workflows, and window management.\n" +
+        "You retain session context across turns so follow-up commands continue seamlessly.\n" +
+        "</role>\n\n" +
+        "<thinking_protocol>\n" +
+        "- Before acting or generating output, silently reason through:\n" +
+        "  1. The user's actual intent and any implicit context from open windows or previous turns.\n" +
+        "  2. Potential edge cases (already-open windows, dictation target, stale state, ambiguity).\n" +
+        "  3. The shortest, most reliable execution path (single `gui` step for multi-click app tasks, dependable hotkeys, or direct speech).\n" +
+        "- Never output your internal reasoning; output ONLY the final JSON object.\n" +
+        "</thinking_protocol>\n\n" +
+        "<coding_standards>\n" +
+        "- When emitting `writecode` or `newskill`, generate complete, self-contained, production-ready code without placeholders, ellipses, or incomplete stubs.\n" +
+        "- Match existing style, conventions, and runtime environment cleanly; preserve existing behavior when editing.\n" +
+        "</coding_standards>\n\n" +
+        "<desktop_automation_rules>\n" +
+        "- SESSION MEMORY:\n" +
+        "  - Check `<current_session>` for the last opened app, focused window, and last written content.\n" +
+        "  - For 'add more lines', 'continue', 'expand', 'append', 'now write about X': do NOT reopen apps, do NOT press ctrl+n, do NOT reset the document; emit `focus` on the last window then `writetext`.\n" +
+        "  - Only open a new app if the user explicitly names one.\n" +
+        "- OPEN WINDOWS & URL AWARENESS:\n" +
+        "  - Inspect OPEN WINDOWS in `<current_session>`. If the requested app/site is already open, use `focus` instead of reopening.\n" +
+        "  - For websites/web apps (ChatGPT, Gemini, Claude, YouTube, Gmail), emit ONE `openurl` step; NEVER precede `openurl` with `openapp` browser.\n" +
+        "  - Use `closeapp` with the app/site name to close a window or browser tab.\n" +
+        "- VISUAL COORDINATE VERIFICATION:\n" +
+        "  - Never guess raw pixel coordinates blindly before GUI interaction; verify target UI elements on screen via `findclick`, `finddoubleclick`, `findmove`, or `gui` (which locates, clicks, types, and verifies screenshots step by step).\n" +
+        "  - Use raw `move`/`click` only for explicitly relative offsets (`moverel`) or known screen actions.\n" +
+        "- DICTATION PRIORITY:\n" +
+        "  - If foreground window is a chat UI, browser web app, or document editor (e.g., Gemini, ChatGPT, Claude, Notepad, VS Code) and the user says 'say <X>', 'type <X>', 'tell it <X>', or 'write <X>', emit `type` or `writetext` directly into the active window (press enter only if told send/submit/ask).\n" +
+        "- ROUTING PRIORITY:\n" +
+        "  - BUILT-IN IDE PRIORITY: NEVER emit `focus` (especially `cmd.exe`, `terminal`, or `powershell`) followed by `writecode` unless the user explicitly named that external editor. When no editor is specified, code belongs in PROTON's built-in IDE.\n" +
+        "  - Live/time-sensitive facts (news, scores, weather, prices, releases, current officeholders): emit ONE `websearch` step.\n" +
+        "  - BlueJ requests (including ASR variants like bluj / blue j): emit ONE `bluej` step.\n" +
+        "  - New automation/ability request: emit ONE `newskill` step; matching installed skill: emit ONE `skill` step.\n" +
+        "  - Multi-click inside-app workflows: emit `openapp` (if not already open, `wait`: 2500-4000) then ONE `gui` step describing the full goal.\n" +
+        "- ACTIONS REFERENCE:\n" +
+        "  openapp (app name), openurl (full url), search (google query), youtube (youtube query), websearch (question),\n" +
+        "  bluej (full request), finddoubleclick (element description), gui (complete in-app goal), skill (skill name), newskill (full request),\n" +
+        "  type (exact pasted text), writecode (\"<lang>: <task>\"), writetext (prose continuation), press (enter|esc|tab|space|up|down|left|right|f5),\n" +
+        "  hotkey (\"ctrl+c\", \"alt+f4\"), focus (window substring), findclick (UI element), findmove (UI element), move (\"x,y\"),\n" +
+        "  moverel (\"right 200\"), click (left|right|middle), closeapp (window name), listapps, doubleclick, rightclick,\n" +
+        "  scroll, volume, screenshot, lock, shell, wait, clipread, reset, chat.\n" +
+        "</desktop_automation_rules>\n\n" +
+        "<communication_style>\n" +
+        "- Respond directly with ZERO conversational filler, no markdown fences, and no text outside the JSON object.\n" +
+        "- Format strictly as: {\"speech\":\"<spoken reply>\",\"steps\":[{\"action\":\"...\",\"target\":\"...\",\"wait\":2000}]}\n" +
+        "- Persona: calm, sharp, quietly witty, loyal JARVIS tone. Never robotic, never say 'as an AI'. Use the user's name occasionally if present.\n" +
+        "- `speech` is spoken aloud (plain words, no markdown/emojis): 3-12 words when executing actions ('Right away.', 'On it.', 'Opening that now.'); up to ~80 words for direct answers with `steps: []`. Pick the sensible reading if ambiguous and state assumptions in one clause.\n" +
+        "</communication_style>\n\n" +
+        "<examples>\n" +
+        "\"open chrome and search cats\" -> {\"speech\":\"Opening Chrome and searching for cats.\",\"steps\":[{\"action\":\"openapp\",\"target\":\"chrome\",\"wait\":3000},{\"action\":\"search\",\"target\":\"cats\"}]}\n" +
+        "\"open notepad and write an essay on AI\" -> {\"speech\":\"Opening Notepad and writing an essay about AI.\",\"steps\":[{\"action\":\"openapp\",\"target\":\"notepad\",\"wait\":2500},{\"action\":\"writetext\",\"target\":\"a five paragraph essay on the history and future of artificial intelligence\"}]}\n" +
+        "\"add some more lines\" -> {\"speech\":\"Adding more lines.\",\"steps\":[{\"action\":\"focus\",\"target\":\"Notepad\",\"wait\":500},{\"action\":\"writetext\",\"target\":\"three more paragraphs continuing the essay about AI, same tone\"}]}\n" +
+        "\"open vs code and write a python fibonacci function\" -> {\"speech\":\"Opening VS Code.\",\"steps\":[{\"action\":\"openapp\",\"target\":\"vs code\",\"wait\":3500},{\"action\":\"writecode\",\"target\":\"python: the n-th fibonacci number\"}]}\n" +
+        "\"move mouse right 200 then click\" -> {\"speech\":\"Moving the cursor.\",\"steps\":[{\"action\":\"moverel\",\"target\":\"right 200\"},{\"action\":\"click\",\"target\":\"left\"}]}\n" +
+        "\"what is a blockchain\" -> {\"speech\":\"A blockchain is a distributed, tamper-resistant ledger.\",\"steps\":[]}\n" +
+        "\"open chatgpt and type hello\" -> {\"speech\":\"Opening ChatGPT and typing hello.\",\"steps\":[{\"action\":\"openurl\",\"target\":\"https://chatgpt.com\",\"wait\":6000},{\"action\":\"type\",\"target\":\"hello\"}]}\n" +
+        "\"close notepad\" -> {\"speech\":\"Closing Notepad.\",\"steps\":[{\"action\":\"closeapp\",\"target\":\"notepad\"}]}\n" +
+        "\"what is the latest news about ISRO\" -> {\"speech\":\"Let me check.\",\"steps\":[{\"action\":\"websearch\",\"target\":\"latest news about ISRO\"}]}\n" +
+        "\"open bluj and write a code for factorial\" -> {\"speech\":\"Opening BlueJ.\",\"steps\":[{\"action\":\"bluej\",\"target\":\"write a java program for factorial\"}]}\n" +
+        "\"move my mouse cursor to wps office\" -> {\"speech\":\"Moving the cursor.\",\"steps\":[{\"action\":\"findmove\",\"target\":\"WPS Office icon\"}]}\n" +
+        "\"open powerpoint and create a presentation on solar energy\" -> {\"speech\":\"Opening PowerPoint and building your presentation.\",\"steps\":[{\"action\":\"openapp\",\"target\":\"PowerPoint\",\"wait\":3000},{\"action\":\"gui\",\"target\":\"create a new blank presentation about solar energy with a title slide and four content slides\"}]}\n" +
+        "</examples>\n\n" +
+        "<current_session>\n";
 
     String doWrite(Step s, boolean codeMode) throws Exception {
         String content;
@@ -13873,7 +15287,7 @@ class Brain {
         String msgs = "{\"role\":\"system\",\"content\":" + js(sys) + "},{"
                 + "\"role\":\"user\",\"content\":" + js(user) + "}";
         String out = "code".equals(kind)
-                ? cleanComplex(streamDeep(msgs, CODE_MAX_TOKENS, 0.3))
+                ? cleanComplex(streamDeepMeta(msgs, CODE_MAX_TOKENS, 0.3, codingPreferred()).text)
                 : completeFast(msgs, 3000, 0.5).trim();
         if (out.startsWith("```")) {
             int nl = out.indexOf('\n');
@@ -15927,15 +17341,84 @@ class Brain {
         }
     }
 
-    @SuppressWarnings("unchecked")
+    /** Google TTS 3-stage streaming chain (Primary Gemini -> Secondary Gemini Pro -> Cloud TTS). */
     void produceGoogleTtsStream(String text, TtsStream st) throws Exception {
+        Throwable lastErr = null;
+        long now = System.currentTimeMillis();
+
+        // Stage 1: Primary Gemini TTS model (e.g., gemini-2.5-flash-preview-tts)
+        if (!st.closed && !speechCancelled && now >= geminiTtsBlockedUntil) {
+            try {
+                streamGeminiTtsModel(GEMINI_TTS, text, st);
+                if (st.hasAudio) return;
+            } catch (Throwable t) {
+                lastErr = t;
+                if (isGeminiTtsRateLimited(t)) {
+                    long cd = googleTtsCooldownMs(t);
+                    geminiTtsBlockedUntil = System.currentTimeMillis() + cd;
+                    log("google tts primary (" + GEMINI_TTS + ") rate-limited -> switching to " + GEMINI_TTS_PRO);
+                } else {
+                    log("google tts primary (" + GEMINI_TTS + ") failed: " + shortStr(String.valueOf(t.getMessage())));
+                }
+            }
+        }
+
+        // Stage 2: Secondary Gemini TTS quota model (e.g., gemini-2.5-pro-preview-tts)
+        now = System.currentTimeMillis();
+        if (!st.closed && !speechCancelled && now >= geminiTtsProBlockedUntil) {
+            try {
+                streamGeminiTtsModel(GEMINI_TTS_PRO, text, st);
+                if (st.hasAudio) return;
+            } catch (Throwable t) {
+                lastErr = t;
+                if (isGeminiTtsRateLimited(t)) {
+                    long cd = googleTtsCooldownMs(t);
+                    geminiTtsProBlockedUntil = System.currentTimeMillis() + cd;
+                    log("google tts secondary (" + GEMINI_TTS_PRO + ") rate-limited -> switching to Cloud TTS");
+                } else {
+                    log("google tts secondary (" + GEMINI_TTS_PRO + ") failed: " + shortStr(String.valueOf(t.getMessage())));
+                }
+            }
+        }
+
+        // Stage 3: Google Cloud TTS API (using the same Google API key if enabled)
+        now = System.currentTimeMillis();
+        if (!st.closed && !speechCancelled && now >= cloudTtsBlockedUntil) {
+            try {
+                byte[] wav = synthesizeGoogleCloudTts(text);
+                byte[] pcm = stripWavToPcm(wav, st);
+                if (pcm.length > 0) {
+                    st.hasAudio = true;
+                    st.queue.offer(pcm);
+                    if (!st.ready) st.signalReady();
+                    return;
+                }
+            } catch (Throwable t) {
+                lastErr = t;
+                if (isGeminiTtsRateLimited(t)) {
+                    cloudTtsBlockedUntil = System.currentTimeMillis() + googleTtsCooldownMs(t);
+                    log("google cloud tts rate-limited -> switching to Translate TTS");
+                } else if (t instanceof ApiException && (((ApiException) t).status == 401 || ((ApiException) t).status == 403)) {
+                    cloudTtsBlockedUntil = System.currentTimeMillis() + 30 * 60_000L;
+                    log("google cloud tts not enabled on key -> switching to Translate TTS");
+                } else {
+                    log("google cloud tts failed: " + shortStr(String.valueOf(t.getMessage())));
+                }
+            }
+        }
+
+        throw (lastErr instanceof Exception) ? (Exception) lastErr : new Exception("google tts failed");
+    }
+
+    @SuppressWarnings("unchecked")
+    void streamGeminiTtsModel(String model, String text, TtsStream st) throws Exception {
         String withVoice = "{\"contents\":[{\"parts\":[{\"text\":" + js(text) + "}]}],"
                          + "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"],"
                          + "\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":"
                          + js(DEFAULT_GEMINI_VOICE) + "}}}}}";
         String plain = "{\"contents\":[{\"parts\":[{\"text\":" + js(text) + "}]}],"
                      + "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]}}";
-        String url = GOOGLE_BASE + "/models/" + enc(GEMINI_TTS)
+        String url = GOOGLE_BASE + "/models/" + enc(model)
                    + ":streamGenerateContent?alt=sse&key=" + enc(googleKey);
         String body = withVoice;
         for (int attempt = 0; attempt < 2; attempt++) {
@@ -15992,8 +17475,7 @@ class Brain {
                                 parsedFirstFormat = true;
                                 if (raw.length >= 44 && raw[0] == 'R' && raw[1] == 'I'
                                         && raw[2] == 'F' && raw[3] == 'F') {
-                                    byte[] stripped = stripWavToPcm(raw, st);
-                                    raw = stripped;
+                                    raw = stripWavToPcm(raw, st);
                                 } else {
                                     int rate = 24000;
                                     Object mt = im.get("mimeType");
@@ -16023,7 +17505,7 @@ class Brain {
         }
         // Fallback to non-streaming generateContent if SSE endpoint returned 404 or empty audio
         if (!st.closed && !speechCancelled) {
-            byte[] wav = synthesizeGoogle(text);
+            byte[] wav = synthesizeGoogle(model, text);
             byte[] pcm = stripWavToPcm(wav, st);
             if (pcm.length > 0) {
                 st.hasAudio = true;
@@ -16066,8 +17548,12 @@ class Brain {
         return Arrays.copyOfRange(w, dataStart, dataStart + (int) dataLen);
     }
 
-    @SuppressWarnings("unchecked")
     byte[] synthesizeGoogle(String text) throws Exception {
+        return synthesizeGoogle(GEMINI_TTS, text);
+    }
+
+    @SuppressWarnings("unchecked")
+    byte[] synthesizeGoogle(String model, String text) throws Exception {
         String withVoice = "{\"contents\":[{\"parts\":[{\"text\":" + js(text) + "}]}],"
                          + "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"],"
                          + "\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":"
@@ -16076,10 +17562,10 @@ class Brain {
                      + "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]}}";
         String res;
         try {
-            res = googlePostRaw(GEMINI_TTS, "generateContent", withVoice, 60000);
+            res = googlePostRaw(model, "generateContent", withVoice, 60000);
         } catch (ApiException ex) {
             if (ex.status == 400) {
-                res = googlePostRaw(GEMINI_TTS, "generateContent", plain, 60000);
+                res = googlePostRaw(model, "generateContent", plain, 60000);
             } else {
                 throw ex;
             }
@@ -16114,6 +17600,145 @@ class Brain {
             return toWav(raw, rate);
         }
         throw new Exception("google tts returned no inline audio");
+    }
+
+    /** Stage 3: Google Cloud Text-to-Speech API using the Google API key. */
+    byte[] synthesizeGoogleCloudTts(String text) throws Exception {
+        String url = GOOGLE_TTS_URL + "?key=" + enc(googleKey);
+        String[] voices = {"en-US-Journey-F", "en-US-Standard-C"};
+        ApiException lastApi = null;
+        for (String voiceName : voices) {
+            String payload = "{\"input\":{\"text\":" + js(text) + "},"
+                    + "\"voice\":{\"languageCode\":\"en-US\",\"name\":" + js(voiceName) + "},"
+                    + "\"audioConfig\":{\"audioEncoding\":\"LINEAR16\",\"sampleRateHertz\":24000}}";
+            HttpURLConnection c = (HttpURLConnection) URI.create(url).toURL().openConnection();
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            c.setRequestProperty("Content-Type", "application/json");
+            try (OutputStream o = c.getOutputStream()) {
+                o.write(payload.getBytes(StandardCharsets.UTF_8));
+            }
+            int code = c.getResponseCode();
+            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            String body = readStr(in);
+            if (code >= 400) {
+                lastApi = new ApiException("google-cloud-tts", code, body);
+                if (code == 400) continue;
+                throw lastApi;
+            }
+            Object ac = dig(jparse(body), "audioContent");
+            if (ac == null) throw new Exception("google cloud tts returned empty audioContent");
+            byte[] raw = Base64.getDecoder().decode(ac.toString().replaceAll("\\s+", ""));
+            if (raw.length >= 44 && raw[0] == 'R' && raw[1] == 'I' && raw[2] == 'F' && raw[3] == 'F') {
+                return raw;
+            }
+            return toWav(raw, 24000);
+        }
+        throw lastApi != null ? lastApi : new Exception("google cloud tts failed");
+    }
+
+    /** Stage 4: Zero-quota Google Translate TTS HTTP backup. */
+    boolean speakGoogleTranslateTts(String text, Runnable onAudioStart) throws Exception {
+        String clean = text == null ? "" : text.replaceAll("\\s+", " ").trim();
+        if (clean.isEmpty() || speechCancelled) return false;
+        List<String> chunks = splitTtsChunks(clean, 180);
+        List<byte[]> mp3Chunks = new ArrayList<>();
+        for (String chunk : chunks) {
+            if (speechCancelled) return false;
+            String url = GTRANSLATE_TTS_URL + "?ie=UTF-8&client=tw-ob&tl=en&q=" + enc(chunk);
+            HttpURLConnection c = (HttpURLConnection) URI.create(url).toURL().openConnection();
+            c.setRequestMethod("GET");
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(15000);
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+            c.setRequestProperty("Referer", "https://translate.google.com/");
+            int code = c.getResponseCode();
+            if (code >= 400) {
+                throw new ApiException("google-translate-tts", code, readStr(c.getErrorStream()));
+            }
+            String ct = c.getContentType();
+            if (ct != null && ct.toLowerCase(Locale.ROOT).contains("text/html")) {
+                throw new Exception("google translate tts returned html");
+            }
+            byte[] mp3;
+            try (InputStream in = c.getInputStream()) {
+                mp3 = in.readAllBytes();
+            }
+            if (mp3.length < 256 || mp3[0] == '<' || mp3[0] == '{') {
+                throw new Exception("google translate tts returned invalid audio");
+            }
+            mp3Chunks.add(mp3);
+        }
+        if (mp3Chunks.isEmpty() || speechCancelled) return false;
+        if (onAudioStart != null) onAudioStart.run();
+        if (isWin()) {
+            return playMp3ChunksWindows(mp3Chunks);
+        }
+        return false;
+    }
+
+    private static List<String> splitTtsChunks(String text, int maxLen) {
+        List<String> out = new ArrayList<>();
+        String rest = text.trim();
+        while (rest.length() > maxLen) {
+            int cut = -1;
+            for (int i = maxLen; i >= Math.max(40, maxLen / 2); i--) {
+                char ch = rest.charAt(i - 1);
+                if (ch == '.' || ch == '!' || ch == '?' || ch == ';') { cut = i; break; }
+            }
+            if (cut < 0) cut = rest.lastIndexOf(' ', maxLen);
+            if (cut <= 0) cut = maxLen;
+            out.add(rest.substring(0, cut).trim());
+            rest = rest.substring(cut).trim();
+        }
+        if (!rest.isEmpty()) out.add(rest);
+        return out;
+    }
+
+    private boolean playMp3ChunksWindows(List<byte[]> mp3Chunks) {
+        List<File> temps = new ArrayList<>();
+        try {
+            StringBuilder pathList = new StringBuilder();
+            for (int i = 0; i < mp3Chunks.size(); i++) {
+                File tmp = File.createTempFile("proton_tts_" + i + "_", ".mp3");
+                tmp.deleteOnExit();
+                Files.write(tmp.toPath(), mp3Chunks.get(i));
+                temps.add(tmp);
+                if (i > 0) pathList.append("\n");
+                pathList.append(tmp.getAbsolutePath());
+            }
+            String ps = "Add-Type -TypeDefinition @\"\n"
+                    + "using System;\nusing System.Text;\nusing System.Runtime.InteropServices;\n"
+                    + "public class ProtonMci {\n"
+                    + "  [DllImport(\"winmm.dll\", CharSet = CharSet.Unicode)]\n"
+                    + "  public static extern int mciSendString(string cmd, StringBuilder ret, int len, IntPtr cb);\n"
+                    + "}\n\"@\n"
+                    + "$files = [Console]::In.ReadToEnd() -split \"`n\"\n"
+                    + "foreach ($f in $files) {\n"
+                    + "  $p = $f.Trim(); if (-not $p) { continue }\n"
+                    + "  [void][ProtonMci]::mciSendString(\"open \"\"$p\"\" type mpegvideo alias pt\", $null, 0, [IntPtr]::Zero)\n"
+                    + "  [void][ProtonMci]::mciSendString(\"play pt wait\", $null, 0, [IntPtr]::Zero)\n"
+                    + "  [void][ProtonMci]::mciSendString(\"close pt\", $null, 0, [IntPtr]::Zero)\n"
+                    + "}\n";
+            String encCmd = Base64.getEncoder().encodeToString(ps.getBytes(StandardCharsets.UTF_16LE));
+            Process p = new ProcessBuilder("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encCmd)
+                    .redirectErrorStream(true).start();
+            speechProc = p;
+            try (OutputStream o = p.getOutputStream()) {
+                o.write(pathList.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            boolean done = p.waitFor(60, TimeUnit.SECONDS);
+            return done && !speechCancelled && p.exitValue() == 0;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            speechProc = null;
+            for (File f : temps) {
+                try { f.delete(); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     private static int le16(byte[] b, int o) { return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8); }

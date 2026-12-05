@@ -17,6 +17,8 @@ import javax.swing.text.StyledDocument;
 import java.awt.*;
 import java.awt.datatransfer.DataFlavor;
 import java.awt.datatransfer.StringSelection;
+import java.awt.datatransfer.Transferable;
+import java.awt.dnd.*;
 import java.awt.event.*;
 import java.awt.geom.*;
 import java.awt.font.FontRenderContext;
@@ -47,7 +49,7 @@ public class main {
      *  VERSIONING & BRAND IDENTITY (Single Source of Truth)
      * ============================================================ */
     static final String APP_NAME            = "PROTON AI";
-    static final String APP_VERSION         = "v1.1.1"; // <-- Change version here
+    static final String APP_VERSION         = "v1.1.2"; // <-- Change version here
     static final String APP_COMPANY         = "Dev365";
     static final String APP_COPYRIGHT_SHORT = "\u00A9 2026 " + APP_COMPANY;
     static final String APP_COPYRIGHT       = APP_COPYRIGHT_SHORT + ". All rights reserved.";
@@ -1431,6 +1433,7 @@ final class S {
 
     boolean composerExpanded = false;
     float   composerExpand   = 0f;
+    volatile boolean dropOverlayActive = false;
 
     float  hintAlpha       = 1f;
     float  transcriptAlpha = 0f;
@@ -1776,6 +1779,8 @@ class ProtonFrame extends JFrame {
     private WHotkey wHotkey;
     private TrayIcon trayIcon;
     private volatile boolean inTray = false;
+    private volatile boolean snipping = false;
+    private javax.swing.Timer dropHideTimer;
 
     // Siri-style wake activation overlay (never opens the main window).
     private SiriOverlay siri;
@@ -1903,6 +1908,7 @@ class ProtonFrame extends JFrame {
                 }
                 // Voice Mode exit: cancel listening, restore dock, back to Assistant.
                 if (s.mode == AppMode.VOICE) { setAssistantMode(); return; }
+                if (composer.isQuickActionsVisible()) { composer.hideQuickActions(); return; }
                 if (s.composerExpanded) collapseComposer();
                 else closeRequest();
             }
@@ -1916,6 +1922,29 @@ class ProtonFrame extends JFrame {
                 composer.input.requestFocusInWindow();
             }
         });
+        int cmdMask = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
+        rp.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+          .put(KeyStroke.getKeyStroke(KeyEvent.VK_S, cmdMask | InputEvent.SHIFT_DOWN_MASK), "regionSnip");
+        rp.getActionMap().put("regionSnip", new AbstractAction() {
+            public void actionPerformed(ActionEvent e) { startRegionSnip(); }
+        });
+        rp.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+          .put(KeyStroke.getKeyStroke(KeyEvent.VK_C, cmdMask | InputEvent.SHIFT_DOWN_MASK), "quickClip");
+        rp.getActionMap().put("quickClip", new AbstractAction() {
+            public void actionPerformed(ActionEvent e) { toggleClipboardQuickActions(); }
+        });
+        rp.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+          .put(KeyStroke.getKeyStroke(KeyEvent.VK_V, cmdMask), "windowPaste");
+        rp.getActionMap().put("windowPaste", new AbstractAction() {
+            public void actionPerformed(ActionEvent e) {
+                if (s.mode == AppMode.VOICE) return;
+                if (composer.tryPasteFromClipboard()) {
+                    expandComposer();
+                    composer.input.requestFocusInWindow();
+                }
+            }
+        });
+        installDropTargets();
         // Mini-orb click aborts the running task and morphs back immediately.
         orb.addMouseListener(new MouseAdapter() {
             @Override public void mouseClicked(MouseEvent e) {
@@ -2438,6 +2467,7 @@ class ProtonFrame extends JFrame {
         try { brain.disposeIde(); } catch (Throwable ignored) {}
         try { if (companion != null) companion.disposeOverlay(); } catch (Throwable ignored) {}
         try { if (siri != null) siri.disposeOverlay(); } catch (Throwable ignored) {}
+        try { ClipboardResultCard.dismiss(); } catch (Throwable ignored) {}
         dispose();
         System.exit(0);
     }
@@ -2457,15 +2487,189 @@ class ProtonFrame extends JFrame {
         try { brain.disposeIde(); } catch (Throwable ignored) {}
         try { if (companion != null) companion.disposeOverlay(); } catch (Throwable ignored) {}
         try { if (siri != null) siri.disposeOverlay(); } catch (Throwable ignored) {}
+        try { ClipboardResultCard.dismiss(); } catch (Throwable ignored) {}
         dispose();
     }
 
     void expandComposer()   { s.composerExpanded = true; composer.setExpanded(true); }
     void collapseComposer() {
+        if (composer.hasAttachments()) return;
+        composer.hideQuickActions();
         s.composerExpanded = false;
         composer.setExpanded(false);
         composer.input.setText("");
         composer.input.transferFocus();
+    }
+
+    void toggleClipboardQuickActions() {
+        if (s.mode == AppMode.VOICE) setAssistantMode();
+        if (composer.isQuickActionsVisible()) {
+            composer.hideQuickActions();
+            return;
+        }
+        String clipTxt = ClipboardKit.readText();
+        if (clipTxt.isEmpty()) {
+            s.transcript = "\u201C Copy some text first to use Clipboard Quick Actions \u201D";
+            s.transcriptTtl = 4.2f;
+            expandComposer();
+            composer.input.requestFocusInWindow();
+            return;
+        }
+        expandComposer();
+        composer.showQuickActions(clipTxt);
+        composer.input.requestFocusInWindow();
+    }
+
+    private void showDropOverlay(boolean show) {
+        if (dropHideTimer != null) dropHideTimer.stop();
+        if (s.dropOverlayActive != show) {
+            s.dropOverlayActive = show;
+            glass.repaint();
+        }
+    }
+
+    private void scheduleHideDropOverlay() {
+        if (dropHideTimer == null) {
+            dropHideTimer = new javax.swing.Timer(65, e -> showDropOverlay(false));
+            dropHideTimer.setRepeats(false);
+        }
+        dropHideTimer.restart();
+    }
+
+    private void installDropTargets() {
+        DropTargetAdapter listener = new DropTargetAdapter() {
+            @Override public void dragEnter(DropTargetDragEvent dtde) {
+                if (dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                    dtde.acceptDrag(DnDConstants.ACTION_COPY);
+                    showDropOverlay(true);
+                } else {
+                    dtde.rejectDrag();
+                }
+            }
+            @Override public void dragOver(DropTargetDragEvent dtde) {
+                if (dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                    dtde.acceptDrag(DnDConstants.ACTION_COPY);
+                    showDropOverlay(true);
+                }
+            }
+            @Override public void dragExit(DropTargetEvent dte) {
+                scheduleHideDropOverlay();
+            }
+            @Override public void drop(DropTargetDropEvent dtde) {
+                showDropOverlay(false);
+                if (!dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                    dtde.rejectDrop();
+                    return;
+                }
+                dtde.acceptDrop(DnDConstants.ACTION_COPY);
+                boolean ok = false;
+                try {
+                    @SuppressWarnings("unchecked")
+                    List<File> files = (List<File>) dtde.getTransferable()
+                            .getTransferData(DataFlavor.javaFileListFlavor);
+                    if (files != null && !files.isEmpty()) {
+                        ok = attachFiles(files);
+                    }
+                } catch (Throwable ignored) {}
+                dtde.dropComplete(ok);
+            }
+        };
+        Component[] targets = {this, shell, ambient, titleBar, rail, topBar, stage, dock, composer, composer.input};
+        for (Component c : targets) {
+            if (c != null) new DropTarget(c, DnDConstants.ACTION_COPY, listener, true);
+        }
+    }
+
+    boolean attachFiles(Collection<File> files) {
+        if (files == null || files.isEmpty()) return false;
+        int added = 0;
+        for (File f : files) {
+            Attachment att = Attachment.fromFile(f);
+            if (att != null) {
+                composer.addAttachment(att);
+                added++;
+            }
+        }
+        if (added > 0) {
+            if (s.mode == AppMode.VOICE) setAssistantMode();
+            expandComposer();
+            composer.input.requestFocusInWindow();
+            return true;
+        }
+        s.transcript = "\u201C unsupported file format (attach images or code/text files) \u201D";
+        s.transcriptTtl = 3.5f;
+        return false;
+    }
+
+    void openAttachDialog() {
+        FileDialog dlg = new FileDialog(this, "Attach Images or Code / Text Files", FileDialog.LOAD);
+        dlg.setMultipleMode(true);
+        dlg.setFile("*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.java;*.py;*.c;*.cpp;*.h;*.html;*.css;*.js;*.ts;*.json;*.csv;*.txt;*.md;*.xml;*.sql;*.bat;*.ps1;*.log");
+        dlg.setVisible(true);
+        File[] chosen = dlg.getFiles();
+        if (chosen != null && chosen.length > 0) {
+            attachFiles(Arrays.asList(chosen));
+        } else if (dlg.getFile() != null) {
+            attachFiles(Collections.singletonList(new File(dlg.getDirectory(), dlg.getFile())));
+        }
+    }
+
+    void openAttachmentInIde(Attachment att) {
+        if (att == null || att.isImage) return;
+        new Thread(() -> brain.openAttachmentInIde(att), "proton-open-ide").start();
+    }
+
+    void startRegionSnip() {
+        if (snipping) return;
+        snipping = true;
+        final boolean wasVisible = isVisible();
+        if (wasVisible) setVisible(false);
+        Thread th = new Thread(() -> {
+            try {
+                Thread.sleep(180);
+                Rectangle vb = new Rectangle();
+                for (GraphicsDevice gd : GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices()) {
+                    Rectangle gb = gd.getDefaultConfiguration().getBounds();
+                    vb = vb.isEmpty() ? new Rectangle(gb) : vb.union(gb);
+                }
+                final Rectangle captureBounds = vb;
+                final BufferedImage capture = new Robot().createScreenCapture(captureBounds);
+                SwingUtilities.invokeLater(() -> {
+                    SnipOverlay overlay = new SnipOverlay(captureBounds, capture, crop -> {
+                        try {
+                            if (wasVisible) {
+                                setVisible(true);
+                                toFront();
+                                requestFocus();
+                            }
+                            if (crop != null) {
+                                Attachment att = Attachment.forImage("snip.png", crop);
+                                if (att != null) {
+                                    if (s.mode == AppMode.VOICE) setAssistantMode();
+                                    composer.addAttachment(att);
+                                    expandComposer();
+                                    composer.input.requestFocusInWindow();
+                                }
+                            }
+                        } finally {
+                            snipping = false;
+                        }
+                    });
+                    overlay.setVisible(true);
+                    overlay.toFront();
+                    overlay.requestFocus();
+                });
+            } catch (Throwable ex) {
+                snipping = false;
+                SwingUtilities.invokeLater(() -> {
+                    if (wasVisible) { setVisible(true); toFront(); }
+                    s.transcript = "\u201C snip failed: " + ex.getMessage() + " \u201D";
+                    s.transcriptTtl = 4f;
+                });
+            }
+        }, "proton-snip");
+        th.setDaemon(true);
+        th.start();
     }
 
     private float simLevel(double dt) {
@@ -2725,10 +2929,35 @@ class ProtonFrame extends JFrame {
     void toggleThinking() { setThinking(!s.thinking); }
 
     void submitQuery(String text) {
-        if (text == null || text.trim().isEmpty()) return;
-        final String u = text.trim();
+        submitQuery(text, null);
+    }
+
+    void submitQuery(String text, List<Attachment> attachments) {
+        final List<Attachment> atts = (attachments == null || attachments.isEmpty())
+                ? Collections.emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(attachments));
+        String rawText = text == null ? "" : text.trim();
+        if (rawText.isEmpty() && atts.isEmpty()) return;
+        boolean hasImg = false;
+        for (Attachment a : atts) if (a.isImage) { hasImg = true; break; }
+        final String u = !rawText.isEmpty()
+                ? rawText
+                : (hasImg
+                        ? "Analyze, explain, or solve what is shown in this image concisely."
+                        : "Summarize and explain the attached file(s).");
         final int gen = ++queryGen;
-        s.transcript = "\u201C" + u + "\u201D";
+        if (atts.isEmpty()) {
+            s.transcript = "\u201C" + u + "\u201D";
+        } else {
+            StringBuilder lbl = new StringBuilder("[");
+            for (int i = 0; i < atts.size(); i++) {
+                if (i > 0) lbl.append(", ");
+                lbl.append(atts.get(i).name);
+            }
+            lbl.append("] ");
+            if (!rawText.isEmpty()) lbl.append(rawText);
+            s.transcript = "\u201C" + lbl.toString().trim() + "\u201D";
+        }
         s.transcriptTtl = 4.6f;
         setThinking(true);
         Brain.refreshContextAsync();
@@ -2752,7 +2981,7 @@ class ProtonFrame extends JFrame {
 
         new Thread(() -> {
             try {
-                String reply = brain.process(u);
+                String reply = brain.process(u, atts);
                 if (reply == null || reply.trim().isEmpty()) reply = "done.";
                 final String r = reply.trim();
                 if (gen != queryGen) return;
@@ -4840,6 +5069,39 @@ final class Icons {
         g2.draw(p);
         g2.setTransform(old);
     }
+    static void crop(Graphics2D g2, double cx, double cy, double size, Color c, float sw) {
+        AffineTransform old = g2.getTransform();
+        g2.transform(unit(cx, cy, size));
+        g2.setColor(c);
+        g2.setStroke(new BasicStroke(sw, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        // Left-top bracket
+        Path2D p1 = new Path2D.Double();
+        p1.moveTo(6.5, 3.0); p1.lineTo(6.5, 16.0);
+        p1.quadTo(6.5, 17.5, 8.0, 17.5);
+        p1.lineTo(21.0, 17.5);
+        g2.draw(p1);
+        // Right-bottom bracket
+        Path2D p2 = new Path2D.Double();
+        p2.moveTo(3.0, 6.5); p2.lineTo(16.0, 6.5);
+        p2.quadTo(17.5, 6.5, 17.5, 8.0);
+        p2.lineTo(17.5, 21.0);
+        g2.draw(p2);
+        // Tiny crosshair center spark
+        g2.draw(new Line2D.Double(12.0, 10.2, 12.0, 13.8));
+        g2.draw(new Line2D.Double(10.2, 12.0, 13.8, 12.0));
+        g2.setTransform(old);
+    }
+    static void clipboardAction(Graphics2D g2, double cx, double cy, double size, Color c, float sw) {
+        AffineTransform old = g2.getTransform();
+        g2.transform(unit(cx, cy, size));
+        g2.setColor(c);
+        g2.setStroke(new BasicStroke(sw, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g2.draw(new RoundRectangle2D.Double(5.2, 5.2, 13.6, 15.6, 3.2, 3.2));
+        g2.draw(new RoundRectangle2D.Double(8.6, 3.0, 6.8, 3.2, 1.6, 1.6));
+        g2.draw(new Line2D.Double(8.6, 11.2, 15.4, 11.2));
+        g2.draw(new Line2D.Double(8.6, 15.0, 13.2, 15.0));
+        g2.setTransform(old);
+    }
 }
 
 @SuppressWarnings("serial")
@@ -4856,11 +5118,44 @@ class GlassOverlay extends JPanel {
     }
     void hideTip() { if (tip != null) { tip = null; repaint(); } }
     protected void paintComponent(Graphics g) {
+        boolean showDrop = (s != null && s.dropOverlayActive);
         boolean showVersion = (s == null) || (!s.companionMode && s.morphProgress < 0.08f);
-        if (tip == null && !showVersion) return;
+        if (tip == null && !showVersion && !showDrop) return;
         Graphics2D g2 = (Graphics2D) g.create();
         g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
         g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+
+        if (showDrop && getWidth() > 80 && getHeight() > 80) {
+            int w = getWidth(), h = getHeight();
+            RoundRectangle2D outer = new RoundRectangle2D.Float(10f, 10f, w - 20f, h - 20f, 22f, 22f);
+            g2.setColor(new Color(10, 9, 22, 209));
+            g2.fill(outer);
+            RoundRectangle2D inner = new RoundRectangle2D.Float(22f, 22f, w - 44f, h - 44f, 18f, 18f);
+            g2.setPaint(new GradientPaint(22f, 22f, new Color(0x38BDF8), w - 22f, h - 22f, new Color(0x8B5CF6)));
+            g2.setStroke(new BasicStroke(2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND,
+                    0f, new float[]{8f, 6f}, 0f));
+            g2.draw(inner);
+            int cx = w / 2, cy = h / 2;
+            g2.setPaint(new GradientPaint(cx - 120f, cy - 28f, new Color(0x38BDF8), cx + 120f, cy + 28f, new Color(0xEC4899)));
+            g2.setStroke(new BasicStroke(2.2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            RoundRectangle2D box = new RoundRectangle2D.Float(cx - 20f, cy - 48f, 40f, 34f, 10f, 10f);
+            g2.draw(box);
+            g2.draw(new Line2D.Double(cx, cy - 38, cx, cy - 24));
+            g2.draw(new Line2D.Double(cx - 6, cy - 32, cx, cy - 38));
+            g2.draw(new Line2D.Double(cx + 6, cy - 32, cx, cy - 38));
+
+            g2.setFont(Fnt.get(Font.BOLD, 16f));
+            FontMetrics fm = g2.getFontMetrics();
+            String msg = "Drop files to attach or open in ProtonIDE";
+            g2.setColor(new Color(0xF8FAFC));
+            g2.drawString(msg, (w - fm.stringWidth(msg)) / 2, cy + 12);
+
+            g2.setFont(Fnt.get(Font.PLAIN, 12f));
+            FontMetrics sfm = g2.getFontMetrics();
+            String sub = "Images (PNG, JPG, WebP, BMP) \u00B7 Code & Text files";
+            g2.setColor(new Color(0x94A3B8));
+            g2.drawString(sub, (w - sfm.stringWidth(sub)) / 2, cy + 34);
+        }
 
         if (showVersion && getWidth() > 260 && getHeight() > 200) {
             float fade = (s == null) ? 1f : Math.max(0f, 1f - s.morphProgress / 0.08f);
@@ -8735,7 +9030,7 @@ class ProtonIDE extends JFrame {
 
     /* ---------------- custom IDE widgets ---------------- */
 
-    private static final class DarkScrollBarUI extends javax.swing.plaf.basic.BasicScrollBarUI {
+    static final class DarkScrollBarUI extends javax.swing.plaf.basic.BasicScrollBarUI {
         private final Color trackBg;
         DarkScrollBarUI(Color trackBg) {
             this.trackBg = trackBg;
@@ -9383,7 +9678,7 @@ class ProtonIDE extends JFrame {
         }
     }
 
-    private static final Icon CLIP_ICON = new Icon() {
+    static final Icon CLIP_ICON = new Icon() {
         @Override public int getIconWidth() { return 12; }
         @Override public int getIconHeight() { return 12; }
         @Override public void paintIcon(Component c, Graphics g, int x, int y) {
@@ -9397,7 +9692,7 @@ class ProtonIDE extends JFrame {
         }
     };
 
-    private static final Icon CHECK_ICON = new Icon() {
+    static final Icon CHECK_ICON = new Icon() {
         @Override public int getIconWidth() { return 12; }
         @Override public int getIconHeight() { return 12; }
         @Override public void paintIcon(Component c, Graphics g, int x, int y) {
@@ -9414,7 +9709,7 @@ class ProtonIDE extends JFrame {
         }
     };
 
-    private static final class IdePill extends JButton {
+    static final class IdePill extends JButton {
         static final int GLASS = 0, CYAN = 1, PRIMARY = 2, VIOLET = 3, SUCCESS = 4, DANGER = 5, SUBTLE = 6;
         private int variant;
         private boolean hover = false;
@@ -9534,7 +9829,7 @@ class ProtonIDE extends JFrame {
         }
     }
 
-    private static final class CloseCircleBtn extends JButton {
+    static final class CloseCircleBtn extends JButton {
         private boolean hover = false;
         CloseCircleBtn() {
             setOpaque(false);
@@ -10371,18 +10666,738 @@ class StatusPanel extends JPanel {
 }
 
 @SuppressWarnings("serial")
+final class Attachment {
+    static final int MAX_TEXT_BYTES = 122_880;
+    private static final Set<String> IMAGE_EXTS = new HashSet<>(Arrays.asList(
+            "png", "jpg", "jpeg", "webp", "bmp", "gif"));
+    private static final Set<String> CODE_EXTS = new HashSet<>(Arrays.asList(
+            "java", "py", "c", "h", "cpp", "cc", "hpp", "html", "htm", "css", "scss",
+            "js", "jsx", "mjs", "cjs", "ts", "tsx", "json", "xml", "sql",
+            "bat", "cmd", "ps1", "sh", "bash", "go", "rs", "cs", "kt"));
+    private static final Set<String> TEXT_EXTS = new HashSet<>(Arrays.asList(
+            "csv", "txt", "md", "log", "yml", "yaml"));
+
+    final boolean isImage;
+    final String name;
+    final String ext;
+    final File file;
+    final BufferedImage image;
+    final String textContent;
+    final boolean truncated;
+    private BufferedImage cachedThumb;
+
+    private Attachment(boolean isImage, String name, String ext, File file,
+                       BufferedImage image, String textContent, boolean truncated) {
+        this.isImage = isImage;
+        this.name = (name == null || name.isEmpty()) ? (isImage ? "image.png" : "file.txt") : name;
+        this.ext = ext == null ? "" : ext.toLowerCase(Locale.ROOT);
+        this.file = file;
+        this.image = image;
+        this.textContent = textContent;
+        this.truncated = truncated;
+    }
+
+    static String extOf(String name) {
+        if (name == null) return "";
+        int dot = name.lastIndexOf('.');
+        return dot >= 0 ? name.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
+    }
+
+    static boolean isSupportedImageExt(String ext) {
+        return ext != null && IMAGE_EXTS.contains(ext.toLowerCase(Locale.ROOT));
+    }
+
+    static boolean isCodeExt(String ext) {
+        return ext != null && CODE_EXTS.contains(ext.toLowerCase(Locale.ROOT));
+    }
+
+    static boolean isSupportedTextExt(String ext) {
+        if (ext == null) return false;
+        String e = ext.toLowerCase(Locale.ROOT);
+        return CODE_EXTS.contains(e) || TEXT_EXTS.contains(e);
+    }
+
+    static BufferedImage toBufferedImage(Image img) {
+        if (img == null) return null;
+        if (img instanceof BufferedImage) return (BufferedImage) img;
+        ImageIcon icon = new ImageIcon(img);
+        int w = img.getWidth(icon.getImageObserver());
+        int h = img.getHeight(icon.getImageObserver());
+        if (w <= 0) w = icon.getIconWidth();
+        if (h <= 0) h = icon.getIconHeight();
+        if (w <= 0 || h <= 0) return null;
+        BufferedImage bi = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g2 = bi.createGraphics();
+        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g2.drawImage(img, 0, 0, null);
+        g2.dispose();
+        return bi;
+    }
+
+    static Attachment forImage(String name, Image img) {
+        BufferedImage bi = toBufferedImage(img);
+        if (bi == null) return null;
+        return new Attachment(true, name, "png", null, bi, null, false);
+    }
+
+    static Attachment fromFile(File f) {
+        if (f == null || !f.isFile() || !f.canRead()) return null;
+        String ext = extOf(f.getName());
+        try {
+            if (isSupportedImageExt(ext)) {
+                BufferedImage img = ImageIO.read(f);
+                if (img == null) return null;
+                return new Attachment(true, f.getName(), ext, f, img, null, false);
+            }
+            if (isSupportedTextExt(ext) || (ext.isEmpty() && f.length() <= 512_000L)) {
+                byte[] all = Files.readAllBytes(f.toPath());
+                int checkLen = Math.min(all.length, 4096);
+                for (int i = 0; i < checkLen; i++) {
+                    if (all[i] == 0) return null; // binary file
+                }
+                boolean trunc = all.length > MAX_TEXT_BYTES;
+                int len = trunc ? MAX_TEXT_BYTES : all.length;
+                String txt = new String(all, 0, len, StandardCharsets.UTF_8);
+                return new Attachment(false, f.getName(), ext.isEmpty() ? "txt" : ext, f, null, txt, trunc);
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    boolean isCodeFile() {
+        return !isImage && isCodeExt(ext);
+    }
+
+    Color dotColor() {
+        if ("java".equals(ext)) return new Color(0xF97316);
+        if ("py".equals(ext)) return new Color(0xFACC15);
+        if ("html".equals(ext) || "htm".equals(ext)) return new Color(0xFB7185);
+        if ("css".equals(ext) || "scss".equals(ext)) return new Color(0x38BDF8);
+        if ("js".equals(ext) || "jsx".equals(ext) || "mjs".equals(ext) || "cjs".equals(ext)) return new Color(0xFBBF24);
+        if ("ts".equals(ext) || "tsx".equals(ext)) return new Color(0x60A5FA);
+        if ("c".equals(ext) || "h".equals(ext) || "cpp".equals(ext) || "cc".equals(ext) || "hpp".equals(ext)) return new Color(0xA78BFA);
+        if ("sql".equals(ext) || "csv".equals(ext)) return new Color(0x34D399);
+        if ("json".equals(ext) || "xml".equals(ext)) return new Color(0x22D3EE);
+        if ("bat".equals(ext) || "cmd".equals(ext) || "ps1".equals(ext) || "sh".equals(ext)) return new Color(0x2DD4BF);
+        return new Color(0x94A3B8);
+    }
+
+    BufferedImage previewThumb(int size) {
+        if (!isImage || image == null) return null;
+        if (cachedThumb != null && cachedThumb.getWidth() == size) return cachedThumb;
+        int iw = image.getWidth(), ih = image.getHeight();
+        int sq = Math.max(1, Math.min(iw, ih));
+        int sx = Math.max(0, (iw - sq) / 2);
+        int sy = Math.max(0, (ih - sq) / 2);
+        BufferedImage out = new BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g2 = out.createGraphics();
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g2.setClip(new RoundRectangle2D.Float(0, 0, size, size, 8f, 8f));
+        g2.drawImage(image, 0, 0, size, size, sx, sy, sx + sq, sy + sq, null);
+        g2.dispose();
+        cachedThumb = out;
+        return out;
+    }
+
+    BufferedImage preparedImageForVision() {
+        if (image == null) return null;
+        int w = image.getWidth(), h = image.getHeight();
+        int longest = Math.max(w, h);
+        if (longest <= 1920) return image;
+        double scale = 1920.0 / longest;
+        int nw = Math.max(1, (int) Math.round(w * scale));
+        int nh = Math.max(1, (int) Math.round(h * scale));
+        BufferedImage scaled = new BufferedImage(nw, nh, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g2 = scaled.createGraphics();
+        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+        g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        g2.drawImage(image, 0, 0, nw, nh, null);
+        g2.dispose();
+        return scaled;
+    }
+
+    String encodeBase64ForVision(String[] mimeOut) throws IOException {
+        BufferedImage prep = preparedImageForVision();
+        if (prep == null) throw new IOException("null image");
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        ImageIO.write(prep, "png", bos);
+        byte[] bytes = bos.toByteArray();
+        if (bytes.length <= 3_500_000) {
+            if (mimeOut != null && mimeOut.length > 0) mimeOut[0] = "image/png";
+            return Base64.getEncoder().encodeToString(bytes);
+        }
+        bos.reset();
+        BufferedImage rgb = new BufferedImage(prep.getWidth(), prep.getHeight(), BufferedImage.TYPE_INT_RGB);
+        Graphics2D g2 = rgb.createGraphics();
+        g2.drawImage(prep, 0, 0, null);
+        g2.dispose();
+        ImageIO.write(rgb, "jpg", bos);
+        if (mimeOut != null && mimeOut.length > 0) mimeOut[0] = "image/jpeg";
+        return Base64.getEncoder().encodeToString(bos.toByteArray());
+    }
+}
+
+@SuppressWarnings("serial")
+final class SnipOverlay extends JWindow {
+    private final BufferedImage capture;
+    private final Rectangle virtualBounds;
+    private final java.util.function.Consumer<BufferedImage> onComplete;
+    private final java.util.concurrent.atomic.AtomicBoolean finished = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private Point anchor;
+    private Point current;
+
+    SnipOverlay(Rectangle virtualBounds, BufferedImage capture,
+                java.util.function.Consumer<BufferedImage> onComplete) {
+        this.virtualBounds = virtualBounds;
+        this.capture = capture;
+        this.onComplete = onComplete;
+
+        setAlwaysOnTop(true);
+        setFocusable(true);
+        setFocusableWindowState(true);
+        setBounds(virtualBounds);
+        setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
+
+        Rectangle primaryBounds;
+        try {
+            primaryBounds = GraphicsEnvironment.getLocalGraphicsEnvironment()
+                    .getDefaultScreenDevice().getDefaultConfiguration().getBounds();
+        } catch (Throwable t) {
+            primaryBounds = virtualBounds;
+        }
+        final int hintCenterX = (primaryBounds.x - virtualBounds.x) + primaryBounds.width / 2;
+        final int hintTopY = Math.max(18, (primaryBounds.y - virtualBounds.y) + 22);
+
+        JPanel canvas = new JPanel() {
+            { setDoubleBuffered(true); setOpaque(true); }
+
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+                int w = getWidth(), h = getHeight();
+                g2.drawImage(capture, 0, 0, w, h, null);
+                g2.setColor(new Color(4, 3, 10, 148));
+                g2.fillRect(0, 0, w, h);
+
+                Rectangle sel = selectionRect();
+                if (sel != null && sel.width > 0 && sel.height > 0) {
+                    Shape prevClip = g2.getClip();
+                    g2.setClip(sel);
+                    g2.drawImage(capture, sel.x, sel.y, sel.x + sel.width, sel.y + sel.height,
+                            sel.x, sel.y, sel.x + sel.width, sel.y + sel.height, null);
+                    g2.setClip(prevClip);
+
+                    g2.setPaint(new GradientPaint(sel.x, sel.y, new Color(0x38BDF8),
+                            sel.x + sel.width, sel.y + sel.height, new Color(0x8B5CF6)));
+                    g2.setStroke(new BasicStroke(1.5f));
+                    g2.drawRect(sel.x, sel.y, sel.width, sel.height);
+
+                    // Corner handles
+                    int hs = 6;
+                    int[][] corners = {
+                        {sel.x - 3, sel.y - 3},
+                        {sel.x + sel.width - 3, sel.y - 3},
+                        {sel.x - 3, sel.y + sel.height - 3},
+                        {sel.x + sel.width - 3, sel.y + sel.height - 3}
+                    };
+                    for (int[] c : corners) {
+                        g2.setColor(new Color(0x070612));
+                        g2.fill(new RoundRectangle2D.Float(c[0], c[1], hs, hs, 2f, 2f));
+                        g2.setColor(new Color(0x38BDF8));
+                        g2.draw(new RoundRectangle2D.Float(c[0], c[1], hs, hs, 2f, 2f));
+                    }
+
+                    // Dimension pill
+                    String dim = sel.width + " \u00D7 " + sel.height + " px";
+                    g2.setFont(new Font(Font.MONOSPACED, Font.BOLD, 11));
+                    FontMetrics dfm = g2.getFontMetrics();
+                    int dw = dfm.stringWidth(dim) + 16;
+                    int dh = 22;
+                    int dx = Math.min(w - dw - 8, Math.max(8, sel.x + sel.width - dw));
+                    int dy = (sel.y + sel.height + dh + 12 <= h)
+                            ? (sel.y + sel.height + 8)
+                            : Math.max(8, sel.y - dh - 8);
+                    RoundRectangle2D drr = new RoundRectangle2D.Float(dx, dy, dw, dh, 11f, 11f);
+                    g2.setColor(new Color(10, 9, 22, 232));
+                    g2.fill(drr);
+                    g2.setColor(new Color(56, 189, 248, 130));
+                    g2.setStroke(new BasicStroke(1f));
+                    g2.draw(drr);
+                    g2.setColor(new Color(0xE2E8F0));
+                    g2.drawString(dim, dx + 8, dy + (dh + dfm.getAscent() - dfm.getDescent()) / 2);
+                }
+
+                // Top-center floating glass instruction pill
+                String hint = "Drag to capture region \u00B7 Esc or Right-Click to cancel";
+                g2.setFont(Fnt.get(Font.BOLD, 12f));
+                FontMetrics hfm = g2.getFontMetrics();
+                int hw = hfm.stringWidth(hint) + 28;
+                int hh = 32;
+                int hx = Math.max(12, Math.min(w - hw - 12, hintCenterX - hw / 2));
+                int hy = hintTopY;
+                RoundRectangle2D hrr = new RoundRectangle2D.Float(hx, hy, hw, hh, 16f, 16f);
+                g2.setColor(new Color(10, 9, 22, 228));
+                g2.fill(hrr);
+                g2.setPaint(new GradientPaint(hx, hy, new Color(56, 189, 248, 135),
+                        hx + hw, hy, new Color(139, 92, 246, 135)));
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(hrr);
+                g2.setColor(new Color(0xF8FAFC));
+                g2.drawString(hint, hx + 14, hy + (hh + hfm.getAscent() - hfm.getDescent()) / 2);
+                g2.dispose();
+            }
+        };
+
+        MouseAdapter ma = new MouseAdapter() {
+            @Override public void mousePressed(MouseEvent e) {
+                if (SwingUtilities.isRightMouseButton(e)) {
+                    complete(null);
+                    return;
+                }
+                if (SwingUtilities.isLeftMouseButton(e)) {
+                    anchor = e.getPoint();
+                    current = e.getPoint();
+                    canvas.repaint();
+                }
+            }
+            @Override public void mouseDragged(MouseEvent e) {
+                if (anchor != null) {
+                    current = e.getPoint();
+                    canvas.repaint();
+                }
+            }
+            @Override public void mouseReleased(MouseEvent e) {
+                if (SwingUtilities.isRightMouseButton(e)) {
+                    complete(null);
+                    return;
+                }
+                if (SwingUtilities.isLeftMouseButton(e) && anchor != null) {
+                    current = e.getPoint();
+                    Rectangle r = selectionRect();
+                    if (r != null && r.width >= 12 && r.height >= 12) {
+                        int x = Math.max(0, Math.min(capture.getWidth() - 1, r.x));
+                        int y = Math.max(0, Math.min(capture.getHeight() - 1, r.y));
+                        int cw = Math.min(r.width, capture.getWidth() - x);
+                        int ch = Math.min(r.height, capture.getHeight() - y);
+                        if (cw >= 12 && ch >= 12) {
+                            BufferedImage cropped = new BufferedImage(cw, ch, BufferedImage.TYPE_INT_ARGB);
+                            Graphics2D cg = cropped.createGraphics();
+                            cg.drawImage(capture, 0, 0, cw, ch, x, y, x + cw, y + ch, null);
+                            cg.dispose();
+                            complete(cropped);
+                            return;
+                        }
+                    }
+                    anchor = null;
+                    current = null;
+                    canvas.repaint();
+                }
+            }
+        };
+        canvas.addMouseListener(ma);
+        canvas.addMouseMotionListener(ma);
+
+        getRootPane().getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+                .put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "snip-cancel");
+        getRootPane().getActionMap().put("snip-cancel", new AbstractAction() {
+            @Override public void actionPerformed(ActionEvent e) { complete(null); }
+        });
+        setContentPane(canvas);
+    }
+
+    Rectangle selectionRect() {
+        if (anchor == null || current == null) return null;
+        int x1 = Math.max(0, Math.min(capture.getWidth(), Math.min(anchor.x, current.x)));
+        int y1 = Math.max(0, Math.min(capture.getHeight(), Math.min(anchor.y, current.y)));
+        int x2 = Math.max(0, Math.min(capture.getWidth(), Math.max(anchor.x, current.x)));
+        int y2 = Math.max(0, Math.min(capture.getHeight(), Math.max(anchor.y, current.y)));
+        return new Rectangle(x1, y1, x2 - x1, y2 - y1);
+    }
+
+    void complete(BufferedImage cropped) {
+        if (!finished.compareAndSet(false, true)) return;
+        setVisible(false);
+        dispose();
+        if (onComplete != null) onComplete.accept(cropped);
+    }
+}
+
+final class ClipboardKit {
+    static final int MAX_CLIP_CHARS = 81_920;
+
+    static String readText() {
+        try {
+            Transferable t = Toolkit.getDefaultToolkit().getSystemClipboard().getContents(null);
+            if (t == null || !t.isDataFlavorSupported(DataFlavor.stringFlavor)) return "";
+            Object o = t.getTransferData(DataFlavor.stringFlavor);
+            if (o == null) return "";
+            String s = o.toString().trim();
+            if (s.length() > MAX_CLIP_CHARS) s = s.substring(0, MAX_CLIP_CHARS);
+            return s;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    static BufferedImage readImage() {
+        try {
+            Transferable t = Toolkit.getDefaultToolkit().getSystemClipboard().getContents(null);
+            if (t == null || !t.isDataFlavorSupported(DataFlavor.imageFlavor)) return null;
+            Object o = t.getTransferData(DataFlavor.imageFlavor);
+            return (o instanceof Image) ? Attachment.toBufferedImage((Image) o) : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static void writeText(String s) {
+        try {
+            Toolkit.getDefaultToolkit().getSystemClipboard()
+                    .setContents(new StringSelection(s == null ? "" : s), null);
+        } catch (Throwable ignored) {}
+    }
+}
+
+@SuppressWarnings("serial")
+final class ClipboardResultCard extends JWindow {
+    private static volatile ClipboardResultCard activeCard;
+
+    private final JLabel titleLbl = new JLabel("Clipboard Result");
+    private final JLabel autoTag = new JLabel("Auto-copied");
+    private final JTextArea bodyArea = new JTextArea();
+    private final ProtonIDE.IdePill copyBtn = new ProtonIDE.IdePill("Copy", ProtonIDE.IdePill.GLASS);
+    private final ProtonIDE.IdePill undoBtn = new ProtonIDE.IdePill("Undo Copy", ProtonIDE.IdePill.GLASS);
+    private final ProtonIDE.IdePill openIdeBtn = new ProtonIDE.IdePill("Open in IDE", ProtonIDE.IdePill.CYAN);
+
+    private Color dotColor = new Color(0x38BDF8);
+    private String currentResult = "";
+    private String originalClipboard = "";
+    private java.util.function.Consumer<String> onOpenIde;
+
+    static ClipboardResultCard getActiveForTest() {
+        return activeCard;
+    }
+
+    static void dismiss() {
+        ClipboardResultCard c = activeCard;
+        if (c != null) {
+            SwingUtilities.invokeLater(() -> {
+                c.setVisible(false);
+                c.dispose();
+            });
+        }
+    }
+
+    static void showResult(String title, Color accent, String resultText, boolean autoCopied,
+                           String originalClipboardText, java.util.function.Consumer<String> onOpenIde) {
+        if (GraphicsEnvironment.isHeadless()) return;
+        SwingUtilities.invokeLater(() -> {
+            if (activeCard == null) activeCard = new ClipboardResultCard();
+            activeCard.bind(title, accent, resultText, autoCopied, originalClipboardText, onOpenIde);
+            activeCard.positionNicely();
+            activeCard.setVisible(true);
+            activeCard.toFront();
+        });
+    }
+
+    ClipboardResultCard() {
+        setAlwaysOnTop(true);
+        setFocusableWindowState(true);
+        try { setBackground(new Color(0, 0, 0, 0)); } catch (Throwable ignored) { setBackground(new Color(0x070612)); }
+        setSize(440, 260);
+        setMinimumSize(new Dimension(340, 200));
+
+        JPanel root = new JPanel(new BorderLayout()) {
+            @Override public void paint(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                int w = getWidth(), h = getHeight();
+                RoundRectangle2D clip = new RoundRectangle2D.Float(1f, 1f, w - 2f, h - 2f, 16, 16);
+                Shape oldClip = g2.getClip();
+                g2.setClip(clip);
+                super.paint(g2);
+                g2.setClip(oldClip);
+                g2.setPaint(new GradientPaint(0, 0, new Color(56, 189, 248, 125), w, 0, new Color(139, 92, 246, 125)));
+                g2.setStroke(new BasicStroke(1.1f));
+                g2.draw(new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 17, 17));
+                g2.dispose();
+            }
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setColor(new Color(0x070612));
+                g2.fillRect(0, 0, getWidth(), getHeight());
+                g2.dispose();
+            }
+        };
+        root.setOpaque(false);
+
+        // Header (40px draggable)
+        JPanel head = new JPanel(new BorderLayout(8, 0)) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setColor(new Color(0x0A0916));
+                g2.fillRect(0, 0, getWidth(), getHeight());
+                g2.setColor(new Color(255, 255, 255, 22));
+                g2.drawLine(0, getHeight() - 1, getWidth(), getHeight() - 1);
+                g2.dispose();
+            }
+        };
+        head.setOpaque(false);
+        head.setPreferredSize(new Dimension(100, 40));
+        head.setBorder(new EmptyBorder(6, 12, 6, 8));
+
+        JPanel headLeft = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 2));
+        headLeft.setOpaque(false);
+        JComponent dot = new JComponent() {
+            { setPreferredSize(new Dimension(10, 18)); setOpaque(false); }
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setColor(Theme.alpha(dotColor, 0.35));
+                g2.fill(new Ellipse2D.Float(0f, 3f, 10f, 10f));
+                g2.setColor(dotColor);
+                g2.fill(new Ellipse2D.Float(1.5f, 4.5f, 7f, 7f));
+                g2.dispose();
+            }
+        };
+        titleLbl.setForeground(new Color(0xF8FAFC));
+        titleLbl.setFont(Fnt.get(Font.BOLD, 12.5f));
+        autoTag.setForeground(new Color(0x34D399));
+        autoTag.setFont(Fnt.get(Font.BOLD, 10f));
+        headLeft.add(dot);
+        headLeft.add(titleLbl);
+        headLeft.add(autoTag);
+
+        ProtonIDE.CloseCircleBtn closeBtn = new ProtonIDE.CloseCircleBtn();
+        closeBtn.addActionListener(e -> { setVisible(false); dispose(); });
+        JPanel headRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 0));
+        headRight.setOpaque(false);
+        headRight.add(closeBtn);
+
+        head.add(headLeft, BorderLayout.WEST);
+        head.add(headRight, BorderLayout.EAST);
+
+        MouseAdapter dragger = new MouseAdapter() {
+            private Point start;
+            @Override public void mousePressed(MouseEvent e) {
+                if (SwingUtilities.isLeftMouseButton(e)) {
+                    start = SwingUtilities.convertPoint(e.getComponent(), e.getPoint(), root);
+                }
+            }
+            @Override public void mouseDragged(MouseEvent e) {
+                if (start != null && SwingUtilities.isLeftMouseButton(e)) {
+                    Point scr = e.getLocationOnScreen();
+                    setLocation(scr.x - start.x, scr.y - start.y);
+                }
+            }
+        };
+        head.addMouseListener(dragger);
+        head.addMouseMotionListener(dragger);
+
+        // Scrollable Body
+        bodyArea.setEditable(false);
+        bodyArea.setLineWrap(true);
+        bodyArea.setWrapStyleWord(true);
+        bodyArea.setBackground(new Color(0x070612));
+        bodyArea.setForeground(new Color(0xE2E8F0));
+        bodyArea.setCaretColor(new Color(0x38BDF8));
+        bodyArea.setSelectionColor(new Color(139, 92, 246, 95));
+        bodyArea.setSelectedTextColor(Color.WHITE);
+        bodyArea.setFont(Fnt.get(Font.PLAIN, 13f));
+        bodyArea.setBorder(new EmptyBorder(10, 14, 10, 12));
+
+        JScrollPane sp = new JScrollPane(bodyArea);
+        sp.setBorder(BorderFactory.createEmptyBorder());
+        sp.setViewportBorder(BorderFactory.createEmptyBorder());
+        sp.setBackground(new Color(0x070612));
+        sp.getViewport().setBackground(new Color(0x070612));
+        sp.getVerticalScrollBar().setUI(new ProtonIDE.DarkScrollBarUI(new Color(0x070612)));
+        sp.getHorizontalScrollBar().setUI(new ProtonIDE.DarkScrollBarUI(new Color(0x070612)));
+
+        // Footer (44px)
+        JPanel foot = new JPanel(new BorderLayout(6, 0)) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setColor(new Color(0x090814));
+                g2.fillRect(0, 0, getWidth(), getHeight());
+                g2.setColor(new Color(255, 255, 255, 18));
+                g2.drawLine(0, 0, getWidth(), 0);
+                g2.dispose();
+            }
+        };
+        foot.setOpaque(false);
+        foot.setPreferredSize(new Dimension(100, 44));
+        foot.setBorder(new EmptyBorder(6, 10, 6, 6));
+
+        JPanel footBtns = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 1));
+        footBtns.setOpaque(false);
+
+        copyBtn.addActionListener(e -> {
+            ClipboardKit.writeText(currentResult);
+            copyBtn.setCustomIcon(ProtonIDE.CHECK_ICON);
+            copyBtn.setText("Copied");
+            copyBtn.setVariant(ProtonIDE.IdePill.SUCCESS);
+        });
+        undoBtn.addActionListener(e -> {
+            ClipboardKit.writeText(originalClipboard);
+            copyBtn.setCustomIcon(ProtonIDE.CLIP_ICON);
+            copyBtn.setText("Copy");
+            copyBtn.setVariant(ProtonIDE.IdePill.GLASS);
+            undoBtn.setText("Restored");
+            undoBtn.setVariant(ProtonIDE.IdePill.SUCCESS);
+            javax.swing.Timer t = new javax.swing.Timer(1200, ev -> {
+                undoBtn.setText("Undo Copy");
+                undoBtn.setVariant(ProtonIDE.IdePill.GLASS);
+                undoBtn.setVisible(false);
+                footBtns.revalidate();
+            });
+            t.setRepeats(false);
+            t.start();
+        });
+        openIdeBtn.addActionListener(e -> {
+            if (onOpenIde != null) onOpenIde.accept(currentResult);
+        });
+
+        footBtns.add(copyBtn);
+        footBtns.add(undoBtn);
+        footBtns.add(openIdeBtn);
+
+        JComponent grip = new JComponent() {
+            {
+                setPreferredSize(new Dimension(16, 16));
+                setCursor(Cursor.getPredefinedCursor(Cursor.SE_RESIZE_CURSOR));
+            }
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setColor(new Color(148, 163, 184, 95));
+                int w = getWidth(), h = getHeight();
+                g2.drawLine(w - 4, h - 10, w - 10, h - 4);
+                g2.drawLine(w - 4, h - 6, w - 6, h - 4);
+                g2.dispose();
+            }
+        };
+        MouseAdapter resizer = new MouseAdapter() {
+            private Point sPt;
+            private Dimension sSz;
+            @Override public void mousePressed(MouseEvent e) { sPt = e.getLocationOnScreen(); sSz = getSize(); }
+            @Override public void mouseDragged(MouseEvent e) {
+                if (sPt == null || sSz == null) return;
+                Point cur = e.getLocationOnScreen();
+                Dimension min = getMinimumSize();
+                setSize(Math.max(min.width, sSz.width + (cur.x - sPt.x)),
+                        Math.max(min.height, sSz.height + (cur.y - sPt.y)));
+                revalidate();
+            }
+        };
+        grip.addMouseListener(resizer);
+        grip.addMouseMotionListener(resizer);
+
+        JPanel footRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 2, 8));
+        footRight.setOpaque(false);
+        footRight.add(grip);
+
+        foot.add(footBtns, BorderLayout.WEST);
+        foot.add(footRight, BorderLayout.EAST);
+
+        root.add(head, BorderLayout.NORTH);
+        root.add(sp, BorderLayout.CENTER);
+        root.add(foot, BorderLayout.SOUTH);
+        setContentPane(root);
+
+        getRootPane().getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+                .put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "clip-card-close");
+        getRootPane().getActionMap().put("clip-card-close", new AbstractAction() {
+            @Override public void actionPerformed(ActionEvent e) { setVisible(false); dispose(); }
+        });
+    }
+
+    void bind(String title, Color accent, String resultText, boolean autoCopied,
+              String originalClipboardText, java.util.function.Consumer<String> onOpenIde) {
+        this.dotColor = accent != null ? accent : new Color(0x38BDF8);
+        this.currentResult = resultText == null ? "" : resultText;
+        this.originalClipboard = originalClipboardText == null ? "" : originalClipboardText;
+        this.onOpenIde = onOpenIde;
+
+        titleLbl.setText(title == null || title.isEmpty() ? "Clipboard Result" : title);
+        autoTag.setVisible(autoCopied);
+        boolean isCode = looksLikeCodeResult(this.currentResult);
+        bodyArea.setFont(isCode ? new Font(Font.MONOSPACED, Font.PLAIN, 12) : Fnt.get(Font.PLAIN, 13f));
+        bodyArea.setText(this.currentResult);
+        bodyArea.setCaretPosition(0);
+
+        if (autoCopied) {
+            copyBtn.setCustomIcon(ProtonIDE.CHECK_ICON);
+            copyBtn.setText("Copied");
+            copyBtn.setVariant(ProtonIDE.IdePill.SUCCESS);
+            undoBtn.setText("Undo Copy");
+            undoBtn.setVariant(ProtonIDE.IdePill.GLASS);
+            undoBtn.setVisible(true);
+        } else {
+            copyBtn.setCustomIcon(ProtonIDE.CLIP_ICON);
+            copyBtn.setText("Copy");
+            copyBtn.setVariant(ProtonIDE.IdePill.GLASS);
+            undoBtn.setVisible(false);
+        }
+        openIdeBtn.setVisible(isCode && onOpenIde != null);
+        revalidate();
+        repaint();
+    }
+
+    private void positionNicely() {
+        try {
+            Rectangle b = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
+            int x = b.x + b.width - getWidth() - 28;
+            int y = b.y + b.height - getHeight() - 32;
+            setLocation(Math.max(b.x + 12, x), Math.max(b.y + 12, y));
+        } catch (Throwable ignored) {}
+    }
+
+    static boolean looksLikeCodeResult(String s) {
+        if (s == null || s.trim().isEmpty()) return false;
+        String t = s.trim();
+        if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
+            if (t.contains(":") && t.contains("\"")) return true;
+        }
+        return t.matches("(?is).*(?:public\\s+class|class\\s+\\w+|def\\s+\\w+\\s*\\(|function\\s+\\w+|#include\\s*<|<!doctype\\s+html|<html|\\bSELECT\\b.+\\bFROM\\b|System\\.out\\.println|console\\.log).*")
+                || (t.contains("{") && t.contains("}") && t.contains(";"));
+    }
+
+    String getBodyTextForTest() { return bodyArea.getText(); }
+    boolean isUndoVisibleForTest() { return undoBtn.isVisible(); }
+    boolean isOpenIdeVisibleForTest() { return openIdeBtn.isVisible(); }
+    String getCopyBtnTextForTest() { return copyBtn.getText(); }
+    void clickCopyForTest() { copyBtn.doClick(); }
+    void clickUndoForTest() { undoBtn.doClick(); }
+    void clickOpenIdeForTest() { openIdeBtn.doClick(); }
+}
+
+@SuppressWarnings("serial")
 class DockPanel extends JPanel {
     private final S s;
     final ComposerPanel composer;
-    private static final int COMPOSER_H = 56, TOP_PAD = 14;
+    private static final int COMPOSER_H = 56, TOP_PAD = 14, BASE_DOCK_H = 112;
 
     DockPanel(S s) {
         this.s = s;
         setOpaque(false);
         setLayout(null);
-        setPreferredSize(new Dimension(100, 112));
+        setPreferredSize(new Dimension(100, BASE_DOCK_H));
         composer = new ComposerPanel(s);
         add(composer);
+    }
+
+    void syncHeight() {
+        int want = BASE_DOCK_H + composer.topTrayHeight();
+        Dimension cur = getPreferredSize();
+        if (cur.height != want) {
+            setPreferredSize(new Dimension(100, want));
+            Container p = getParent();
+            if (p != null) { p.revalidate(); p.repaint(); }
+            revalidate();
+            repaint();
+        }
     }
 
     public void doLayout() {
@@ -10392,7 +11407,7 @@ class DockPanel extends JPanel {
         targetW = Math.min(targetW, w - 48);
         if (targetW < 200) targetW = Math.min(200, w - 20);
         int cx = (w - targetW) / 2;
-        composer.setBounds(cx, TOP_PAD, targetW, COMPOSER_H);
+        composer.setBounds(cx, TOP_PAD, targetW, COMPOSER_H + composer.topTrayHeight());
     }
 
     protected void paintComponent(Graphics g) {
@@ -10418,11 +11433,11 @@ class DockPanel extends JPanel {
             g2.fill(new RoundRectangle2D.Float(mx, my, fw, 2, 2, 2));
         }
 
-        String[] parts = {"Click the mic to talk", "Press / to type", "Esc to close"};
+        String[] parts = {"Click the mic to talk", "Press / to type", "Ctrl+Shift+S to snip", "Esc to close"};
         Font f = Fnt.get(Font.PLAIN, 11.5f);
         g2.setFont(f);
         FontMetrics fm = g2.getFontMetrics();
-        int gap = 16;
+        int gap = 14;
         int totalT = gap * (parts.length - 1);
         for (String p : parts) totalT += fm.stringWidth(p);
         int tx = (getWidth() - totalT) / 2;
@@ -10441,14 +11456,28 @@ class ComposerPanel extends JPanel {
     private final S s;
     final JTextField input;
     final IconButton attach;
+    final IconButton snip;
+    final IconButton quickClip;
     final IconButton deep;
     final IconButton mic;
     final SendButton send;
+    final List<Attachment> attachments = new ArrayList<>();
+    private final JPanel chipStrip = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4));
+    private final QuickActionsBar quickBar = new QuickActionsBar();
+    private static final int CHIP_ROW_H = 44;
+    private static final int QUICK_BAR_H = 68;
 
     ComposerPanel(S s) {
         this.s = s;
         setOpaque(false);
         setLayout(null);
+
+        quickBar.setVisible(false);
+        add(quickBar);
+
+        chipStrip.setOpaque(false);
+        chipStrip.setVisible(false);
+        add(chipStrip);
 
         input = new JTextField();
         input.setOpaque(false);
@@ -10460,12 +11489,27 @@ class ComposerPanel extends JPanel {
         input.setSelectedTextColor(Color.WHITE);
         add(input);
 
+        // Smart clipboard paste: Ctrl+V attaches clipboard image/files if present, otherwise pastes text.
+        Action defaultPaste = input.getActionMap().get("paste-from-clipboard");
+        input.getInputMap(JComponent.WHEN_FOCUSED).put(
+                KeyStroke.getKeyStroke(KeyEvent.VK_V, Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx()),
+                "proton-smart-paste");
+        input.getActionMap().put("proton-smart-paste", new AbstractAction() {
+            @Override public void actionPerformed(ActionEvent e) {
+                if (tryPasteFromClipboard()) return;
+                if (defaultPaste != null) defaultPaste.actionPerformed(e);
+                else input.paste();
+            }
+        });
+
         input.addFocusListener(new FocusAdapter() {
             public void focusGained(FocusEvent e) { setExpanded(true); }
             public void focusLost(FocusEvent e) {
-                if (!input.getText().isEmpty()) return;
+                if (!input.getText().isEmpty() || !attachments.isEmpty() || quickBar.isVisible()) return;
                 javax.swing.Timer t = new javax.swing.Timer(180, ev -> {
-                    if (!input.hasFocus() && input.getText().isEmpty()) setExpanded(false);
+                    if (!input.hasFocus() && input.getText().isEmpty() && attachments.isEmpty() && !quickBar.isVisible()) {
+                        setExpanded(false);
+                    }
                 });
                 t.setRepeats(false);
                 t.start();
@@ -10473,15 +11517,36 @@ class ComposerPanel extends JPanel {
         });
         input.addActionListener(e -> submitAndClose());
 
-        attach = new IconButton(Icons::clip,  16, 1.7f, true, false);
-        deep   = new IconButton(Icons::spark, 16, 1.7f, true, false);
-        mic    = new IconButton(Icons::mic,   17, 1.8f, true, false);
-        send   = new SendButton(this::submitAndClose);
+        attach    = new IconButton(Icons::clip,            16, 1.7f, true, false);
+        snip      = new IconButton(Icons::crop,            16, 1.7f, true, false);
+        quickClip = new IconButton(Icons::clipboardAction, 16, 1.7f, true, false);
+        deep      = new IconButton(Icons::spark,           16, 1.7f, true, false);
+        mic       = new IconButton(Icons::mic,             17, 1.8f, true, false);
+        send      = new SendButton(this::submitAndClose);
         attach.setAlpha(0f);
+        snip.setAlpha(0f);
+        quickClip.setAlpha(0f);
         deep.setAlpha(0f);
         send.alpha = 0f;
 
-        attach.setOnClick(() -> input.requestFocusInWindow());
+        attach.setToolTipText("Attach images, code, or text files");
+        snip.setToolTipText("Screen Region Snip (Ctrl+Shift+S)");
+        quickClip.setToolTipText("Clipboard Quick Actions (Ctrl+Shift+C)");
+        deep.setToolTipText("Toggle Deep Thinking");
+
+        attach.setOnClick(() -> {
+            Window w = SwingUtilities.getWindowAncestor(ComposerPanel.this);
+            if (w instanceof ProtonFrame) ((ProtonFrame) w).openAttachDialog();
+            else input.requestFocusInWindow();
+        });
+        snip.setOnClick(() -> {
+            Window w = SwingUtilities.getWindowAncestor(ComposerPanel.this);
+            if (w instanceof ProtonFrame) ((ProtonFrame) w).startRegionSnip();
+        });
+        quickClip.setOnClick(() -> {
+            Window w = SwingUtilities.getWindowAncestor(ComposerPanel.this);
+            if (w instanceof ProtonFrame) ((ProtonFrame) w).toggleClipboardQuickActions();
+        });
         deep.setOnClick(() -> {
             Window w = SwingUtilities.getWindowAncestor(ComposerPanel.this);
             if (w instanceof ProtonFrame) ((ProtonFrame) w).toggleThinking();
@@ -10491,7 +11556,7 @@ class ComposerPanel extends JPanel {
             if (w instanceof ProtonFrame) ((ProtonFrame) w).toggleMic();
         });
 
-        add(attach); add(deep); add(mic); add(send);
+        add(attach); add(snip); add(quickClip); add(deep); add(mic); add(send);
 
         addMouseListener(new MouseAdapter() {
             public void mousePressed(MouseEvent e) {
@@ -10500,18 +11565,379 @@ class ComposerPanel extends JPanel {
         });
     }
 
+    int chipStripHeight() {
+        return attachments.isEmpty() ? 0 : CHIP_ROW_H;
+    }
+
+    int quickBarHeight() {
+        return quickBar.isVisible() ? QUICK_BAR_H : 0;
+    }
+
+    int topTrayHeight() {
+        return quickBarHeight() + chipStripHeight();
+    }
+
+    boolean isQuickActionsVisible() {
+        return quickBar.isVisible();
+    }
+
+    void showQuickActions(String clipboardPreview) {
+        quickBar.setPreview(clipboardPreview);
+        quickBar.setVisible(true);
+        quickClip.setActive(true);
+        syncParentDock();
+    }
+
+    void hideQuickActions() {
+        if (!quickBar.isVisible()) return;
+        quickBar.setVisible(false);
+        quickClip.setActive(false);
+        syncParentDock();
+    }
+
+    private void syncParentDock() {
+        Container p = getParent();
+        if (p instanceof DockPanel) ((DockPanel) p).syncHeight();
+        revalidate();
+        repaint();
+    }
+
+    private final class QuickActionsBar extends JPanel {
+        private final JLabel previewLbl = new JLabel("");
+
+        QuickActionsBar() {
+            super(new BorderLayout(0, 3));
+            setOpaque(false);
+            setBorder(new EmptyBorder(6, 12, 6, 10));
+
+            JPanel topRow = new JPanel(new BorderLayout(6, 0));
+            topRow.setOpaque(false);
+
+            JPanel prevLeft = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+            prevLeft.setOpaque(false);
+            JComponent dot = new JComponent() {
+                { setPreferredSize(new Dimension(8, 14)); setOpaque(false); }
+                @Override protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = (Graphics2D) g.create();
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    g2.setColor(new Color(0x38BDF8));
+                    g2.fill(new Ellipse2D.Float(1f, 4f, 6f, 6f));
+                    g2.dispose();
+                }
+            };
+            previewLbl.setForeground(new Color(0x94A3B8));
+            previewLbl.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 11));
+            prevLeft.add(dot);
+            prevLeft.add(previewLbl);
+
+            JComponent dismissBtn = new JComponent() {
+                private boolean h = false;
+                {
+                    setPreferredSize(new Dimension(18, 16));
+                    setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                    setToolTipText("Close Quick Actions (Esc)");
+                    addMouseListener(new MouseAdapter() {
+                        @Override public void mouseEntered(MouseEvent e) { h = true; repaint(); }
+                        @Override public void mouseExited(MouseEvent e) { h = false; repaint(); }
+                        @Override public void mousePressed(MouseEvent e) { hideQuickActions(); }
+                    });
+                }
+                @Override protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = (Graphics2D) g.create();
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    g2.setColor(h ? new Color(0xFDA4AF) : new Color(0x94A3B8));
+                    g2.setStroke(new BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    float cx = getWidth() / 2f, cy = getHeight() / 2f;
+                    g2.draw(new Line2D.Float(cx - 3f, cy - 3f, cx + 3f, cy + 3f));
+                    g2.draw(new Line2D.Float(cx + 3f, cy - 3f, cx - 3f, cy + 3f));
+                    g2.dispose();
+                }
+            };
+            topRow.add(prevLeft, BorderLayout.CENTER);
+            topRow.add(dismissBtn, BorderLayout.EAST);
+
+            JPanel pillsRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+            pillsRow.setOpaque(false);
+            String[][] actions = {
+                {"Fix Grammar",  "fix the grammar"},
+                {"Summarize",    "summarize this"},
+                {"Make Concise", "make this shorter"},
+                {"Explain",      "explain what's copied"},
+                {"Debug in IDE", "debug what I copied"}
+            };
+            for (String[] a : actions) {
+                pillsRow.add(makeActionPill(a[0], a[1]));
+            }
+            add(topRow, BorderLayout.NORTH);
+            add(pillsRow, BorderLayout.SOUTH);
+        }
+
+        void setPreview(String txt) {
+            String single = txt == null ? "" : txt.replaceAll("\\s+", " ").trim();
+            if (single.length() > 74) single = single.substring(0, 71) + "\u2026";
+            previewLbl.setText("\"" + single + "\"");
+        }
+
+        private JComponent makeActionPill(String label, String command) {
+            JButton b = new JButton(label) {
+                private boolean h = false;
+                {
+                    setOpaque(false);
+                    setContentAreaFilled(false);
+                    setBorderPainted(false);
+                    setFocusPainted(false);
+                    setForeground(new Color(0xE2E8F0));
+                    setFont(Fnt.get(Font.BOLD, 11f));
+                    setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                    setBorder(new EmptyBorder(4, 10, 4, 10));
+                    addMouseListener(new MouseAdapter() {
+                        @Override public void mouseEntered(MouseEvent e) { h = true; repaint(); }
+                        @Override public void mouseExited(MouseEvent e) { h = false; repaint(); }
+                    });
+                    addActionListener(e -> {
+                        hideQuickActions();
+                        Window w = SwingUtilities.getWindowAncestor(ComposerPanel.this);
+                        if (w instanceof ProtonFrame) {
+                            ((ProtonFrame) w).submitQuery(command);
+                            ((ProtonFrame) w).collapseComposer();
+                        }
+                    });
+                }
+                @Override protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = (Graphics2D) g.create();
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    int w = getWidth(), hgt = getHeight();
+                    RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, hgt - 1f, 12f, 12f);
+                    g2.setColor(h ? new Color(56, 189, 248, 38) : new Color(255, 255, 255, 14));
+                    g2.fill(rr);
+                    g2.setColor(h ? new Color(139, 92, 246, 155) : new Color(255, 255, 255, 34));
+                    g2.draw(rr);
+                    g2.dispose();
+                    super.paintComponent(g);
+                }
+            };
+            return b;
+        }
+
+        @Override protected void paintComponent(Graphics g) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            int w = getWidth(), h = getHeight();
+            RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 16f, 16f);
+            g2.setColor(new Color(12, 11, 28, 232));
+            g2.fill(rr);
+            g2.setPaint(new GradientPaint(0, 0, new Color(56, 189, 248, 95), w, 0, new Color(139, 92, 246, 95)));
+            g2.draw(rr);
+            g2.dispose();
+        }
+    }
+
+    boolean hasAttachments() {
+        return !attachments.isEmpty();
+    }
+
+    boolean tryPasteFromClipboard() {
+        try {
+            Transferable t = Toolkit.getDefaultToolkit().getSystemClipboard().getContents(null);
+            if (t == null) return false;
+            if (t.isDataFlavorSupported(DataFlavor.imageFlavor)) {
+                Image img = (Image) t.getTransferData(DataFlavor.imageFlavor);
+                Attachment att = Attachment.forImage("clipboard.png", img);
+                if (att != null) {
+                    addAttachment(att);
+                    Window w = SwingUtilities.getWindowAncestor(this);
+                    if (w instanceof ProtonFrame) ((ProtonFrame) w).expandComposer();
+                    input.requestFocusInWindow();
+                    return true;
+                }
+            }
+            if (t.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                @SuppressWarnings("unchecked")
+                List<File> files = (List<File>) t.getTransferData(DataFlavor.javaFileListFlavor);
+                if (files != null && !files.isEmpty()) {
+                    boolean added = false;
+                    for (File f : files) {
+                        Attachment att = Attachment.fromFile(f);
+                        if (att != null) { addAttachment(att); added = true; }
+                    }
+                    if (added) {
+                        Window w = SwingUtilities.getWindowAncestor(this);
+                        if (w instanceof ProtonFrame) ((ProtonFrame) w).expandComposer();
+                        input.requestFocusInWindow();
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    void addAttachment(Attachment att) {
+        if (att == null) return;
+        if (att.file != null) {
+            for (Attachment ex : attachments) {
+                if (ex.file != null && ex.file.getAbsolutePath().equalsIgnoreCase(att.file.getAbsolutePath())) return;
+            }
+        }
+        if (attachments.size() >= 8) attachments.remove(0);
+        attachments.add(att);
+        rebuildChips();
+    }
+
+    void removeAttachment(Attachment att) {
+        attachments.remove(att);
+        rebuildChips();
+    }
+
+    void clearAttachments() {
+        if (attachments.isEmpty()) return;
+        attachments.clear();
+        rebuildChips();
+    }
+
+    void rebuildChips() {
+        chipStrip.removeAll();
+        boolean has = !attachments.isEmpty();
+        chipStrip.setVisible(has);
+        for (Attachment att : attachments) {
+            chipStrip.add(new AttachmentChip(att));
+        }
+        chipStrip.revalidate();
+        chipStrip.repaint();
+        Container p = getParent();
+        if (p instanceof DockPanel) ((DockPanel) p).syncHeight();
+        revalidate();
+        repaint();
+    }
+
+    private final class AttachmentChip extends JPanel {
+        AttachmentChip(Attachment att) {
+            setOpaque(false);
+            setLayout(new FlowLayout(FlowLayout.LEFT, 5, 2));
+            setBorder(new EmptyBorder(1, 6, 1, 5));
+
+            if (att.isImage) {
+                final BufferedImage thumb = att.previewThumb(28);
+                JComponent preview = new JComponent() {
+                    { setPreferredSize(new Dimension(28, 28)); setOpaque(false); }
+                    @Override protected void paintComponent(Graphics g) {
+                        if (thumb != null) g.drawImage(thumb, 0, 0, 28, 28, null);
+                    }
+                };
+                add(preview);
+            } else {
+                final Color dot = att.dotColor();
+                JComponent dotComp = new JComponent() {
+                    { setPreferredSize(new Dimension(10, 22)); setOpaque(false); }
+                    @Override protected void paintComponent(Graphics g) {
+                        Graphics2D g2 = (Graphics2D) g.create();
+                        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                        g2.setColor(dot);
+                        g2.fill(new Ellipse2D.Float(1f, (getHeight() - 7f) / 2f, 7f, 7f));
+                        g2.dispose();
+                    }
+                };
+                add(dotComp);
+            }
+
+            JLabel nameLbl = new JLabel(att.name);
+            nameLbl.setForeground(new Color(0xE2E8F0));
+            nameLbl.setFont(Fnt.get(Font.BOLD, 11f));
+            add(nameLbl);
+
+            if (att.isCodeFile()) {
+                JLabel ideLbl = new JLabel("Open in IDE") {
+                    private boolean h = false;
+                    {
+                        setOpaque(false);
+                        setForeground(new Color(0x38BDF8));
+                        setFont(Fnt.get(Font.BOLD, 10f));
+                        setBorder(new EmptyBorder(2, 6, 2, 6));
+                        setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                        addMouseListener(new MouseAdapter() {
+                            @Override public void mouseEntered(MouseEvent e) { h = true; repaint(); }
+                            @Override public void mouseExited(MouseEvent e) { h = false; repaint(); }
+                            @Override public void mousePressed(MouseEvent e) {
+                                Window w = SwingUtilities.getWindowAncestor(ComposerPanel.this);
+                                if (w instanceof ProtonFrame) ((ProtonFrame) w).openAttachmentInIde(att);
+                            }
+                        });
+                    }
+                    @Override protected void paintComponent(Graphics g) {
+                        Graphics2D g2 = (Graphics2D) g.create();
+                        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                        g2.setColor(new Color(56, 189, 248, h ? 52 : 28));
+                        g2.fill(new RoundRectangle2D.Float(0, 0, getWidth(), getHeight(), 10f, 10f));
+                        g2.setColor(new Color(56, 189, 248, h ? 160 : 88));
+                        g2.draw(new RoundRectangle2D.Float(0.5f, 0.5f, getWidth() - 1f, getHeight() - 1f, 10f, 10f));
+                        g2.dispose();
+                        super.paintComponent(g);
+                    }
+                };
+                add(ideLbl);
+            }
+
+            JComponent rmBtn = new JComponent() {
+                private boolean h = false;
+                {
+                    setPreferredSize(new Dimension(16, 18));
+                    setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                    setToolTipText("Remove attachment");
+                    addMouseListener(new MouseAdapter() {
+                        @Override public void mouseEntered(MouseEvent e) { h = true; repaint(); }
+                        @Override public void mouseExited(MouseEvent e) { h = false; repaint(); }
+                        @Override public void mousePressed(MouseEvent e) { removeAttachment(att); }
+                    });
+                }
+                @Override protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = (Graphics2D) g.create();
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    g2.setColor(h ? new Color(0xFDA4AF) : new Color(0x94A3B8));
+                    g2.setStroke(new BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    float cx = getWidth() / 2f, cy = getHeight() / 2f;
+                    g2.draw(new Line2D.Float(cx - 3f, cy - 3f, cx + 3f, cy + 3f));
+                    g2.draw(new Line2D.Float(cx + 3f, cy - 3f, cx - 3f, cy + 3f));
+                    g2.dispose();
+                }
+            };
+            add(rmBtn);
+        }
+
+        @Override public Dimension getPreferredSize() {
+            Dimension d = super.getPreferredSize();
+            return new Dimension(d.width, Math.max(34, d.height));
+        }
+
+        @Override protected void paintComponent(Graphics g) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            int w = getWidth(), h = getHeight();
+            RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 14f, 14f);
+            g2.setColor(new Color(14, 13, 30, 228));
+            g2.fill(rr);
+            g2.setColor(new Color(139, 92, 246, 86));
+            g2.setStroke(new BasicStroke(1f));
+            g2.draw(rr);
+            g2.dispose();
+        }
+    }
+
     void setExpanded(boolean on) {
         Window w = SwingUtilities.getWindowAncestor(this);
         if (w instanceof ProtonFrame) ((ProtonFrame) w).s.composerExpanded = on;
     }
 
     private void submitAndClose() {
+        hideQuickActions();
         String v = input.getText();
-        if (v == null || v.trim().isEmpty()) return;
+        boolean hasText = v != null && !v.trim().isEmpty();
+        if (!hasText && attachments.isEmpty()) return;
+        List<Attachment> snap = attachments.isEmpty() ? null : new ArrayList<>(attachments);
         input.setText("");
+        clearAttachments();
         Window w = SwingUtilities.getWindowAncestor(ComposerPanel.this);
         if (w instanceof ProtonFrame) {
-            ((ProtonFrame) w).submitQuery(v);
+            ((ProtonFrame) w).submitQuery(v == null ? "" : v, snap);
             ((ProtonFrame) w).collapseComposer();
         }
     }
@@ -10519,17 +11945,39 @@ class ComposerPanel extends JPanel {
     public void doLayout() {
         int w = getWidth(), h = getHeight();
         if (w < 10 || h < 10) return;
+        int yOff = 0;
+        int qh = quickBarHeight();
+        if (qh > 0) {
+            quickBar.setBounds(6, yOff, Math.max(40, w - 12), qh - 6);
+            yOff += qh;
+        } else {
+            quickBar.setBounds(0, 0, 0, 0);
+        }
+        int chipH = chipStripHeight();
+        if (chipH > 0) {
+            chipStrip.setBounds(10, yOff, Math.max(40, w - 20), chipH - 4);
+            yOff += chipH;
+        } else {
+            chipStrip.setBounds(0, 0, 0, 0);
+        }
+        int pillY = yOff;
+        int ph = Math.max(20, h - pillY);
+
         float e = s.composerExpand;
         float aLead = e;
         attach.setAlpha(aLead);
+        snip.setAlpha(aLead);
+        quickClip.setAlpha(aLead);
         deep.setAlpha(aLead);
         send.alpha = e;
         boolean showLead = aLead > 0.02f;
         attach.setVisible(showLead);
+        snip.setVisible(showLead);
+        quickClip.setVisible(showLead);
         deep.setVisible(showLead);
 
         int padL = 9, padR = 8;
-        int leadW = Math.round(78 * e);
+        int leadW = Math.round(154 * e);
         int sendW = Math.round(84 * e);
         int micD = 40;
         int rightW = micD + (sendW > 0 ? 6 + sendW : 0);
@@ -10537,22 +11985,24 @@ class ComposerPanel extends JPanel {
         int inputW = w - padR - rightW - inputX;
         if (inputW < 40) inputW = 40;
         int inputH = 26;
-        input.setBounds(inputX, (h - inputH) / 2, inputW, inputH);
+        input.setBounds(inputX, pillY + (ph - inputH) / 2, inputW, inputH);
 
-        int by = (h - 38) / 2;
+        int by = pillY + (ph - 38) / 2;
         attach.setBounds(padL, by, 38, 38);
-        deep.setBounds(padL + 40, by, 38, 38);
+        snip.setBounds(padL + 38, by, 38, 38);
+        quickClip.setBounds(padL + 76, by, 38, 38);
+        deep.setBounds(padL + 114, by, 38, 38);
 
         int micX = w - padR - rightW;
-        mic.setBounds(micX, (h - micD) / 2, micD, micD);
-        if (sendW > 0) send.setBounds(w - padR - sendW, (h - 36) / 2, sendW, 36);
-        else           send.setBounds(w - padR, (h - 36) / 2, 0, 36);
+        mic.setBounds(micX, pillY + (ph - micD) / 2, micD, micD);
+        if (sendW > 0) send.setBounds(w - padR - sendW, pillY + (ph - 36) / 2, sendW, 36);
+        else           send.setBounds(w - padR, pillY + (ph - 36) / 2, 0, 36);
     }
 
     protected void paintComponent(Graphics g) {
         Graphics2D g2 = (Graphics2D) g.create();
         g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        int w = getWidth(), h = getHeight();
+        int w = getWidth(), pillY = topTrayHeight(), h = Math.max(20, getHeight() - pillY);
         float e = s.composerExpand;
         float tp = s.thinkPhase;
         // Kinetic morph: peripheral chrome cross-fades as the window compresses.
@@ -10560,6 +12010,7 @@ class ComposerPanel extends JPanel {
         if (fade <= 0.01f) { g2.dispose(); return; }
         if (fade < 1f) g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, fade));
 
+        g2.translate(0, pillY);
         if (e > 0.05f || tp > 0.05f) {
             int gxA = (int)(e * 26 + tp * 22);
             if (gxA > 0) {
@@ -13396,10 +14847,7 @@ class Brain {
     }
 
     static void setClipboard(String text) {
-        try {
-            Toolkit.getDefaultToolkit().getSystemClipboard()
-                    .setContents(new StringSelection(text), null);
-        } catch (Throwable ignored) {}
+        ClipboardKit.writeText(text);
     }
 
     /** Keep code intact: strip a wrapping fence and  thinking blocks, but no markdown squashing. */
@@ -13416,9 +14864,389 @@ class Brain {
         return s;
     }
 
+    void openAttachmentInIde(Attachment att) {
+        if (att == null || att.isImage) return;
+        ProtonIDE ide = ide();
+        if (ide == null) return;
+        if (att.file != null && att.file.isFile()) {
+            ide.openFile(att.file);
+            return;
+        }
+        CodeFile cf = new CodeFile();
+        cf.name = att.name;
+        cf.lang = langForName(att.name);
+        if (cf.lang.isEmpty()) cf.lang = guessLang(att.name, "");
+        cf.code = att.textContent == null ? "" : att.textContent;
+        File disk = saveProjectFile(cf.code, cf.name);
+        ide.openProjectFiles(Collections.singletonList(cf),
+                Collections.singletonList(disk != null ? disk : new File(workspaceDir(), cf.name)), 0);
+        ideCode = cf.code;
+        ideFile = cf.name;
+        ideLang = cf.lang;
+        ideActive = true;
+    }
+
+    private static final java.util.regex.Pattern FILE_IDE_ACTION_RX = java.util.regex.Pattern.compile(
+        "(?i)\\b(fix|debug|refactor|edit|modify|update|improve|run|compile|rewrite|optimi[sz]e|complete|repair)\\b");
+
+    private static String formatAttachmentContext(List<Attachment> files, String userText) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("ATTACHED FILES:\n");
+        for (Attachment a : files) {
+            if (a.isImage) continue;
+            sb.append("--- FILE: ").append(a.name).append(" (").append(a.ext).append(") ---\n");
+            if (a.textContent != null) sb.append(a.textContent);
+            if (a.truncated) sb.append("\n[... truncated at 120 KB ...]");
+            sb.append("\n--- END FILE ---\n\n");
+        }
+        sb.append("USER REQUEST: ").append(userText == null ? "" : userText.trim());
+        return sb.toString();
+    }
+
+    private static String compactAttachmentSummary(List<Attachment> atts, String userText) {
+        if (atts == null || atts.isEmpty()) return userText;
+        StringBuilder sb = new StringBuilder("[Attached: ");
+        for (int i = 0; i < atts.size(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(atts.get(i).name);
+        }
+        sb.append("]");
+        if (userText != null && !userText.trim().isEmpty()) sb.append(' ').append(userText.trim());
+        return sb.toString();
+    }
+
+    BufferedImage readClipboardImage() { return ClipboardKit.readImage(); }
+    String readClipboardText() { return ClipboardKit.readText(); }
+    void writeClipboardText(String s) { ClipboardKit.writeText(s); }
+
+    void showClipboardCard(String title, Color accent, String result, boolean autoCopied, String originalClip) {
+        ClipboardResultCard.showResult(title, accent, result, autoCopied, originalClip, txt -> {
+            new Thread(() -> openClipboardResultInIde(txt), "proton-clip-ide").start();
+        });
+    }
+
+    private void openClipboardResultInIde(String txt) {
+        if (txt == null || txt.trim().isEmpty()) return;
+        String lang = guessLangFromContent(txt);
+        String fname = fileNameFromLang(lang);
+        if ("java".equals(lang)) fname = resolveJavaFileName(txt, "Main.java");
+        else if ("text".equals(lang)) fname = "snippet.txt";
+        CodeFile cf = new CodeFile();
+        cf.name = fname; cf.lang = lang; cf.code = txt;
+        File disk = saveProjectFile(txt, fname);
+        ProtonIDE ide = ide();
+        if (ide != null) {
+            ide.openProjectFiles(Collections.singletonList(cf),
+                    Collections.singletonList(disk != null ? disk : new File(workspaceDir(), fname)), 0);
+            ide.status("LOADED", ProtonIDE.OK);
+        }
+        ideCode = txt; ideFile = fname; ideLang = lang; ideActive = true;
+    }
+
+    private static final java.util.regex.Pattern CLIP_EXPLICIT_RX = java.util.regex.Pattern.compile(
+        "(?i)\\b(?:clipboard|what i copied|what'?s copied|whats copied|copied text|copied code|copied error|my copy)\\b");
+    private static final java.util.regex.Pattern CLIP_QUICK_CMD_RX = java.util.regex.Pattern.compile(
+        "(?i)^(?:please\\s+|hey\\s+|ok\\s+|okay\\s+|proton[,\\s]+|can you\\s+|could you\\s+|would you\\s+|help me\\s+)*"
+      + "(?:fix (?:the )?grammar|proofread(?: this| it)?|summarize(?: this| it)?|"
+      + "make (?:this|it) professional|make (?:this|it) (?:shorter|concise)|"
+      + "explain (?:this error|this|it)|debug (?:this|it)|format (?:this )?json|"
+      + "rewrite (?:this|it)|translate (?:this|it)(?:\\s+(?:to|into)\\s+[\\w\\s]{2,24})?)[.!?\\s]*$");
+
+    static boolean isClipboardCommand(String t) {
+        if (t == null || t.trim().isEmpty()) return false;
+        return CLIP_EXPLICIT_RX.matcher(t).find() || CLIP_QUICK_CMD_RX.matcher(t.trim()).matches();
+    }
+
+    static boolean looksLikeCodeOrStackTrace(String s) {
+        if (s == null || s.trim().isEmpty()) return false;
+        return s.matches("(?is).*(?:\\bat\\s+[\\w.$]+\\([^)]*:\\d+\\)|Exception|Traceback\\s*\\(|SyntaxError:|\\berror:|public\\s+class|class\\s+\\w+|\\bdef\\s+\\w+\\s*\\(|function\\s+\\w+|#include\\s*<|<!doctype\\s+html|\\bimport\\s+[\\w.*]+;|\\bSELECT\\b.+\\bFROM\\b|System\\.out\\.println|console\\.log).*")
+                || (s.contains("{") && s.contains("}") && (s.contains(";") || s.contains(":")));
+    }
+
+    static String guessLangFromContent(String s) {
+        if (s == null) return "text";
+        String t = s.trim();
+        if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
+            try { if (jparse(t) != null) return "json"; } catch (Throwable ignored) {}
+        }
+        String lo = t.toLowerCase(Locale.ROOT);
+        if (lo.contains("<!doctype html") || lo.contains("<html")) return "html";
+        if (lo.contains("public class ") || lo.contains("system.out.print") || lo.contains("nullpointerexception") || lo.contains(".java:")) return "java";
+        if (lo.contains("traceback (most recent call last)") || t.matches("(?s).*\\bdef\\s+\\w+\\s*\\(.*") || lo.contains(".py\"")) return "python";
+        if (lo.contains("#include") || lo.contains("std::cout") || lo.contains("printf(")) return lo.contains("std::") || lo.contains("<iostream>") ? "cpp" : "c";
+        if (lo.contains("console.log(") || lo.contains("typeerror:") || lo.contains("function ")) return "javascript";
+        if (t.matches("(?is).*\\bSELECT\\b.+\\bFROM\\b.*")) return "sql";
+        return "text";
+    }
+
+    private static String prettyJson(Object v, int indent) {
+        if (v == null) return "null";
+        if (v instanceof Boolean || v instanceof Number) return v.toString();
+        if (v instanceof String) return js((String) v);
+        String pad = "  ".repeat(indent);
+        String childPad = "  ".repeat(indent + 1);
+        if (v instanceof Map) {
+            Map<?, ?> m = (Map<?, ?>) v;
+            if (m.isEmpty()) return "{}";
+            StringBuilder sb = new StringBuilder("{\n");
+            int idx = 0;
+            for (Map.Entry<?, ?> e : m.entrySet()) {
+                if (idx++ > 0) sb.append(",\n");
+                sb.append(childPad).append(js(String.valueOf(e.getKey()))).append(": ")
+                  .append(prettyJson(e.getValue(), indent + 1));
+            }
+            return sb.append('\n').append(pad).append('}').toString();
+        }
+        if (v instanceof List) {
+            List<?> l = (List<?>) v;
+            if (l.isEmpty()) return "[]";
+            StringBuilder sb = new StringBuilder("[\n");
+            for (int i = 0; i < l.size(); i++) {
+                if (i > 0) sb.append(",\n");
+                sb.append(childPad).append(prettyJson(l.get(i), indent + 1));
+            }
+            return sb.append('\n').append(pad).append(']').toString();
+        }
+        return js(v.toString());
+    }
+
+    String tryClipboardTask(String userText) {
+        if (!isClipboardCommand(userText)) return null;
+        String cmd = userText == null ? "" : userText.trim();
+        String lo = cmd.toLowerCase(Locale.ROOT);
+
+        String clipTxt = readClipboardText();
+        BufferedImage clipImg = clipTxt.isEmpty() ? readClipboardImage() : null;
+        if (clipTxt.isEmpty() && (lo.contains("image") || lo.contains("screenshot") || lo.contains("picture") || clipImg != null)) {
+            if (clipImg == null) clipImg = readClipboardImage();
+        }
+        if (clipTxt.isEmpty() && clipImg == null) {
+            return "Your clipboard is empty\u2014copy some text, code, or a screenshot first.";
+        }
+
+        if (clipImg != null && clipTxt.isEmpty()) {
+            Attachment imgAtt = Attachment.forImage("clipboard.png", clipImg);
+            return answerFromAttachedImages(cmd, Collections.singletonList(imgAtt));
+        }
+
+        // Code or stack trace debug/fix/refactor -> open fixed code straight in ProtonIDE
+        boolean wantCodeFix = lo.matches(".*\\b(debug|fix|repair|convert|refactor|solve)\\b.*")
+                && !lo.contains("grammar") && !lo.contains("proofread") && !lo.contains("spelling")
+                && !lo.contains("json") && looksLikeCodeOrStackTrace(clipTxt);
+        if (wantCodeFix) {
+            String lang = guessLangFromContent(clipTxt);
+            if ("text".equals(lang)) lang = "java";
+            String fname = resolveJavaFileName(clipTxt, fileNameFromLang(lang));
+            startEarlySpeech(pick("On it. Debugging what you copied.", "Fixing that in PROTON IDE now."));
+
+            String sys = "<role>\nYou are PROTON's multi-language debugger.\n</role>\n"
+                    + "<coding_standards>\nFix the bug, stack trace, or issue in the user's copied " + lang
+                    + " snippet/error. Output ONLY a single fenced code block containing the complete runnable fixed file "
+                    + "(or converted code), followed by one line starting with SUMMARY: explaining the fix in <= 15 words.\n"
+                    + "</coding_standards>";
+            String usr = "USER REQUEST: " + cmd + "\nCLIPBOARD CONTENT:\n```\n" + clipTxt + "\n```";
+            String msgs = "{\"role\":\"system\",\"content\":" + js(sys) + "},{\"role\":\"user\",\"content\":" + js(usr) + "}";
+            try {
+                StreamResult sr = streamCodeComplete(msgs, lang, true, 0.2);
+                DebugResult dr = parseDebugResponse(fname, sr.text);
+                String fixed = (dr.fixedCode != null && !dr.fixedCode.trim().isEmpty())
+                        ? ProtonIDE.norm(dr.fixedCode)
+                        : cleanComplex(sr.text);
+                if (fixed.isEmpty()) return "I couldn't extract fixed code from your clipboard.";
+                String resolvedName = "java".equals(lang) ? resolveJavaFileName(fixed, fname) : fname;
+                CodeFile cf = new CodeFile();
+                cf.name = resolvedName; cf.lang = lang; cf.code = fixed;
+                File disk = saveProjectFile(fixed, resolvedName);
+                ProtonIDE ide = ide();
+                if (ide != null) {
+                    ide.openProjectFiles(Collections.singletonList(cf),
+                            Collections.singletonList(disk != null ? disk : new File(workspaceDir(), resolvedName)), 0);
+                    ide.clearErrorOutput();
+                    ide.status("FIXED", ProtonIDE.OK);
+                }
+                ideCode = fixed; ideFile = resolvedName; ideLang = lang; ideActive = true;
+                String sum = (dr.summary == null || dr.summary.trim().isEmpty())
+                        ? ("Fixed " + resolvedName + ".")
+                        : dr.summary.trim();
+                return "Opened fixed code in PROTON IDE as " + resolvedName + ". " + sum;
+            } catch (Throwable t) {
+                log("clipboard code debug failed: " + shortStr(String.valueOf(t.getMessage())));
+                return "Sorry, I couldn't debug your clipboard code: " + shortStr(String.valueOf(t.getMessage()));
+            }
+        }
+
+        // Direct text transforms vs inspect (summarize / explain)
+        String title;
+        int accentRgb;
+        boolean autoCopy;
+        String instruction;
+        String spokenConfirm = null;
+
+        if (lo.contains("json") || lo.contains("format")) {
+            title = "Formatted JSON"; accentRgb = 0x22D3EE; autoCopy = true;
+            spokenConfirm = "Formatted JSON and copied it to your clipboard.";
+            try {
+                Object parsed = jparse(clipTxt);
+                if (parsed != null && (clipTxt.trim().startsWith("{") || clipTxt.trim().startsWith("["))) {
+                    String formatted = prettyJson(parsed, 0);
+                    writeClipboardText(formatted);
+                    showClipboardCard(title, new Color(accentRgb), formatted, true, clipTxt);
+                    return spokenConfirm;
+                }
+            } catch (Throwable ignored) {}
+            instruction = "Format and fix the JSON cleanly with 2-space indentation. Output ONLY valid JSON with zero filler.";
+        } else if (lo.contains("grammar") || lo.contains("proofread") || lo.contains("spelling")) {
+            title = "Grammar Fixed"; accentRgb = 0x34D399; autoCopy = true;
+            spokenConfirm = "Grammar fixed and copied to your clipboard.";
+            instruction = "Fix spelling, grammar, and punctuation while preserving the original meaning and tone. Output ONLY the corrected text with zero filler or quotes.";
+        } else if (lo.contains("professional")) {
+            title = "Polished Text"; accentRgb = 0x8B5CF6; autoCopy = true;
+            spokenConfirm = "Polished and copied to your clipboard.";
+            instruction = "Rewrite into clear, natural, professional English. Output ONLY the rewritten text with zero filler.";
+        } else if (lo.contains("shorter") || lo.contains("concise")) {
+            title = "Concise Version"; accentRgb = 0x38BDF8; autoCopy = true;
+            spokenConfirm = "Made it concise and copied to your clipboard.";
+            instruction = "Rewrite to be noticeably shorter and more concise while keeping every key point. Output ONLY the shortened text with zero filler.";
+        } else if (lo.contains("translate")) {
+            title = "Translated Text"; accentRgb = 0xEC4899; autoCopy = true;
+            spokenConfirm = "Translated and copied to your clipboard.";
+            instruction = "Fulfill the user's translation request accurately. Output ONLY the translated text with zero filler.";
+        } else if (lo.contains("rewrite") || lo.contains("rephrase")) {
+            title = "Rewritten Text"; accentRgb = 0x8B5CF6; autoCopy = true;
+            spokenConfirm = "Rewritten and copied to your clipboard.";
+            instruction = "Rewrite clearly and smoothly. Output ONLY the rewritten text with zero filler.";
+        } else if (lo.contains("summarize") || lo.contains("summary") || lo.contains("tldr")) {
+            title = "Clipboard Summary"; accentRgb = 0x38BDF8; autoCopy = false;
+            instruction = "Summarize the key points clearly and concisely in plain English.";
+        } else {
+            boolean isCode = looksLikeCodeOrStackTrace(clipTxt);
+            title = isCode ? "Code Explanation" : "Clipboard Explanation";
+            accentRgb = 0x38BDF8; autoCopy = false;
+            instruction = isCode
+                    ? "Explain what this copied code or error means and how to resolve or use it clearly and concisely."
+                    : "Explain or answer the user's request about the copied text clearly and concisely.";
+        }
+
+        String sys = "<role>\nYou are PROTON's Clipboard Copilot by Dev365.\n</role>\n"
+                + "<communication_style>\n" + instruction + "\n</communication_style>";
+        String usr = "REQUEST: " + cmd + "\n\nCLIPBOARD CONTENT:\n" + clipTxt;
+        String msgs = "{\"role\":\"system\",\"content\":" + js(sys) + "},{\"role\":\"user\",\"content\":" + js(usr) + "}";
+        boolean useCodeModel = looksLikeCodeOrStackTrace(clipTxt);
+        try {
+            String raw = completeTargets(useCodeModel ? codeTargets() : deepTargets(), "clipboard", msgs, 2400, autoCopy ? 0.2 : 0.4);
+            String result = cleanComplex(raw);
+            if (result.isEmpty()) return "I couldn't process your clipboard right now.";
+            if (autoCopy) {
+                writeClipboardText(result);
+                showClipboardCard(title, new Color(accentRgb), result, true, clipTxt);
+                return spokenConfirm;
+            } else {
+                showClipboardCard(title, new Color(accentRgb), result, false, clipTxt);
+                return cleanSpoken(result);
+            }
+        } catch (Throwable t) {
+            log("clipboard copilot failed: " + shortStr(String.valueOf(t.getMessage())));
+            return "Sorry, I couldn't process your clipboard right now.";
+        }
+    }
+
     String process(String userText) throws Exception {
+        return process(userText, null);
+    }
+
+    String process(String userText, List<Attachment> attachments) throws Exception {
         synchronized (planLock) {
-            log("user: " + userText);
+            log("user: " + userText + (attachments != null && !attachments.isEmpty() ? " [attachments=" + attachments.size() + "]" : ""));
+
+            if (attachments != null && !attachments.isEmpty()) {
+                List<Attachment> imgAtts = new ArrayList<>();
+                List<Attachment> fileAtts = new ArrayList<>();
+                for (Attachment a : attachments) {
+                    if (a == null) continue;
+                    if (a.isImage && a.image != null) imgAtts.add(a);
+                    else if (!a.isImage) fileAtts.add(a);
+                }
+                remember("user", compactAttachmentSummary(attachments, userText));
+                earlyThread = null; earlyText = null; followUp = null;
+                stepFailures.clear(); healable = false; planHasGui = false;
+
+                if (!imgAtts.isEmpty()) {
+                    String prompt = fileAtts.isEmpty()
+                            ? (userText == null || userText.trim().isEmpty()
+                                    ? "Analyze, explain, or solve what is shown in this image concisely."
+                                    : userText.trim())
+                            : formatAttachmentContext(fileAtts, userText);
+                    String ans = answerFromAttachedImages(prompt, imgAtts);
+                    remember("assistant", ans);
+                    return closeWith(ans);
+                }
+
+                if (!fileAtts.isEmpty()) {
+                    Attachment primaryCode = null;
+                    for (Attachment a : fileAtts) {
+                        if (a.isCodeFile()) { primaryCode = a; break; }
+                    }
+                    String trimmed = userText == null ? "" : userText.trim();
+                    if (primaryCode != null && FILE_IDE_ACTION_RX.matcher(trimmed).find()) {
+                        ProtonIDE ide = ide();
+                        if (ide != null) {
+                            List<CodeFile> cfs = new ArrayList<>();
+                            List<File> dfs = new ArrayList<>();
+                            int pIdx = 0;
+                            for (int i = 0; i < fileAtts.size(); i++) {
+                                Attachment a = fileAtts.get(i);
+                                if (a == primaryCode) pIdx = i;
+                                CodeFile cf = new CodeFile();
+                                cf.name = a.name;
+                                cf.lang = langForName(a.name);
+                                if (cf.lang.isEmpty()) cf.lang = guessLang(a.name, "");
+                                cf.code = a.textContent == null ? "" : a.textContent;
+                                cfs.add(cf);
+                                dfs.add(a.file != null ? a.file : saveProjectFile(cf.code, cf.name));
+                            }
+                            ide.openProjectFiles(cfs, dfs, pIdx);
+                            ideCode = primaryCode.textContent == null ? "" : primaryCode.textContent;
+                            ideFile = primaryCode.name;
+                            ideLang = langForName(primaryCode.name);
+                            if (ideLang.isEmpty()) ideLang = "text";
+                            ideActive = true;
+
+                            if (trimmed.toLowerCase(Locale.ROOT).matches("^(?:please\\s+)?run\\b.*")) {
+                                ide.runOrStopAction();
+                                String msg = "Running " + primaryCode.name + " in PROTON IDE.";
+                                remember("assistant", msg);
+                                return closeWith(msg);
+                            }
+                        }
+                        String extraCtx = fileAtts.size() > 1 ? formatAttachmentContext(fileAtts, trimmed) : trimmed;
+                        String res = tryCodeTask(extraCtx, true);
+                        if (res != null && !res.isEmpty()) {
+                            remember("assistant", res);
+                            return closeWith(res);
+                        }
+                    }
+
+                    String enriched = formatAttachmentContext(fileAtts, trimmed);
+                    String ans = null;
+                    try { ans = converse(enriched); } catch (Throwable t) {
+                        log("attached file converse failed: " + shortStr(String.valueOf(t.getMessage())));
+                    }
+                    if (ans == null || ans.trim().isEmpty() || "[[WEB]]".equals(ans)) {
+                        String sys = "<role>\nYou are PROTON, an AI coworker by Dev365 analyzing files attached by the user.\n</role>\n"
+                                + "<communication_style>\nAnswer directly, concisely, and accurately using only the attached file contents.\n</communication_style>\n";
+                        String msgs = "{\"role\":\"system\",\"content\":" + js(sys) + "},{\"role\":\"user\",\"content\":" + js(enriched) + "}";
+                        boolean codeRelated = primaryCode != null || isCodingContext(trimmed);
+                        try {
+                            ans = cleanComplex(completeTargets(codeRelated ? codeTargets() : deepTargets(), "file-qa", msgs, 2600, 0.3));
+                        } catch (Throwable t) {
+                            ans = "Sorry, I couldn't analyze the attached file right now: " + shortStr(String.valueOf(t.getMessage()));
+                        }
+                    }
+                    remember("assistant", ans);
+                    return closeWith(ans);
+                }
+            }
+
             remember("user", userText);
             earlyThread = null; earlyText = null; followUp = null;
             stepFailures.clear(); healable = false; planHasGui = false;
@@ -13428,6 +15256,12 @@ class Brain {
                 String quick = tryInstant(userText);
                 if (quick != null) { remember("assistant", quick); return quick; }
             } catch (Throwable t) { log("instant failed: " + shortStr(String.valueOf(t.getMessage()))); }
+
+            // Clipboard Copilot: one-step grammar, summarize, explain, debug in IDE, vision on copied image.
+            try {
+                String cb = tryClipboardTask(userText);
+                if (cb != null) { remember("assistant", cb); return closeWith(cb); }
+            } catch (Throwable t) { log("clipboard copilot error: " + shortStr(String.valueOf(t.getMessage()))); }
 
             // Skills: build new abilities, manage them, or trigger one by voice.
             try {
@@ -16036,14 +17870,10 @@ class Brain {
     }
 
     String actClipRead() {
-        try {
-            Object o = Toolkit.getDefaultToolkit().getSystemClipboard()
-                              .getData(DataFlavor.stringFlavor);
-            if (o == null) return "clipboard empty";
-            String t = o.toString();
-            if (t.length() > 300) t = t.substring(0, 300) + "...";
-            return "clipboard: " + t.replace('\n', ' ');
-        } catch (Throwable e) { return "clipboard empty"; }
+        String t = ClipboardKit.readText();
+        if (t.isEmpty()) return "clipboard empty";
+        if (t.length() > 300) t = t.substring(0, 300) + "...";
+        return "clipboard: " + t.replace('\n', ' ');
     }
 
     /* ============================================================
@@ -16407,6 +18237,69 @@ class Brain {
         g.drawImage(full, 0, 0, rgb.getWidth(), rgb.getHeight(), null);
         g.dispose();
         return rgb;
+    }
+
+    /** Multimodal vision call across Google AI Studio (inline_data) and OpenRouter (image_url) for 1+ attachments. */
+    String visionMultiCall(Target vm, List<Attachment> imgs, String prompt, int maxTokens, double temp) throws Exception {
+        if (imgs == null || imgs.isEmpty()) throw new IllegalArgumentException("no images");
+        if (vm.google) {
+            StringBuilder parts = new StringBuilder();
+            parts.append("{\"text\":").append(js(prompt)).append("}");
+            for (Attachment a : imgs) {
+                String[] mime = {"image/png"};
+                String b64 = a.encodeBase64ForVision(mime);
+                parts.append(",{\"inline_data\":{\"mime_type\":").append(js(mime[0]))
+                     .append(",\"data\":").append(js(b64)).append("}}");
+            }
+            String json = "{\"contents\":[{\"parts\":[" + parts + "]}],"
+                        + "\"generationConfig\":{\"temperature\":" + temp + ",\"maxOutputTokens\":" + maxTokens + "}}";
+            String body = googlePostRaw(vm.model, "generateContent", json, 120000);
+            String d = extractGeminiText(body).trim();
+            if (d.isEmpty()) throw new Exception("google vision returned empty");
+            return d;
+        } else {
+            StringBuilder items = new StringBuilder();
+            items.append("{\"type\":\"text\",\"text\":").append(js(prompt)).append("}");
+            for (Attachment a : imgs) {
+                String[] mime = {"image/png"};
+                String b64 = a.encodeBase64ForVision(mime);
+                String uri = "data:" + mime[0] + ";base64," + b64;
+                items.append(",{\"type\":\"image_url\",\"image_url\":{\"url\":").append(js(uri)).append("}}");
+            }
+            String json = "{\"model\":" + js(vm.model) + ",\"messages\":[{\"role\":\"user\",\"content\":["
+                        + items + "]}],\"temperature\":" + temp + ",\"max_tokens\":" + maxTokens + "}";
+            String body = orPostJson("/chat/completions", json, 120000);
+            Object content = dig(jparse(body), "choices", 0, "message", "content");
+            String d = content == null ? "" : cleanComplex(content.toString());
+            if (d.isEmpty()) throw new Exception("openrouter vision returned empty");
+            return d;
+        }
+    }
+
+    String answerFromAttachedImages(String userPrompt, List<Attachment> imgAtts) {
+        String prompt = "<role>\nYou are PROTON, a JARVIS-style visual assistant analyzing an image provided by the user.\n</role>\n"
+                + "<communication_style>\n"
+                + "- Answer clearly, directly, and concisely (plain words, no markdown lists unless explaining code/equations).\n"
+                + "- Base every detail strictly on what is visible in the attached image(s).\n"
+                + "</communication_style>\n\n"
+                + "USER REQUEST: " + userPrompt;
+        List<Target> cands = visionCandidates();
+        if (cands.isEmpty()) return "Please add a Google AI Studio or OpenRouter API key in Settings to inspect images.";
+        StringBuilder errs = new StringBuilder();
+        for (Target vm : cands) {
+            try {
+                String ans = visionMultiCall(vm, imgAtts, prompt, 2048, 0.25);
+                if (ans != null && !ans.trim().isEmpty()) {
+                    log("attached image vision (" + vm + "): " + shortStr(ans));
+                    return isCodingContext(userPrompt) ? cleanComplex(ans) : cleanSpoken(ans);
+                }
+            } catch (Throwable t) {
+                String msg = String.valueOf(t.getMessage());
+                errs.append(vm).append(':').append(shortStr(msg)).append(';');
+                log("attached image vision " + vm + " failed: " + shortStr(msg));
+            }
+        }
+        return "Sorry, I couldn't analyze the attached image right now.";
     }
 
     /** Multimodal vision call across Google AI Studio (inline_data) and OpenRouter (image_url). */

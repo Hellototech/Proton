@@ -49,7 +49,7 @@ public class main {
      *  VERSIONING & BRAND IDENTITY (Single Source of Truth)
      * ============================================================ */
     static final String APP_NAME            = "PROTON AI";
-    static final String APP_VERSION         = "v1.1.2"; // <-- Change version here
+    static final String APP_VERSION         = "v1.1.3"; // <-- Change version here
     static final String APP_COMPANY         = "Dev365";
     static final String APP_COPYRIGHT_SHORT = "\u00A9 2026 " + APP_COMPANY;
     static final String APP_COPYRIGHT       = APP_COPYRIGHT_SHORT + ". All rights reserved.";
@@ -62,8 +62,8 @@ public class main {
     static volatile String googleKey = "";
     static volatile String openrouterKey = "";
 
-    /** How long the chrome-less splash stays on screen (spec: 8-10 s). */
-    static final int SPLASH_MS = 9000;
+    /** How long the splash kinetic reveal runs (~3.0 s). */
+    static final int SPLASH_MS = 3000;
 
     public static void main(String[] args) {
         System.out.println("[proton] " + APP_NAME + " " + APP_VERSION + " \u2014 " + APP_COPYRIGHT_SHORT);
@@ -71,37 +71,34 @@ public class main {
         System.setProperty("awt.useSystemAAFontSettings", "on");
 
         EventQueue.invokeLater(() -> {
-            // 1) Floating 460x440 obsidian liquid-glass splash, centered on screen.
+            Theme.loadSavedAccent();
+            // 1) Floating 440x300 midnight-graphite splash, centered on screen.
             final LoadingWindow loading = new LoadingWindow(SPLASH_MS);
             loading.setVisible(true);
             loading.toFront();
             loading.start();
 
-            // Run real boot tasks in the background and report stages into the splash telemetry log.
+            // Run real boot tasks in the background and report stages into the splash.
             Thread boot = new Thread(() -> {
                 try {
-                    loading.pushStage("Decoding brand assets & fonts");
+                    loading.pushStage("Loading brand assets & fonts");
                     BrandLogo.getBase();
                     String fam = Fnt.FAM;
                     if (fam == null) loading.pushStage("Initializing fallback font");
 
-                    Thread.sleep(900);
-                    loading.pushStage("Loading local BYOK configuration");
+                    loading.pushStage("Loading local configuration");
                     loadSavedConfig();
                     UserFacts.name();
 
-                    Thread.sleep(1100);
-                    loading.pushStage("Audio DSP & Noise Suppressor ready");
+                    loading.pushStage("Initializing audio & noise suppressor");
                     int nl = Prefs.getInt("noise", 1);
                     if (nl >= 0 && nl <= 2) NoiseSuppressor.level = nl;
 
-                    Thread.sleep(1200);
-                    loading.pushStage("Syncing memory and skills");
+                    loading.pushStage("Syncing memory & skills");
                     SkillStore.list();
                     Brain.refreshContextAsync();
 
-                    Thread.sleep(1000);
-                    loading.pushStage("System ready");
+                    loading.pushStage("Ready");
                 } catch (Throwable ignored) {}
             }, "proton-boot");
             boot.setDaemon(true);
@@ -360,8 +357,8 @@ final class BrandLogo {
 @SuppressWarnings("serial")
 class LoadingWindow extends JWindow {
 
-    private static final int W = 460;
-    private static final int H = 440;
+    private static final int W = 440;
+    private static final int H = 300;
 
     private final int             durationMs;
     private final SplashPanel     splash;
@@ -371,8 +368,8 @@ class LoadingWindow extends JWindow {
 
     LoadingWindow(int durationMs) {
         super();
-        this.durationMs = Math.max(1500, durationMs);
-        stages.add("Initializing obsidian UI & graphics");
+        this.durationMs = Math.max(1200, durationMs);
+        stages.add("Initializing PROTON");
 
         try { setBackground(new Color(0, 0, 0, 0)); } catch (Throwable ignored) {}
         try { setIconImages(BrandLogo.getWindowIcons()); } catch (Throwable ignored) {}
@@ -421,51 +418,188 @@ class LoadingWindow extends JWindow {
             setDoubleBuffered(true);
         }
 
+        private float clamp01(float v) {
+            return v < 0f ? 0f : (v > 1f ? 1f : v);
+        }
+
+        private float easeOutCubic(float u) {
+            u = clamp01(u);
+            float inv = 1f - u;
+            return 1f - inv * inv * inv;
+        }
+
+        private float easeOutBack(float u) {
+            u = clamp01(u);
+            float c1 = 1.70158f;
+            float c3 = c1 + 1f;
+            float x = u - 1f;
+            return 1f + c3 * x * x * x + c1 * x * x;
+        }
+
         @Override
         protected void paintComponent(Graphics g) {
             super.paintComponent(g);
-            Graphics2D g2 = (Graphics2D) g.create();
+            Graphics2D g2 = UiKit.aa(g);
             try {
-                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
-                                    RenderingHints.VALUE_ANTIALIAS_ON);
-                g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING,
-                                    RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-                g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL,
-                                    RenderingHints.VALUE_STROKE_PURE);
-                g2.setRenderingHint(RenderingHints.KEY_RENDERING,
-                                    RenderingHints.VALUE_RENDER_QUALITY);
-
                 int w = getWidth(), h = getHeight();
                 if (w <= 0 || h <= 0) return;
 
                 float ms = elapsedMs();
-                float t  = Math.min(1f, ms / durationMs);   // 0..1 timeline
-                float in = Math.min(1f, ms / 450f);         // content fade-in
+                float totalSec = Math.max(1.5f, durationMs / 1000f);
+                float tSec = ms / 1000f;
+                float tNorm = clamp01(ms / durationMs);
 
-                RoundRectangle2D shell = new RoundRectangle2D.Float(1f, 1f, w - 2f, h - 2f, 24f, 24f);
+                RoundRectangle2D shell = new RoundRectangle2D.Float(1f, 1f, w - 2f, h - 2f, 20f, 20f);
                 Shape prevClip = g2.getClip();
                 g2.setClip(shell);
-                paintBackdrop(g2, w, h, ms);
 
-                Composite base = g2.getComposite();
-                if (in < 1f) {
-                    g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, in));
+                // Midnight-graphite matte card base
+                g2.setColor(Theme.BG);
+                g2.fillRect(0, 0, w, h);
+                g2.setPaint(new RadialGradientPaint(
+                        new Point2D.Float(w * 0.5f, 108f), w * 0.68f,
+                        new float[]{0f, 0.55f, 1f},
+                        new Color[]{new Color(0x101426), new Color(0x0B0E18), Theme.BG}));
+                g2.fillRect(0, 0, w, h);
+
+                float cx = w * 0.5f;
+                float logoCy = 104f;
+
+                // Phase 1 (0.0s - 0.65s): Incoming light comet streak
+                if (tSec <= 0.72f) {
+                    float p1 = easeOutCubic(tSec / 0.65f);
+                    float y = -18f + (logoCy - -18f) * p1;
+                    float tailLen = (1f - p1 * 0.55f) * 72f;
+                    float headAlpha = tSec <= 0.65f ? 1f : clamp01(1f - (tSec - 0.65f) / 0.07f);
+                    g2.setPaint(new LinearGradientPaint(
+                            cx, y - tailLen, cx, y + 6f,
+                            new float[]{0f, 0.55f, 1f},
+                            new Color[]{Theme.alpha(Theme.ACCENT, 0.0),
+                                        Theme.alpha(Theme.ACCENT, 0.55 * headAlpha),
+                                        Theme.alpha(Color.WHITE, 0.95 * headAlpha)}));
+                    g2.setStroke(new BasicStroke(2.8f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    g2.draw(new Line2D.Float(cx, y - tailLen, cx, y));
+                    float haloR = 14f;
+                    g2.setPaint(new RadialGradientPaint(
+                            new Point2D.Float(cx, y), haloR,
+                            new float[]{0f, 0.45f, 1f},
+                            new Color[]{Theme.alpha(Color.WHITE, 0.95 * headAlpha),
+                                        Theme.alpha(Theme.ACCENT, 0.45 * headAlpha),
+                                        new Color(0, 0, 0, 0)}));
+                    g2.fill(new Ellipse2D.Float(cx - haloR, y - haloR, haloR * 2f, haloR * 2f));
                 }
 
-                paintHeroOrb(g2, w / 2f, 94f, 54f, ms);
-                paintWordmark(g2, w);
-                String activeStage = paintTelemetry(g2, w, ms);
-                paintProgress(g2, w, t, activeStage);
+                // Phase 2 (0.65s - 1.25s): Impact shockwave + BrandLogo bloom (80x80)
+                if (tSec >= 0.62f) {
+                    float pShock = clamp01((tSec - 0.65f) / 0.60f);
+                    if (pShock > 0f && pShock < 1f) {
+                        float sr = 10f + 98f * easeOutCubic(pShock);
+                        float ringA = (1f - pShock) * 0.65f;
+                        g2.setColor(Theme.alpha(Theme.mix(Theme.ACCENT, Theme.ACCENT_BLUE, pShock), ringA));
+                        g2.setStroke(new BasicStroke(Math.max(0.8f, 2.4f * (1f - pShock * 0.7f))));
+                        g2.draw(new Ellipse2D.Float(cx - sr, logoCy - sr, sr * 2f, sr * 2f));
+                    }
 
-                g2.setComposite(base);
-                // Soft top specular highlight inside rounded card
-                g2.setPaint(new GradientPaint(0, 0, new Color(255, 255, 255, 22),
-                        0, 64, new Color(255, 255, 255, 0)));
-                g2.fillRect(0, 0, w, 64);
+                    float pLogo = clamp01((tSec - 0.65f) / 0.50f);
+                    float scale = 0.25f + 0.75f * easeOutBack(pLogo);
+                    float logoAlpha = easeOutCubic(pLogo);
+                    float glowR = 64f * (0.6f + 0.4f * easeOutCubic(pLogo));
+                    g2.setPaint(new RadialGradientPaint(
+                            new Point2D.Float(cx, logoCy), glowR,
+                            new float[]{0f, 0.55f, 1f},
+                            new Color[]{Theme.alpha(Theme.ACCENT, 0.22 * logoAlpha),
+                                        Theme.alpha(Theme.ACCENT_BLUE, 0.08 * logoAlpha),
+                                        new Color(0, 0, 0, 0)}));
+                    g2.fill(new Ellipse2D.Float(cx - glowR, logoCy - glowR, glowR * 2f, glowR * 2f));
+
+                    int size = Math.max(12, Math.round(80f * scale));
+                    Composite prevC = g2.getComposite();
+                    g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, logoAlpha));
+                    BrandLogo.drawSharp(g2, Math.round(cx - size / 2f), Math.round(logoCy - size / 2f), size);
+                    g2.setComposite(prevC);
+                }
+
+                // Phase 3 (1.25s - 2.20s): PROTON wordmark + sheen + AI WORKSTATION subtitle
+                if (tSec >= 1.25f) {
+                    float pWord = clamp01((tSec - 1.25f) / 0.55f);
+                    float wAlpha = easeOutCubic(pWord);
+                    float wLift = (1f - easeOutCubic(pWord)) * 10f;
+                    String word = "PROTON";
+                    Font wf = Fnt.get(Font.BOLD, 22f);
+                    g2.setFont(wf);
+                    FontMetrics wfm = g2.getFontMetrics();
+                    float track = 8.0f;
+                    float totalW = 0f;
+                    for (int i = 0; i < word.length(); i++) {
+                        totalW += wfm.charWidth(word.charAt(i));
+                        if (i < word.length() - 1) totalW += track;
+                    }
+                    float lx = (w - totalW) / 2f;
+                    float ly = 180f + wLift;
+                    float sheenX = lx - 40f + clamp01((tSec - 1.45f) / 0.75f) * (totalW + 80f);
+                    boolean showSheen = tSec >= 1.45f && tSec <= 2.25f;
+
+                    Composite prevC = g2.getComposite();
+                    g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, wAlpha));
+                    for (int i = 0; i < word.length(); i++) {
+                        String ch = String.valueOf(word.charAt(i));
+                        float cw = wfm.charWidth(word.charAt(i));
+                        if (showSheen) {
+                            float d = Math.abs((lx + cw * 0.5f) - sheenX);
+                            float boost = Math.max(0f, 1f - d / 36f);
+                            g2.setColor(Theme.mix(Theme.TEXT, Theme.ACTIVE_TINT, boost * 0.85f));
+                        } else {
+                            g2.setColor(Theme.TEXT);
+                        }
+                        g2.drawString(ch, lx, ly);
+                        lx += cw + track;
+                    }
+
+                    float pSub = clamp01((tSec - 1.42f) / 0.50f);
+                    g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, easeOutCubic(pSub)));
+                    g2.setFont(Fnt.get(Font.BOLD, 9.5f));
+                    g2.setColor(Theme.TEXT3);
+                    FontMetrics subFm = g2.getFontMetrics();
+                    String sub = "A I   W O R K S T A T I O N";
+                    g2.drawString(sub, (w - subFm.stringWidth(sub)) / 2f, 200f + wLift * 0.6f);
+                    g2.setComposite(prevC);
+                }
+
+                // Phase 4 (2.20s - 3.00s): Razor-thin 2px progress line + quiet boot status + micro-footer
+                String activeStage;
+                synchronized (stages) {
+                    activeStage = stages.isEmpty() ? "Initializing" : stages.get(stages.size() - 1);
+                }
+                float pFooter = clamp01((tSec - 1.55f) / 0.45f);
+                Composite baseC = g2.getComposite();
+                g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, easeOutCubic(pFooter)));
+
+                float px = 64f, pw = w - 128f, py = 236f;
+                g2.setColor(Theme.BORDER);
+                g2.fill(new RoundRectangle2D.Float(px, py, pw, 2f, 2f, 2f));
+                float pProg = clamp01((tSec - 0.15f) / (totalSec - 0.20f));
+                float fillW = Math.max(2f, pw * easeOutCubic(pProg));
+                g2.setPaint(new LinearGradientPaint(
+                        px, py, px + pw, py,
+                        new float[]{0f, 0.5f, 1f},
+                        new Color[]{Theme.ACCENT, Theme.ACCENT_BLUE, Theme.ACCENT_INDIGO}));
+                g2.fill(new RoundRectangle2D.Float(px, py, fillW, 2f, 2f, 2f));
+
+                g2.setFont(Fnt.get(Font.PLAIN, 11f));
+                g2.setColor(Theme.TEXT2);
+                String statusLine = fitText(g2, activeStage, w - 96f);
+                FontMetrics sfm = g2.getFontMetrics();
+                g2.drawString(statusLine, (w - sfm.stringWidth(statusLine)) / 2f, 256f);
+
+                String foot = main.APP_VERSION + " \u00B7 " + main.APP_COMPANY;
+                g2.setFont(Fnt.get(Font.PLAIN, 10.5f));
+                g2.setColor(Theme.TEXT3);
+                FontMetrics ffm = g2.getFontMetrics();
+                g2.drawString(foot, (w - ffm.stringWidth(foot)) / 2f, 280f);
+                g2.setComposite(baseC);
+
                 g2.setClip(prevClip);
-
-                // Subtle 1px glass border
-                g2.setColor(new Color(255, 255, 255, 31));
+                g2.setColor(Theme.BORDER);
                 g2.setStroke(new BasicStroke(1f));
                 g2.draw(shell);
             } finally {
@@ -473,262 +607,269 @@ class LoadingWindow extends JWindow {
             }
         }
 
-        /* ---- deep obsidian liquid-glass backdrop ---- */
-        private void paintBackdrop(Graphics2D g2, int w, int h, float ms) {
-            g2.setPaint(new RadialGradientPaint(
-                    new Point2D.Float(w * 0.5f, h * 0.38f), Math.max(w, h) * 0.72f,
-                    new float[]{0f, 0.58f, 1f},
-                    new Color[]{new Color(0x0A0818), new Color(0x060510), new Color(0x04030A)}));
-            g2.fillRect(0, 0, w, h);
-
-            float drift = (float) Math.sin(ms * 0.00055) * 20f;
-            float cx = w / 2f + drift;
-            g2.setPaint(new RadialGradientPaint(
-                    new Point2D.Float(cx, 96f), 205f,
-                    new float[]{0f, 0.55f, 1f},
-                    new Color[]{Theme.alpha(new Color(0x38BDF8), 0.14),
-                                Theme.alpha(new Color(0xA855F7), 0.06),
-                                new Color(0, 0, 0, 0)}));
-            g2.fill(new Ellipse2D.Float(cx - 205f, 96f - 205f, 410f, 410f));
-
-            float drift2 = (float) Math.cos(ms * 0.00042) * 22f;
-            g2.setPaint(new RadialGradientPaint(
-                    new Point2D.Float(w * 0.82f + drift2, h * 0.86f), 190f,
-                    new float[]{0f, 0.6f, 1f},
-                    new Color[]{Theme.alpha(new Color(0xEC4899), 0.09),
-                                Theme.alpha(new Color(0x6366F1), 0.04),
-                                new Color(0, 0, 0, 0)}));
-            g2.fill(new Ellipse2D.Float(w * 0.82f + drift2 - 190f, h * 0.86f - 190f, 380f, 380f));
-        }
-
-        /* ---- BrandLogo 108x108 hero + breathing glow + 2 rotating orbital arcs ---- */
-        private void paintHeroOrb(Graphics2D g2, float cx, float cy, float r, float ms) {
-            float breath = 0.85f + 0.15f * (float) Math.sin(ms * 0.0026f);
-            float glowR = (r + 30f) * breath;
-            g2.setPaint(new RadialGradientPaint(
-                    new Point2D.Float(cx, cy), glowR,
-                    new float[]{0f, 0.55f, 1f},
-                    new Color[]{Theme.alpha(new Color(0x38BDF8), 0.24 * breath),
-                                Theme.alpha(new Color(0xA855F7), 0.11 * breath),
-                                new Color(0, 0, 0, 0)}));
-            g2.fill(new Ellipse2D.Float(cx - glowR, cy - glowR, glowR * 2f, glowR * 2f));
-
-            // 2 smooth-rotating orbital light arcs around the 108x108 orb
-            AffineTransform old = g2.getTransform();
-            float r1 = r + 10f;
-            g2.setStroke(new BasicStroke(2.0f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
-            g2.setPaint(new LinearGradientPaint(
-                    cx - r1, cy - r1, cx + r1, cy + r1,
-                    new float[]{0f, 0.5f, 1f},
-                    new Color[]{Theme.alpha(new Color(0x38BDF8), 0f),
-                                Theme.alpha(new Color(0x38BDF8), 0.90f),
-                                Theme.alpha(new Color(0xA855F7), 0.15f)}));
-            g2.rotate(Math.toRadians(ms * 0.055f), cx, cy);
-            g2.draw(new Arc2D.Float(cx - r1, cy - r1, r1 * 2f, r1 * 2f, 20f, 225f, Arc2D.OPEN));
-            g2.setTransform(old);
-
-            float r2 = r + 16f;
-            g2.setStroke(new BasicStroke(1.25f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
-            g2.setPaint(new LinearGradientPaint(
-                    cx - r2, cy - r2, cx + r2, cy + r2,
-                    new float[]{0f, 0.5f, 1f},
-                    new Color[]{Theme.alpha(new Color(0xEC4899), 0.05f),
-                                Theme.alpha(new Color(0xA855F7), 0.72f),
-                                Theme.alpha(new Color(0x38BDF8), 0f)}));
-            g2.rotate(Math.toRadians(-ms * 0.038f), cx, cy);
-            g2.draw(new Arc2D.Float(cx - r2, cy - r2, r2 * 2f, r2 * 2f, 150f, 195f, Arc2D.OPEN));
-            g2.setTransform(old);
-
-            // Subtle orbiting spark dot
-            double ang = ms * 0.0014;
-            float px = cx + (float) Math.cos(ang) * r2;
-            float py = cy + (float) Math.sin(ang) * r2;
-            g2.setColor(new Color(0xBAE6FD));
-            g2.fill(new Ellipse2D.Float(px - 2f, py - 2f, 4f, 4f));
-
-            // 108x108 circular BrandLogo (2x oversampled for HiDPI sharpness)
-            BrandLogo.drawSharp(g2, Math.round(cx - 54f), Math.round(cy - 54f), 108);
-        }
-
-        /* ---- PROTON wordmark + AI WORKSTATION · WINDOWS pill ---- */
-        private void paintWordmark(Graphics2D g2, int w) {
-            String word = "PROTON";
-            float sp = 7.0f;
-            Font f = Fnt.get(Font.BOLD, 25f);
-            g2.setFont(f);
-            FontMetrics fm = g2.getFontMetrics();
-
-            float total = 0f;
-            for (int i = 0; i < word.length(); i++) {
-                total += fm.charWidth(word.charAt(i));
-                if (i < word.length() - 1) total += sp;
-            }
-            float x = (w - total) / 2f;
-            float baseY = 198f;
-            g2.setPaint(new LinearGradientPaint(
-                    x, baseY, x + total, baseY,
-                    new float[]{0f, 0.52f, 1f},
-                    new Color[]{new Color(0xF8FAFC), new Color(0x38BDF8), new Color(0xA855F7)}));
-            for (int i = 0; i < word.length(); i++) {
-                g2.drawString(String.valueOf(word.charAt(i)), x, baseY);
-                x += fm.charWidth(word.charAt(i)) + sp;
-            }
-
-            String sub = "AI WORKSTATION \u00B7 WINDOWS";
-            g2.setFont(Fnt.get(Font.BOLD, 9f));
-            FontMetrics sfm = g2.getFontMetrics();
-            float stw = 0f;
-            float ssp = 1.8f;
-            for (int i = 0; i < sub.length(); i++) {
-                stw += sfm.charWidth(sub.charAt(i));
-                if (i < sub.length() - 1) stw += ssp;
-            }
-            float pw = stw + 24f, ph = 20f;
-            float px = (w - pw) / 2f, py = 211f;
-            RoundRectangle2D pill = new RoundRectangle2D.Float(px, py, pw, ph, ph, ph);
-            g2.setColor(new Color(255, 255, 255, 11));
-            g2.fill(pill);
-            g2.setColor(new Color(255, 255, 255, 24));
-            g2.setStroke(new BasicStroke(1f));
-            g2.draw(pill);
-
-            g2.setColor(new Color(0xA5B4CF));
-            float sx = (w - stw) / 2f;
-            float sy = py + (ph + sfm.getAscent() - sfm.getDescent()) / 2f;
-            for (int i = 0; i < sub.length(); i++) {
-                g2.drawString(String.valueOf(sub.charAt(i)), sx, sy);
-                sx += sfm.charWidth(sub.charAt(i)) + ssp;
-            }
-        }
-
-        /* ---- live boot telemetry card (last 3 real startup stages) ---- */
-        private String paintTelemetry(Graphics2D g2, int w, float ms) {
-            float x = 36f, y = 248f, cw = w - 72f, ch = 98f;
-            RoundRectangle2D card = new RoundRectangle2D.Float(x, y, cw, ch, 12f, 12f);
-            g2.setColor(new Color(255, 255, 255, 9));
-            g2.fill(card);
-            g2.setColor(new Color(255, 255, 255, 22));
-            g2.setStroke(new BasicStroke(1f));
-            g2.draw(card);
-
-            List<String> snap;
-            synchronized (stages) {
-                snap = new ArrayList<>(stages);
-            }
-            int n = snap.size();
-            int start = Math.max(0, n - 3);
-            String active = n > 0 ? snap.get(n - 1) : "Booting";
-
-            float rowY = y + 27f;
-            Font mono = new Font(Font.MONOSPACED, Font.PLAIN, 11);
-            for (int i = start; i < n; i++) {
-                boolean isLast = (i == n - 1);
-                boolean isReady = isLast && "System ready".equalsIgnoreCase(snap.get(i));
-                if (!isLast || isReady) {
-                    // Completed stage: crisp vector emerald checkmark + text
-                    g2.setColor(new Color(0x34D399));
-                    g2.setStroke(new BasicStroke(1.65f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
-                    Path2D.Float chk = new Path2D.Float();
-                    chk.moveTo(x + 14.5f, rowY - 3.5f);
-                    chk.lineTo(x + 17.5f, rowY - 0.5f);
-                    chk.lineTo(x + 23.0f, rowY - 6.8f);
-                    g2.draw(chk);
-                    g2.setFont(mono);
-                    g2.setColor(isReady ? new Color(0xA7F3D0) : Theme.TEXT2);
-                    g2.drawString(fitText(g2, snap.get(i), cw - 48f), x + 34f, rowY);
-                } else {
-                    // Active stage: pulsing cyan/violet dot + bright text
-                    float p = 0.55f + 0.45f * (float) Math.sin(ms * 0.008f);
-                    g2.setColor(Theme.alpha(new Color(0x38BDF8), 0.35 * p));
-                    g2.fill(new Ellipse2D.Float(x + 12f, rowY - 9f, 12f, 12f));
-                    g2.setColor(Theme.mix(new Color(0x38BDF8), new Color(0xA855F7), p * 0.5f));
-                    g2.fill(new Ellipse2D.Float(x + 15f, rowY - 6f, 6f, 6f));
-                    g2.setFont(mono);
-                    g2.setColor(Theme.TEXT);
-                    g2.drawString(fitText(g2, snap.get(i) + "\u2026", cw - 48f), x + 34f, rowY);
-                }
-                rowY += 25f;
-            }
-            return active;
-        }
-
         private String fitText(Graphics2D g2, String s, float maxW) {
+            if (s == null) return "";
             FontMetrics fm = g2.getFontMetrics();
             if (fm.stringWidth(s) <= maxW) return s;
             String t = s;
             while (t.length() > 3 && fm.stringWidth(t + "\u2026") > maxW) t = t.substring(0, t.length() - 1);
             return t + "\u2026";
         }
-
-        /* ---- sleek 4px progress track + stage name + tabular % ---- */
-        private void paintProgress(Graphics2D g2, int w, float t, String stageName) {
-            float x = 36f, barW = w - 72f, barH = 4f, y = 392f;
-            float e = t < 0.5f ? 2f * t * t : 1f - (float) Math.pow(-2f * t + 2f, 2f) / 2f;
-            int pct = Math.min(100, Math.max(0, Math.round(e * 100f)));
-
-            g2.setFont(Fnt.get(Font.PLAIN, 11f));
-            g2.setColor(Theme.TEXT2);
-            g2.drawString(fitText(g2, stageName, barW - 48f), x, 380f);
-
-            String pctStr = pct + "%";
-            g2.setFont(new Font(Font.MONOSPACED, Font.BOLD, 11));
-            g2.setColor(new Color(0xCBD5E1));
-            FontMetrics pfm = g2.getFontMetrics();
-            g2.drawString(pctStr, x + barW - pfm.stringWidth(pctStr), 380f);
-
-            g2.setColor(new Color(255, 255, 255, 20));
-            g2.fill(new RoundRectangle2D.Float(x, y, barW, barH, barH, barH));
-
-            float fw = Math.max(barH, barW * e);
-            g2.setPaint(new LinearGradientPaint(
-                    x, y, x + barW, y,
-                    new float[]{0f, 0.35f, 0.70f, 1f},
-                    new Color[]{new Color(0x38BDF8), new Color(0x6366F1),
-                                new Color(0xA855F7), new Color(0xEC4899)}));
-            g2.fill(new RoundRectangle2D.Float(x, y, fw, barH, barH, barH));
-
-            float sheen = x + ((System.nanoTime() / 1_000_000L) % 1400L) / 1400f * barW;
-            if (sheen < x + fw) {
-                g2.setPaint(new LinearGradientPaint(
-                        Math.max(x, sheen - 34f), y, Math.min(x + fw, sheen + 34f), y,
-                        new float[]{0f, 0.5f, 1f},
-                        new Color[]{new Color(255, 255, 255, 0),
-                                    new Color(255, 255, 255, 130),
-                                    new Color(255, 255, 255, 0)}));
-                g2.fill(new RoundRectangle2D.Float(x, y, fw, barH, barH, barH));
-            }
-
-            // Quiet centered micro-footer inside bottom margin
-            String foot = main.APP_VERSION + " \u00B7 " + main.APP_COMPANY;
-            g2.setFont(Fnt.get(Font.PLAIN, 11f));
-            g2.setColor(new Color(148, 163, 184, 148));
-            FontMetrics ffm = g2.getFontMetrics();
-            g2.drawString(foot, (w - ffm.stringWidth(foot)) / 2f, 422f);
-        }
     }
 }
 
 /* =============================================================== */
-/*  THEME + FONTS                                                  */
+/*  THEME + FONTS + UIKIT                                          */
 /* =============================================================== */
 
 final class Theme {
-    static final Color BG       = new Color(0x04030A);
-    static final Color TEXT     = new Color(0xEEF0F7);
-    static final Color TEXT2    = new Color(0x9A9CB4);
-    static final Color TEXT3    = new Color(0x5F6178);
-    static final Color TEXT_DIM = new Color(0x63657D);
-    static final Color GREY     = new Color(0x43455A);
+    static final class AccentPreset {
+        final String key;
+        final String name;
+        final Color accent;
+        final Color accentBlue;
+        final Color accentIndigo;
+        final Color cyanBright;
+        final Color activeTint;
+        final Color ctaStart;
+        final Color ctaEnd;
+        final Color ctaText;
+        final Color[] palA;
+        final Color[] palB;
 
-    static final Color[] PAL_A = {
-        new Color(0x3D7BFF), new Color(0x5F6BFF), new Color(0x8F5BFF),
-        new Color(0xC44DFF), new Color(0xFF4FD0), new Color(0xFF9AE9)
+        AccentPreset(String key, String name, Color accent, Color accentBlue,
+                     Color accentIndigo, Color cyanBright, Color activeTint,
+                     Color ctaStart, Color ctaEnd, Color ctaText,
+                     Color[] palA, Color[] palB) {
+            this.key = key;
+            this.name = name;
+            this.accent = accent;
+            this.accentBlue = accentBlue;
+            this.accentIndigo = accentIndigo;
+            this.cyanBright = cyanBright;
+            this.activeTint = activeTint;
+            this.ctaStart = ctaStart;
+            this.ctaEnd = ctaEnd;
+            this.ctaText = ctaText;
+            this.palA = palA;
+            this.palB = palB;
+        }
+
+        @Override public String toString() { return name; }
+    }
+
+    static final AccentPreset[] PRESETS = {
+        new AccentPreset(
+            "sapphire", "Sapphire Blue",
+            new Color(0x38BDF8), new Color(0x3B82F6), new Color(0x818CF8),
+            new Color(0x22D3EE), new Color(0x7DD3FC),
+            new Color(0x2563EB), new Color(0x4F46E5), Color.WHITE,
+            new Color[]{ new Color(0xE0F2FE), new Color(0x38BDF8), new Color(0x3B82F6),
+                         new Color(0x6366F1), new Color(0x818CF8), new Color(0x38BDF8) },
+            new Color[]{ new Color(0xF0F9FF), new Color(0x22D3EE), new Color(0x6366F1),
+                         new Color(0x818CF8), new Color(0x38BDF8), new Color(0x22D3EE) }
+        ),
+        new AccentPreset(
+            "cyan", "Electric Cyan",
+            new Color(0x22D3EE), new Color(0x06B6D4), new Color(0x67E8F9),
+            new Color(0x67E8F9), new Color(0xA5F3FC),
+            new Color(0x0891B2), new Color(0x06B6D4), Color.WHITE,
+            new Color[]{ new Color(0xECFEFF), new Color(0x22D3EE), new Color(0x06B6D4),
+                         new Color(0x38BDF8), new Color(0x67E8F9), new Color(0x22D3EE) },
+            new Color[]{ new Color(0xF0FDFA), new Color(0x67E8F9), new Color(0x0EA5E9),
+                         new Color(0x22D3EE), new Color(0x06B6D4), new Color(0x67E8F9) }
+        ),
+        new AccentPreset(
+            "emerald", "Emerald",
+            new Color(0x34D399), new Color(0x10B981), new Color(0x6EE7B7),
+            new Color(0x6EE7B7), new Color(0xA7F3D0),
+            new Color(0x059669), new Color(0x10B981), Color.WHITE,
+            new Color[]{ new Color(0xECFDF5), new Color(0x34D399), new Color(0x10B981),
+                         new Color(0x2DD4BF), new Color(0x6EE7B7), new Color(0x34D399) },
+            new Color[]{ new Color(0xF0FDFA), new Color(0x6EE7B7), new Color(0x059669),
+                         new Color(0x34D399), new Color(0x2DD4BF), new Color(0x6EE7B7) }
+        ),
+        new AccentPreset(
+            "amethyst", "Amethyst Violet",
+            new Color(0xA78BFA), new Color(0x7C3AED), new Color(0xC4B5FD),
+            new Color(0xC084FC), new Color(0xDDD6FE),
+            new Color(0x7C3AED), new Color(0x6D28D9), Color.WHITE,
+            new Color[]{ new Color(0xF5F3FF), new Color(0xA78BFA), new Color(0x7C3AED),
+                         new Color(0x8B5CF6), new Color(0xC4B5FD), new Color(0xA78BFA) },
+            new Color[]{ new Color(0xFAF5FF), new Color(0xC084FC), new Color(0x6D28D9),
+                         new Color(0xC4B5FD), new Color(0x7C3AED), new Color(0xC084FC) }
+        ),
+        new AccentPreset(
+            "crimson", "Crimson Rose",
+            new Color(0xFB7185), new Color(0xE11D48), new Color(0xFDA4AF),
+            new Color(0xF43F5E), new Color(0xFECDD3),
+            new Color(0xE11D48), new Color(0xBE123C), Color.WHITE,
+            new Color[]{ new Color(0xFFF1F2), new Color(0xFB7185), new Color(0xE11D48),
+                         new Color(0xF43F5E), new Color(0xFDA4AF), new Color(0xFB7185) },
+            new Color[]{ new Color(0xFDF2F8), new Color(0xF43F5E), new Color(0xBE123C),
+                         new Color(0xFDA4AF), new Color(0xFB7185), new Color(0xF43F5E) }
+        ),
+        new AccentPreset(
+            "amber", "Amber Gold",
+            new Color(0xFBBF24), new Color(0xD97706), new Color(0xFDE68A),
+            new Color(0xF59E0B), new Color(0xFDE68A),
+            new Color(0xD97706), new Color(0xB45309), Color.WHITE,
+            new Color[]{ new Color(0xFFFBEB), new Color(0xFBBF24), new Color(0xD97706),
+                         new Color(0xF59E0B), new Color(0xFDE68A), new Color(0xFBBF24) },
+            new Color[]{ new Color(0xFEFCE8), new Color(0xF59E0B), new Color(0xB45309),
+                         new Color(0xFDE68A), new Color(0xFBBF24), new Color(0xF59E0B) }
+        ),
+        new AccentPreset(
+            "sunset", "Sunset Orange",
+            new Color(0xFB923C), new Color(0xEA580C), new Color(0xFDBA74),
+            new Color(0xF97316), new Color(0xFED7AA),
+            new Color(0xEA580C), new Color(0xC2410C), Color.WHITE,
+            new Color[]{ new Color(0xFFF7ED), new Color(0xFB923C), new Color(0xEA580C),
+                         new Color(0xF97316), new Color(0xFDBA74), new Color(0xFB923C) },
+            new Color[]{ new Color(0xFEF2F2), new Color(0xF97316), new Color(0xC2410C),
+                         new Color(0xFDBA74), new Color(0xFB923C), new Color(0xF97316) }
+        ),
+        new AccentPreset(
+            "silver", "Monochrome Silver",
+            new Color(0xF4F4F5), new Color(0xA1A1AA), new Color(0xD4D4D8),
+            new Color(0xE4E4E7), new Color(0xD4D4D8),
+            new Color(0xF4F4F5), new Color(0xD4D4D8), new Color(0x08090F),
+            new Color[]{ new Color(0xFFFFFF), new Color(0xF4F4F5), new Color(0xA1A1AA),
+                         new Color(0xD4D4D8), new Color(0x71717A), new Color(0xF4F4F5) },
+            new Color[]{ new Color(0xFAFAFA), new Color(0xE4E4E7), new Color(0x71717A),
+                         new Color(0xD4D4D8), new Color(0xA1A1AA), new Color(0xE4E4E7) }
+        )
     };
-    static final Color[] PAL_B = {
-        new Color(0x5AD7FF), new Color(0x55A0FF), new Color(0x6E78FF),
-        new Color(0xA05FFF), new Color(0xDC4BFF), new Color(0xFF73EE)
-    };
+
+    static final Color BG            = new Color(0x08090F);
+    static final Color CHROME_BG     = new Color(0x0A0C14);
+    static final Color SURFACE       = new Color(0x11131D);
+    static final Color ELEVATED      = new Color(0x181B29);
+    static final Color BORDER        = new Color(0x252A3D);
+    static final Color BORDER_HOVER  = new Color(0x333B54);
+    static volatile Color BORDER_FOCUS = alpha(PRESETS[0].accent, 0.55);
+    static final Color TEXT          = new Color(0xF8FAFC);
+    static final Color TEXT2         = new Color(0x94A3B8);
+    static final Color TEXT3         = new Color(0x64748B);
+    static final Color TEXT_DIM      = new Color(0x64748B);
+    static final Color GREY          = new Color(0x475569);
+    static final Color CAPTION_TEXT  = new Color(0xE4E8F5);
+    static final Color COMPOSER_TEXT = new Color(0xF1F5F9);
+    static final Color BTN_SEC_TEXT  = new Color(0xE2E8F0);
+    static volatile Color ACCENT        = PRESETS[0].accent;
+    static volatile Color ACCENT_BLUE   = PRESETS[0].accentBlue;
+    static volatile Color ACCENT_INDIGO = PRESETS[0].accentIndigo;
+    static volatile Color CYAN_BRIGHT   = PRESETS[0].cyanBright;
+    static volatile Color ACTIVE_TINT   = PRESETS[0].activeTint;
+    static volatile Color CTA_START     = PRESETS[0].ctaStart;
+    static volatile Color CTA_END       = PRESETS[0].ctaEnd;
+    static volatile Color CTA_TEXT      = PRESETS[0].ctaText;
+    static final Color OK            = new Color(0x34D399);
+    static final Color ERR           = new Color(0xEF4444);
+
+    static volatile Color[] PAL_A = PRESETS[0].palA;
+    static volatile Color[] PAL_B = PRESETS[0].palB;
     static final float[] PAL_FR = {0f, 0.22f, 0.44f, 0.64f, 0.84f, 1f};
+    static volatile AccentPreset currentPreset = PRESETS[0];
+
+    static {
+        loadSavedAccent();
+    }
+
+    static AccentPreset findPreset(String keyOrName) {
+        if (keyOrName == null) return PRESETS[0];
+        String q = keyOrName.trim();
+        for (AccentPreset p : PRESETS) {
+            if (p.key.equalsIgnoreCase(q) || p.name.equalsIgnoreCase(q)) return p;
+        }
+        return PRESETS[0];
+    }
+
+    static void applyPreset(String keyOrName, boolean persist) {
+        applyPreset(findPreset(keyOrName), persist);
+    }
+
+    static void applyPreset(AccentPreset preset, boolean persist) {
+        if (preset == null) preset = PRESETS[0];
+        currentPreset = preset;
+        ACCENT        = preset.accent;
+        ACCENT_BLUE   = preset.accentBlue;
+        ACCENT_INDIGO = preset.accentIndigo;
+        CYAN_BRIGHT   = preset.cyanBright;
+        ACTIVE_TINT   = preset.activeTint;
+        CTA_START     = preset.ctaStart;
+        CTA_END       = preset.ctaEnd;
+        CTA_TEXT      = preset.ctaText;
+        BORDER_FOCUS  = alpha(preset.accent, 0.55);
+        PAL_A         = preset.palA;
+        PAL_B         = preset.palB;
+        if (persist) saveAccent(preset.key);
+        SwingUtilities.invokeLater(Theme::refreshOpenWindows);
+    }
+
+    private static File themeFile() {
+        return new File(new File(System.getProperty("user.home"), ".proton"), "theme.properties");
+    }
+
+    private static File legacyPrefsFile() {
+        return new File(System.getProperty("user.home"), ".proton-ai.properties");
+    }
+
+    static void loadSavedAccent() {
+        String key = null;
+        try {
+            File tf = themeFile();
+            if (tf.isFile()) {
+                Properties pr = new Properties();
+                try (FileInputStream in = new FileInputStream(tf)) { pr.load(in); }
+                key = pr.getProperty("accent");
+            }
+            if ((key == null || key.trim().isEmpty()) && legacyPrefsFile().isFile()) {
+                Properties pr = new Properties();
+                try (FileInputStream in = new FileInputStream(legacyPrefsFile())) { pr.load(in); }
+                key = pr.getProperty("theme.accent");
+            }
+        } catch (Throwable ignored) {}
+        AccentPreset p = findPreset(key);
+        currentPreset = p;
+        ACCENT        = p.accent;
+        ACCENT_BLUE   = p.accentBlue;
+        ACCENT_INDIGO = p.accentIndigo;
+        CYAN_BRIGHT   = p.cyanBright;
+        ACTIVE_TINT   = p.activeTint;
+        CTA_START     = p.ctaStart;
+        CTA_END       = p.ctaEnd;
+        CTA_TEXT      = p.ctaText;
+        BORDER_FOCUS  = alpha(p.accent, 0.55);
+        PAL_A         = p.palA;
+        PAL_B         = p.palB;
+    }
+
+    private static void saveAccent(String key) {
+        try {
+            File tf = themeFile();
+            File dir = tf.getParentFile();
+            if (dir != null && !dir.isDirectory()) dir.mkdirs();
+            Properties pr = new Properties();
+            if (tf.isFile()) {
+                try (FileInputStream in = new FileInputStream(tf)) { pr.load(in); } catch (Throwable ignored) {}
+            }
+            pr.setProperty("accent", key);
+            try (FileOutputStream out = new FileOutputStream(tf)) { pr.store(out, "PROTON AI theme"); }
+        } catch (Throwable ignored) {}
+        try { Prefs.setString("theme.accent", key); } catch (Throwable ignored) {}
+    }
+
+    private static void refreshOpenWindows() {
+        try {
+            for (Window w : Window.getWindows()) {
+                if (w == null) continue;
+                if (w instanceof ProtonFrame) ((ProtonFrame) w).refreshThemeColors();
+                else if (w instanceof ProtonIDE) ((ProtonIDE) w).refreshThemeColors();
+                w.repaint();
+            }
+        } catch (Throwable ignored) {}
+    }
 
     static Color mix(Color a, Color b, float t) {
         if (t < 0) t = 0; else if (t > 1) t = 1;
@@ -758,8 +899,8 @@ final class Fnt {
     static {
         String pick = "SansSerif";
         try {
-            String[] prefer = {"Segoe UI Variable Display", "Segoe UI", "Inter",
-                               "Helvetica Neue", "SF Pro Text", "Arial"};
+            String[] prefer = {"Inter", "Plus Jakarta Sans", "Segoe UI",
+                               "SF Pro Text", "Helvetica Neue", "SansSerif"};
             List<String> avail = Arrays.asList(
                 GraphicsEnvironment.getLocalGraphicsEnvironment()
                                    .getAvailableFontFamilyNames());
@@ -768,7 +909,119 @@ final class Fnt {
         FAM = pick;
     }
     static Font get(int style, float size) {
-        return new Font(FAM, style, Math.max(9, Math.round(size)));
+        float clamped = Math.max(9f, size);
+        int rounded = Math.round(clamped);
+        if (Math.abs(clamped - rounded) < 0.05f) {
+            return new Font(FAM, style, rounded);
+        }
+        return new Font(FAM, style, rounded).deriveFont(clamped);
+    }
+}
+
+final class UiKit {
+    static Graphics2D aa(Graphics g) {
+        Graphics2D g2 = (Graphics2D) g.create();
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        g2.setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON);
+        g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+        return g2;
+    }
+
+    static Graphics2D aaLcd(Graphics g) {
+        Graphics2D g2 = aa(g);
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_LCD_HRGB);
+        } catch (Throwable ignored) {}
+        return g2;
+    }
+
+    static void paintCloseX(Graphics2D g2, float cx, float cy, float r, Color col, float stroke) {
+        g2.setColor(col);
+        g2.setStroke(new BasicStroke(stroke, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g2.draw(new Line2D.Float(cx - r, cy - r, cx + r, cy + r));
+        g2.draw(new Line2D.Float(cx + r, cy - r, cx - r, cy + r));
+    }
+
+    static List<File> openNativeFilePicker(Component parent, boolean multiSelect) {
+        return openNativeFilePicker(parent, multiSelect, null);
+    }
+
+    static List<File> openNativeFilePicker(Component parent, boolean multiSelect, File initDir) {
+        List<File> picked = new ArrayList<>();
+        boolean isWin = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        if (isWin) {
+            try {
+                String ps = "Add-Type -AssemblyName System.Windows.Forms\r\n"
+                        + "[System.Windows.Forms.Application]::EnableVisualStyles()\r\n"
+                        + "$owner = New-Object System.Windows.Forms.Form\r\n"
+                        + "$owner.TopMost = $true\r\n"
+                        + "$dlg = New-Object System.Windows.Forms.OpenFileDialog\r\n"
+                        + "$dlg.AutoUpgradeEnabled = $true\r\n"
+                        + "$dlg.Multiselect = ($env:PROTON_PICK_MULTI -eq '1')\r\n"
+                        + "$dlg.Title = $env:PROTON_PICK_TITLE\r\n"
+                        + "if ($env:PROTON_PICK_DIR -and (Test-Path -LiteralPath $env:PROTON_PICK_DIR)) {\r\n"
+                        + "    $dlg.InitialDirectory = $env:PROTON_PICK_DIR\r\n"
+                        + "}\r\n"
+                        + "$dlg.Filter = $env:PROTON_PICK_FILTER\r\n"
+                        + "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {\r\n"
+                        + "    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n"
+                        + "    foreach ($f in $dlg.FileNames) {\r\n"
+                        + "        if ($f) { [Console]::WriteLine($f) }\r\n"
+                        + "    }\r\n"
+                        + "}\r\n"
+                        + "$owner.Dispose()\r\n";
+                String enc = Base64.getEncoder().encodeToString(ps.getBytes(StandardCharsets.UTF_16LE));
+                ProcessBuilder pb = new ProcessBuilder(
+                        "powershell.exe", "-NoProfile", "-STA", "-WindowStyle", "Hidden", "-EncodedCommand", enc);
+                Map<String, String> env = pb.environment();
+                env.put("PROTON_PICK_MULTI", multiSelect ? "1" : "0");
+                env.put("PROTON_PICK_TITLE", multiSelect ? "Attach Files" : "Open File");
+                if (initDir != null && initDir.isDirectory()) {
+                    env.put("PROTON_PICK_DIR", initDir.getAbsolutePath());
+                } else {
+                    env.put("PROTON_PICK_DIR", System.getProperty("user.home", "."));
+                }
+                env.put("PROTON_PICK_FILTER",
+                        "Supported Files (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.java;*.py;*.js;*.ts;*.tsx;*.jsx;*.html;*.css;*.json;*.xml;*.md;*.txt;*.c;*.cpp;*.h;*.rs;*.go;*.ps1;*.bat;*.sh;*.yaml;*.yml;*.sql)|"
+                        + "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.java;*.py;*.js;*.ts;*.tsx;*.jsx;*.html;*.css;*.json;*.xml;*.md;*.txt;*.c;*.cpp;*.h;*.rs;*.go;*.ps1;*.bat;*.sh;*.yaml;*.yml;*.sql|"
+                        + "Images (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp)|*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp|"
+                        + "Code & Text (*.java;*.py;*.js;*.ts;*.tsx;*.jsx;*.html;*.css;*.json;*.xml;*.md;*.txt;*.c;*.cpp;*.h;*.rs;*.go;*.ps1;*.bat;*.sh;*.yaml;*.yml;*.sql)|"
+                        + "*.java;*.py;*.js;*.ts;*.tsx;*.jsx;*.html;*.css;*.json;*.xml;*.md;*.txt;*.c;*.cpp;*.h;*.rs;*.go;*.ps1;*.bat;*.sh;*.yaml;*.yml;*.sql|"
+                        + "All Files (*.*)|*.*");
+                Process p = pb.start();
+                String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                boolean finished = p.waitFor(180, TimeUnit.SECONDS);
+                if (finished && p.exitValue() == 0) {
+                    for (String line : out.split("\\R")) {
+                        String trimmed = line.trim();
+                        if (!trimmed.isEmpty()) {
+                            File f = new File(trimmed);
+                            if (f.isFile()) picked.add(f);
+                        }
+                    }
+                    return picked;
+                }
+            } catch (Throwable ignored) {}
+        }
+        try {
+            Runnable r = () -> {
+                Frame ownerFrame = parent instanceof Frame ? (Frame) parent
+                        : (parent != null ? (Frame) SwingUtilities.getWindowAncestor(parent) : null);
+                FileDialog fd = new FileDialog(ownerFrame, multiSelect ? "Attach Files" : "Open File", FileDialog.LOAD);
+                fd.setMultipleMode(multiSelect);
+                if (initDir != null && initDir.isDirectory()) fd.setDirectory(initDir.getAbsolutePath());
+                fd.setVisible(true);
+                File[] chosen = fd.getFiles();
+                if (chosen != null) {
+                    for (File f : chosen) if (f != null && f.isFile()) picked.add(f);
+                }
+            };
+            if (SwingUtilities.isEventDispatchThread()) r.run();
+            else SwingUtilities.invokeAndWait(r);
+        } catch (Throwable ignored) {}
+        return picked;
     }
 }
 
@@ -869,7 +1122,7 @@ class SetupWindow extends JFrame {
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
                 g2.setPaint(new RadialGradientPaint(new Point2D.Float(23, 23), 23f,
                         new float[]{0f, 1f},
-                        new Color[]{Theme.alpha(new Color(0x38BDF8), 0.25), new Color(0, 0, 0, 0)}));
+                        new Color[]{Theme.alpha(Theme.ACCENT, 0.25), new Color(0, 0, 0, 0)}));
                 g2.fill(new Ellipse2D.Float(0, 0, 46, 46));
                 BrandLogo.drawSharp(g2, 3, 3, 40);
                 g2.dispose();
@@ -878,7 +1131,7 @@ class SetupWindow extends JFrame {
         JPanel hdrText = new JPanel();
         hdrText.setOpaque(false);
         hdrText.setLayout(new BoxLayout(hdrText, BoxLayout.Y_AXIS));
-        JLabel kicker = label("FREE BYOK SETUP", Font.BOLD, 9.5f, new Color(0x8D95C9));
+        JLabel kicker = label("FREE BYOK SETUP", Font.BOLD, 10f, Theme.ACCENT);
         kicker.setAlignmentX(Component.LEFT_ALIGNMENT);
         JLabel title = label("Connect your AI keys", Font.BOLD, 22f, Theme.TEXT);
         title.setAlignmentX(Component.LEFT_ALIGNMENT);
@@ -893,7 +1146,7 @@ class SetupWindow extends JFrame {
         sub.setAlignmentX(Component.LEFT_ALIGNMENT);
 
         error.setFont(Fnt.get(Font.PLAIN, 10.5f));
-        error.setForeground(new Color(0xFF7A9A));
+        error.setForeground(Theme.ERR);
         error.setAlignmentX(Component.LEFT_ALIGNMENT);
 
         JPanel actions = new JPanel(new BorderLayout());
@@ -1045,8 +1298,8 @@ class SetupWindow extends JFrame {
 
             JPanel fieldWrap = new JPanel(new BorderLayout(0, 0));
             fieldWrap.setOpaque(true);
-            fieldWrap.setBackground(new Color(0x141222));
-            fieldWrap.setBorder(BorderFactory.createLineBorder(new Color(255, 255, 255, 34), 1, true));
+            fieldWrap.setBackground(Theme.ELEVATED);
+            fieldWrap.setBorder(BorderFactory.createLineBorder(Theme.BORDER, 1, true));
             fieldWrap.add(field, BorderLayout.CENTER);
             fieldWrap.add(eyeBtn, BorderLayout.EAST);
 
@@ -1065,7 +1318,7 @@ class SetupWindow extends JFrame {
             JLabel link = label(linkText, Font.PLAIN, 10.5f, Theme.TEXT3);
             link.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
             link.addMouseListener(new MouseAdapter() {
-                @Override public void mouseEntered(MouseEvent e) { link.setForeground(new Color(0xB8C2FF)); }
+                @Override public void mouseEntered(MouseEvent e) { link.setForeground(Theme.ACCENT); }
                 @Override public void mouseExited(MouseEvent e) { link.setForeground(Theme.TEXT3); }
                 @Override public void mouseClicked(MouseEvent e) { openUrl(url); }
             });
@@ -1111,17 +1364,13 @@ class SetupWindow extends JFrame {
 
         @Override
         protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
+            Graphics2D g2 = UiKit.aa(g);
             try {
-                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
                 int w = getWidth(), h = getHeight();
-                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 16, 16);
-                g2.setColor(new Color(255, 255, 255, 9));
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 14, 14);
+                g2.setColor(Theme.SURFACE);
                 g2.fill(rr);
-                g2.setPaint(new GradientPaint(0, 0, new Color(255, 255, 255, 10),
-                        0, h, new Color(255, 255, 255, 2)));
-                g2.fill(rr);
-                g2.setColor(new Color(255, 255, 255, 28));
+                g2.setColor(Theme.BORDER);
                 g2.setStroke(new BasicStroke(1f));
                 g2.draw(rr);
             } finally {
@@ -1136,20 +1385,19 @@ class SetupWindow extends JFrame {
         BadgeLabel(String text) {
             super(text);
             setFont(Fnt.get(Font.PLAIN, 9.5f));
-            setForeground(new Color(0xC6CBFF));
+            setForeground(Theme.ACTIVE_TINT);
             setBorder(new EmptyBorder(2, 9, 2, 9));
         }
 
         @Override
         protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
+            Graphics2D g2 = UiKit.aa(g);
             try {
-                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
                 int w = getWidth(), h = getHeight();
                 RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, h, h);
-                g2.setColor(new Color(109, 107, 255, 34));
+                g2.setColor(Theme.alpha(Theme.ACCENT, 0.12));
                 g2.fill(rr);
-                g2.setColor(new Color(168, 140, 255, 65));
+                g2.setColor(Theme.alpha(Theme.ACCENT, 0.35));
                 g2.setStroke(new BasicStroke(1f));
                 g2.draw(rr);
             } finally {
@@ -1314,17 +1562,19 @@ class SetupWindow extends JFrame {
                 RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, h, h);
 
                 if (primary && en) {
-                    g2.setPaint(new LinearGradientPaint(
-                            new Point2D.Float(0, 0), new Point2D.Float(w, h),
-                            new float[]{0f, 0.5f, 1f},
-                            new Color[]{new Color(0x3D7BFF), new Color(0xA855F7), new Color(0xFF4DD0)}));
+                    Color c1 = hover ? Theme.ACCENT_BLUE : Theme.CTA_START;
+                    Color c2 = hover ? Theme.ACCENT_INDIGO : Theme.CTA_END;
+                    g2.setPaint(new LinearGradientPaint(0, 0, w, h, new float[]{0f, 1f}, new Color[]{c1, c2}));
                     g2.fill(rr);
-                    g2.setColor(new Color(255, 255, 255, hover ? 72 : 42));
-                    g2.draw(rr);
+                    if (hover) {
+                        g2.setColor(Theme.alpha(Theme.ACTIVE_TINT, 0.45));
+                        g2.setStroke(new BasicStroke(1f));
+                        g2.draw(rr);
+                    }
                 } else {
-                    g2.setColor(new Color(255, 255, 255, hover ? 20 : 10));
+                    g2.setColor(hover ? Theme.BORDER : Theme.ELEVATED);
                     g2.fill(rr);
-                    g2.setColor(new Color(255, 255, 255, hover ? 46 : 24));
+                    g2.setColor(hover ? Theme.BORDER_HOVER : Theme.BORDER);
                     g2.setStroke(new BasicStroke(1f));
                     g2.draw(rr);
                 }
@@ -1333,7 +1583,7 @@ class SetupWindow extends JFrame {
                     g2.fill(rr);
                 }
                 g2.setFont(Fnt.get(Font.BOLD, 12.5f));
-                g2.setColor(en ? Color.WHITE : Theme.TEXT3);
+                g2.setColor(primary && en ? Theme.CTA_TEXT : (en ? Theme.BTN_SEC_TEXT : Theme.TEXT3));
                 FontMetrics fm = g2.getFontMetrics();
                 int tx = (w - fm.stringWidth(title)) / 2;
                 int ty = (h + fm.getAscent() - fm.getDescent()) / 2;
@@ -1372,28 +1622,18 @@ class SetupWindow extends JFrame {
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
                 g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
                 int w = getWidth(), h = getHeight();
-                g2.setPaint(new GradientPaint(0, 0, new Color(0x0B0920), 0, h, Theme.BG));
+                g2.setColor(Theme.BG);
+                g2.fillRect(0, 0, w, h);
+                g2.setPaint(new RadialGradientPaint(
+                        new Point2D.Float(w * 0.5f, h * 0.42f), Math.max(w, h) * 0.60f,
+                        new float[]{0f, 0.55f, 1f},
+                        new Color[]{new Color(0x101426), new Color(0x0B0E18), Theme.BG}));
                 g2.fillRect(0, 0, w, h);
 
-                g2.setPaint(new RadialGradientPaint(
-                        new Point2D.Float(w * 0.20f, h * 0.16f), 290f,
-                        new float[]{0f, 1f},
-                        new Color[]{Theme.alpha(new Color(0x3D7BFF), 0.20), new Color(0, 0, 0, 0)}));
-                g2.fill(new Ellipse2D.Float(w * 0.20f - 290f, h * 0.16f - 290f, 580f, 580f));
-
-                g2.setPaint(new RadialGradientPaint(
-                        new Point2D.Float(w * 0.84f, h * 0.86f), 270f,
-                        new float[]{0f, 1f},
-                        new Color[]{Theme.alpha(new Color(0xFF4DD0), 0.14), new Color(0, 0, 0, 0)}));
-                g2.fill(new Ellipse2D.Float(w * 0.84f - 270f, h * 0.86f - 270f, 540f, 540f));
-
-                RoundRectangle2D card = new RoundRectangle2D.Float(22.5f, 22.5f, w - 45f, h - 45f, 26, 26);
-                g2.setColor(new Color(10, 8, 20, 236));
+                RoundRectangle2D card = new RoundRectangle2D.Float(22.5f, 22.5f, w - 45f, h - 45f, 22, 22);
+                g2.setColor(Theme.SURFACE);
                 g2.fill(card);
-                g2.setPaint(new GradientPaint(0, 0, new Color(255, 255, 255, 18),
-                        0, h, new Color(255, 255, 255, 3)));
-                g2.fill(card);
-                g2.setColor(new Color(255, 255, 255, 34));
+                g2.setColor(Theme.BORDER);
                 g2.setStroke(new BasicStroke(1f));
                 g2.draw(card);
             } finally {
@@ -1435,26 +1675,24 @@ final class S {
     float   composerExpand   = 0f;
     volatile boolean dropOverlayActive = false;
 
-    float  hintAlpha       = 1f;
-    float  transcriptAlpha = 0f;
-    float  transcriptTtl   = 0f;
-    String transcript      = "";
+    float  hintAlpha         = 1f;
+    float  transcriptAlpha   = 0f;
+    float  transcriptTtl     = 0f;
+    String transcript        = "";
+    boolean transcriptIsReply = false;
 
     double simPhase = 0;
 
     long lastStatusHash = 0;
 
-    // Corner Mini-Orb Companion HUD (PiP task mode) -- shared UI + worker state.
-    volatile boolean companionMode  = false; // mini overlay visible, main hidden
-    volatile boolean companionDone  = false; // emerald completion flash armed
+    // Floating Action Pill HUD state -- shared UI + worker state.
+    volatile boolean companionMode  = false; // ActionPillOverlay visible
+    volatile boolean companionDone  = false; // emerald #22C55E completion dot armed
     volatile long    companionDoneTime = 0L;
     volatile int     companionStep  = 0;     // 1-based active step
     volatile int     companionTotal = 0;
     volatile String  companionLabel = "";    // active action name
-    volatile boolean abortTask       = false; // set by mini-orb click / Escape
-
-    // Kinetic window morph (EDT only): 0.0 = fully expanded, 1.0 = fully mini.
-    float morphProgress = 0f;
+    volatile boolean abortTask       = false; // set by Stop button / Escape
 }
 
 /* =============================================================== */
@@ -1559,9 +1797,17 @@ class ResizePanel extends JPanel {
 
     protected void paintComponent(Graphics g) {
         super.paintComponent(g);
+    }
+
+    @Override
+    public void paint(Graphics g) {
+        super.paint(g);
         if (!maximized) {
-            g.setColor(new Color(255, 255, 255, 30));
-            g.drawRect(0, 0, getWidth() - 1, getHeight() - 1);
+            Graphics2D g2 = UiKit.aa(g);
+            g2.setColor(Theme.BORDER);
+            g2.setStroke(new BasicStroke(1f));
+            g2.draw(new RoundRectangle2D.Double(0.5, 0.5, getWidth() - 1.0, getHeight() - 1.0, 18, 18));
+            g2.dispose();
         }
     }
 }
@@ -1613,7 +1859,7 @@ class WinButton extends JComponent {
             else g2.setColor(new Color(255, 255, 255, down ? 44 : 28));
             g2.fillRect(0, 0, w, h);
         }
-        Color ic = (hover && close) ? Color.WHITE : new Color(0xC9CBDA);
+        Color ic = (hover && close) ? Color.WHITE : Theme.TEXT2;
         g2.setColor(ic);
         g2.setStroke(new BasicStroke(1.2f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER));
         double cx = w / 2.0, cy = h / 2.0;
@@ -1696,17 +1942,11 @@ class TitleBar extends JPanel {
     }
 
     protected void paintComponent(Graphics g) {
-        Graphics2D g2 = (Graphics2D) g.create();
-        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        Graphics2D g2 = UiKit.aa(g);
         int w = getWidth(), h = getHeight();
-        // Kinetic morph: peripheral chrome cross-fades as the window compresses.
-        float fade = 1f - f.s.morphProgress;
-        if (fade <= 0.01f) { g2.dispose(); return; }
-        if (fade < 1f) g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, fade));
-        g2.setColor(new Color(0, 0, 0, 70));
+        g2.setColor(Theme.CHROME_BG);
         g2.fillRect(0, 0, w, h);
-        g2.setColor(new Color(255, 255, 255, 14));
+        g2.setColor(Theme.BORDER);
         g2.drawLine(0, h - 1, w, h - 1);
 
         int ly = (h - 20) / 2;
@@ -1714,7 +1954,7 @@ class TitleBar extends JPanel {
 
         g2.setFont(Fnt.get(Font.BOLD, 12f));
         FontMetrics fm = g2.getFontMetrics();
-        g2.setColor(new Color(0xC3C5D6));
+        g2.setColor(Theme.BTN_SEC_TEXT);
         g2.drawString("Proton AI", 40, (h + fm.getAscent() - fm.getDescent()) / 2);
         g2.dispose();
     }
@@ -1769,12 +2009,14 @@ class ProtonFrame extends JFrame {
     private Rectangle normalBounds;
     private volatile int queryGen = 0;
 
-    // Corner Mini-Orb Companion HUD state (main window handoff).
-    private MiniCompanionOverlay companion;
-    private Rectangle companionSavedBounds;
+    // Floating Action Pill HUD state (main window hides cleanly during autonomous tasks).
+    private ActionPillOverlay actionPill;
+    private volatile boolean companionWasVisible = false;
 
     // Settings card + "Hey Proton" wake word + system tray.
     private SettingsPanel settingsPanel;
+    final SkillsCardPanel skillsCard;
+    private java.awt.event.AWTEventListener outsideClickListener;
     private WakeListener wake;
     private WHotkey wHotkey;
     private TrayIcon trayIcon;
@@ -1810,6 +2052,9 @@ class ProtonFrame extends JFrame {
         status   = stage.status;
         composer = dock.composer;
 
+        skillsCard = new SkillsCardPanel();
+        getLayeredPane().add(skillsCard, JLayeredPane.POPUP_LAYER);
+
         ambient.setLayout(new BorderLayout());
         ambient.add(titleBar, BorderLayout.NORTH);
         ambient.add(rail, BorderLayout.WEST);
@@ -1827,11 +2072,55 @@ class ProtonFrame extends JFrame {
 
         wireEvents();
         wireCompanionHooks();
+        dock.setIdleChipActions(
+                this::openIdeWindow,
+                this::startRegionSnip,
+                this::toggleClipboardQuickActions,
+                this::showSkillsCard);
+        dock.setIdleChipsVisible(true);
         brain.debugThinking = on -> SwingUtilities.invokeLater(() -> setThinking(on));
 
         addWindowListener(new WindowAdapter() {
             public void windowClosing(WindowEvent e) { closeRequest(); }
         });
+        addComponentListener(new ComponentAdapter() {
+            @Override public void componentResized(ComponentEvent e) {
+                updateWindowShape();
+                positionSkillsCard();
+            }
+        });
+        addWindowStateListener(e -> { updateWindowShape(); positionSkillsCard(); });
+        updateWindowShape();
+
+        outsideClickListener = ev -> {
+            if (!(ev instanceof MouseEvent)) return;
+            MouseEvent me = (MouseEvent) ev;
+            if (me.getID() != MouseEvent.MOUSE_PRESSED) return;
+            Object srcObj = me.getSource();
+            if (!(srcObj instanceof Component)) return;
+            Component src = (Component) srcObj;
+            if (SwingUtilities.getWindowAncestor(src) != ProtonFrame.this) return;
+
+            SwingUtilities.invokeLater(() -> {
+                if (isSkillsVisible()) {
+                    JButton skBtn = dock.getSkillsChip();
+                    if (!SwingUtilities.isDescendingFrom(src, skillsCard)
+                            && (skBtn == null || !SwingUtilities.isDescendingFrom(src, skBtn))) {
+                        dismissSkillsCard();
+                    }
+                }
+                if (composer.isQuickActionsVisible()) {
+                    JButton clBtn = dock.getClipChip();
+                    if (!SwingUtilities.isDescendingFrom(src, composer)
+                            && (clBtn == null || !SwingUtilities.isDescendingFrom(src, clBtn))) {
+                        composer.hideQuickActions();
+                    }
+                }
+            });
+        };
+        try {
+            Toolkit.getDefaultToolkit().addAWTEventListener(outsideClickListener, AWTEvent.MOUSE_EVENT_MASK);
+        } catch (Throwable ignored) {}
 
         lastNanos = System.nanoTime();
         ticker = new javax.swing.Timer(16, e -> tick());
@@ -1839,14 +2128,137 @@ class ProtonFrame extends JFrame {
         ticker.start();
 
         if (!brain.hasKey()) {
-            s.transcript = "\u201C add your API keys in Settings to get started \u201D";
-            s.transcriptTtl = 30f;
+            showCaption("add your API keys in Settings to get started", 30f, false);
         }
 
         if (Prefs.getBool("wake", false)) SwingUtilities.invokeLater(this::startWake);
     }
 
-    /* ---------- window controls ---------- */
+    /* ---------- window controls & theming ---------- */
+
+    void updateWindowShape() {
+        try {
+            boolean isMax = maximized || ((getExtendedState() & Frame.MAXIMIZED_BOTH) != 0);
+            int w = getWidth(), h = getHeight();
+            if (isMax || w <= 0 || h <= 0) {
+                setShape(null);
+            } else {
+                setShape(new RoundRectangle2D.Double(0, 0, w, h, 18, 18));
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    void refreshThemeColors() {
+        try {
+            if (composer != null && composer.input != null) composer.input.setCaretColor(Theme.ACCENT);
+            if (skillsCard != null && skillsCard.isVisible()) {
+                skillsCard.refreshSkills(SkillStore.list());
+                positionSkillsCard();
+            } else if (skillsCard != null) {
+                skillsCard.repaint();
+            }
+            if (settingsPanel != null) settingsPanel.refreshThemeColors();
+            if (orb != null) orb.invalidatePaints();
+            if (siri != null) siri.repaint();
+            if (actionPill != null) actionPill.repaint();
+            repaint();
+        } catch (Throwable ignored) {}
+    }
+
+    void showCaption(String text, float ttlSeconds, boolean isReply) {
+        if (text == null || text.trim().isEmpty()) {
+            s.transcript = "";
+            s.transcriptTtl = 0f;
+            s.transcriptIsReply = false;
+            return;
+        }
+        String clean = text.trim();
+        s.transcript = isReply ? clean : ("\u201C" + clean + "\u201D");
+        s.transcriptTtl = Math.max(1f, ttlSeconds);
+        s.transcriptIsReply = isReply;
+        if (isReply) {
+            s.transcriptAlpha = 1f;
+            s.hintAlpha = 0f;
+        }
+        status.repaint();
+    }
+
+    void openIdeWindow() {
+        dismissPopovers();
+        new Thread(() -> {
+            try {
+                ProtonIDE ide = brain.ide();
+                if (ide != null) {
+                    SwingUtilities.invokeLater(() -> {
+                        if (!ide.isVisible()) ide.setVisible(true);
+                        if ((ide.getExtendedState() & Frame.ICONIFIED) != 0) {
+                            ide.setExtendedState(Frame.NORMAL);
+                        }
+                        ide.toFront();
+                    });
+                }
+            } catch (Throwable ex) {
+                SwingUtilities.invokeLater(() -> showCaption("Could not open IDE: " + ex.getMessage(), 4f, true));
+            }
+        }, "proton-open-ide").start();
+    }
+
+    boolean isSkillsVisible() {
+        return skillsCard != null && skillsCard.isVisible();
+    }
+
+    void dismissPopovers() {
+        dismissSkillsCard();
+        if (composer != null) composer.hideQuickActions();
+    }
+
+    void positionSkillsCard() {
+        if (skillsCard == null || !skillsCard.isVisible()) return;
+        JLayeredPane lp = getLayeredPane();
+        if (lp == null || lp.getWidth() <= 0 || lp.getHeight() <= 0) return;
+        Point dp = SwingUtilities.convertPoint(dock, 0, 0, lp);
+        Dimension sz = skillsCard.getPreferredSize();
+        int x = dp.x + (dock.getWidth() - sz.width) / 2;
+        x = Math.max(8, Math.min(lp.getWidth() - sz.width - 8, x));
+        int visBottom = dp.y - 8;
+        int y = visBottom - (sz.height - SkillsCardPanel.SH_BOT);
+        y = Math.max(12, y);
+        skillsCard.setBounds(x, y, sz.width, sz.height);
+        lp.repaint();
+    }
+
+    void showSkillsCard() {
+        if (isSkillsVisible()) {
+            dismissSkillsCard();
+            return;
+        }
+        if (composer != null) composer.hideQuickActions();
+        closeSettings();
+        if (s.mode == AppMode.VOICE) setAssistantMode();
+        skillsCard.showSkills(
+                SkillStore.list(),
+                this::dismissSkillsCard,
+                (sp, nextEnabled) -> {
+                    String name = SkillStore.str(sp.get("name"));
+                    brain.setSkillEnabled(name, nextEnabled);
+                    skillsCard.refreshSkills(SkillStore.list());
+                    positionSkillsCard();
+                },
+                sp -> {
+                    String name = SkillStore.str(sp.get("name"));
+                    brain.deleteSkill(name);
+                    skillsCard.refreshSkills(SkillStore.list());
+                    positionSkillsCard();
+                });
+        positionSkillsCard();
+    }
+
+    void dismissSkillsCard() {
+        if (skillsCard != null && skillsCard.isVisible()) {
+            skillsCard.hideSkills();
+            if (getLayeredPane() != null) getLayeredPane().repaint();
+        }
+    }
 
     void minimizeWindow() { setExtendedState(Frame.ICONIFIED); }
 
@@ -1872,6 +2284,7 @@ class ProtonFrame extends JFrame {
             shell.setMaximized(true);
             setBounds(r);
         }
+        updateWindowShape();
         titleBar.repaint();
         shell.revalidate();
         shell.repaint();
@@ -1884,6 +2297,7 @@ class ProtonFrame extends JFrame {
         setBounds(cur.x - (int) (nb.width * ratio),
                   cur.y - ResizePanel.B - yInBar,
                   nb.width, nb.height);
+        updateWindowShape();
         titleBar.repaint();
         shell.revalidate();
     }
@@ -1895,13 +2309,13 @@ class ProtonFrame extends JFrame {
         rp.getActionMap().put("esc", new AbstractAction() {
             public void actionPerformed(ActionEvent e) {
                 if (settingsPanel != null && settingsPanel.isVisible()) { closeSettings(); return; }
-                // Companion HUD: Escape aborts the task and restores immediately.
+                // Action Pill HUD: Escape aborts the task and restores immediately.
                 if (s.companionMode || s.abortTask) {
                     abortCompanion();
                     if (s.mode == AppMode.VOICE) setAssistantMode();
                     return;
                 }
-                if (companion != null && companion.isVisible()) {
+                if (actionPill != null && actionPill.isVisible()) {
                     abortCompanion();
                     if (s.mode == AppMode.VOICE) setAssistantMode();
                     return;
@@ -1909,6 +2323,7 @@ class ProtonFrame extends JFrame {
                 // Voice Mode exit: cancel listening, restore dock, back to Assistant.
                 if (s.mode == AppMode.VOICE) { setAssistantMode(); return; }
                 if (composer.isQuickActionsVisible()) { composer.hideQuickActions(); return; }
+                if (isSkillsVisible()) { dismissSkillsCard(); return; }
                 if (s.composerExpanded) collapseComposer();
                 else closeRequest();
             }
@@ -1945,12 +2360,6 @@ class ProtonFrame extends JFrame {
             }
         });
         installDropTargets();
-        // Mini-orb click aborts the running task and morphs back immediately.
-        orb.addMouseListener(new MouseAdapter() {
-            @Override public void mouseClicked(MouseEvent e) {
-                if (s.morphProgress > 0.85f || s.companionMode) abortCompanion();
-            }
-        });
     }
 
     /* ---- Strict mode separation: Assistant workstation vs. Voice coworker ---- */
@@ -1985,6 +2394,7 @@ class ProtonFrame extends JFrame {
 
     /** Voice Mode: dedicated voice stage, dock hidden, continuous auto-rearm loop. */
     void setVoiceMode() {
+        dismissPopovers();
         if (s.mode == AppMode.VOICE) {
             if (!s.micActive) startMic(); // re-arm if idle
             rail.setModeMarker(1);
@@ -2004,249 +2414,131 @@ class ProtonFrame extends JFrame {
         startMic(); // immediately begins listening upon switching
     }
 
-    /* ---- Corner Mini-Orb Companion HUD lifecycle (PiP task mode) ---- */
+    /* ---- Floating Action Pill HUD lifecycle ---- */
+
+    private static String formatPillLabel(String action, String target) {
+        String a = action == null ? "" : action.trim().toLowerCase(Locale.ROOT);
+        String t = target == null ? "" : target.trim();
+        if (!t.isEmpty()) {
+            if ("focus".equals(a) || "openapp".equals(a)) return "Focusing " + t;
+            if ("openurl".equals(a)) return "Opening " + t;
+            if ("gui".equals(a)) return t;
+            if ("type".equals(a)) return "Typing text";
+            if ("hotkey".equals(a) || "key".equals(a)) return "Pressing " + t;
+            if ("shell".equals(a) || "cmd".equals(a)) return "Running command";
+            if ("wait".equals(a)) return "Waiting";
+        }
+        if (a.isEmpty()) return t.isEmpty() ? "Working" : t;
+        String cap = Character.toUpperCase(a.charAt(0)) + a.substring(1);
+        return t.isEmpty() ? cap : (cap + " " + t);
+    }
 
     private void wireCompanionHooks() {
         final ProtonFrame self = this;
         brain.companion = new Brain.CompanionHooks() {
             public boolean shouldAccompany(int stepCount) {
-                // Reflex (<10ms) already bypassed Brain.process; any LLM plan
-                // with real steps gets the corner treatment. During a Siri wake
-                // conversation the floating orb owns the stage instead.
                 return !siriActive && stepCount > 0;
             }
             public void enter(int totalSteps) { self.enterCompanionMode(totalSteps); }
             public void onStep(int index, int total, String action, String target) {
                 s.companionStep = index + 1;
                 s.companionTotal = total;
-                s.companionLabel = action == null ? "" : action;
+                s.companionLabel = formatPillLabel(action, target);
+                ActionPillOverlay p = actionPill;
+                if (p != null) SwingUtilities.invokeLater(p::repaint);
             }
             public void onDone() {
                 s.companionDone = true;
                 s.companionDoneTime = System.currentTimeMillis();
+                ActionPillOverlay p = actionPill;
+                if (p != null) SwingUtilities.invokeLater(p::repaint);
             }
             public void exit(boolean completed) { self.exitCompanionMode(completed); }
             public boolean isAborted() { return s.abortTask; }
         };
     }
 
-    /* ---- Kinetic window morph: expanded <-> corner mini (single window) ---- */
-    private javax.swing.Timer morphTimer;
-    private final Rectangle morphFrom = new Rectangle();
-    private final Rectangle morphTo = new Rectangle();
-    private long morphT0;
-    private boolean morphCollapsing;
-    private boolean chromeHidden = false;
-    private boolean chromeEnabledState = true;
-    private static final long MORPH_MS = 300; // 280-320ms glide at 60 FPS
-    private static final int MINI_SIZE = 150;
-    private static final int MINI_PAD = 24;
-
-    /** Cubic ease-in-out for natural deceleration into the dock. */
-    static double morphEase(double t) {
-        if (t <= 0) return 0;
-        if (t >= 1) return 1;
-        return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-    }
-
-    /** Thread-safe: dispatches the compress animation to the EDT. */
-    void animateToMini() {
-        SwingUtilities.invokeLater(this::animateToMiniOnEdt);
-    }
-
-    /** Thread-safe: dispatches the expand animation to the EDT. */
-    void animateToExpanded() {
-        SwingUtilities.invokeLater(this::animateToExpandedOnEdt);
-    }
-
-    private void animateToMiniOnEdt() {
-        try {
-            try { companionSavedBounds = getBounds(); } catch (Throwable ignored) {}
-            // Floor the frame minimum so the OS honors the 150px collapsed size.
-            try { setMinimumSize(new Dimension(MINI_SIZE, MINI_SIZE)); }
-            catch (Throwable ignored) {}
-            morphFrom.setBounds(getX(), getY(), getWidth(), getHeight());
-            try {
-                Rectangle max = GraphicsEnvironment.getLocalGraphicsEnvironment()
-                        .getMaximumWindowBounds();
-                morphTo.setBounds(max.x + max.width - MINI_SIZE - MINI_PAD,
-                                  max.y + max.height - MINI_SIZE - MINI_PAD,
-                                  MINI_SIZE, MINI_SIZE);
-            } catch (Throwable t) {
-                Dimension scr = Toolkit.getDefaultToolkit().getScreenSize();
-                morphTo.setBounds(scr.width - MINI_SIZE - MINI_PAD,
-                                  scr.height - MINI_SIZE - MINI_PAD - 48,
-                                  MINI_SIZE, MINI_SIZE);
-            }
-            morphCollapsing = true;
-            morphT0 = System.currentTimeMillis();
-            ensureMorphTimer();
-        } catch (Throwable ignored) {}
-    }
-
-    private void animateToExpandedOnEdt() {
-        try {
-            // Reveal chrome immediately so it fades back in during the glide.
-            setChromeHidden(false);
-            setChromeEnabled(true);
-            try { setShape(null); } catch (Throwable ignored) {}
-            try { setAlwaysOnTop(false); } catch (Throwable ignored) {}
-            try { setFocusableWindowState(true); } catch (Throwable ignored) {}
-            if (s.morphProgress <= 0.01f) {
-                finishExpand();
-                return;
-            }
-            morphFrom.setBounds(getX(), getY(), getWidth(), getHeight());
-            Rectangle r = companionSavedBounds != null ? companionSavedBounds : normalBounds;
-            if (r != null) morphTo.setBounds(r.x, r.y, r.width, r.height);
-            else morphTo.setBounds(morphFrom);
-            morphCollapsing = false;
-            morphT0 = System.currentTimeMillis();
-            ensureMorphTimer();
-        } catch (Throwable ignored) {}
-    }
-
-    private void ensureMorphTimer() {
-        if (morphTimer == null) {
-            morphTimer = new javax.swing.Timer(16, e -> morphTick());
-            morphTimer.setCoalesce(true);
-            morphTimer.start();
-        } else {
-            morphTimer.restart();
+    private ActionPillOverlay ensureActionPill() {
+        if (actionPill == null) {
+            actionPill = new ActionPillOverlay(s, this::abortCompanion, this::restoreFromCompanion);
         }
+        return actionPill;
     }
 
-    /** 60 FPS morph tick (EDT). Zero allocation: primitives + reused rects only. */
-    private void morphTick() {
-        try {
-            long now = System.currentTimeMillis();
-            double t = (now - morphT0) / (double) MORPH_MS;
-            if (t >= 1) t = 1;
-            else if (t < 0) t = 0;
-            double e = morphEase(t);
-            int cx = (int) Math.round(morphFrom.x + (morphTo.x - morphFrom.x) * e);
-            int cy = (int) Math.round(morphFrom.y + (morphTo.y - morphFrom.y) * e);
-            int cw = (int) Math.round(morphFrom.width + (morphTo.width - morphFrom.width) * e);
-            int ch = (int) Math.round(morphFrom.height + (morphTo.height - morphFrom.height) * e);
-            setBounds(cx, cy, cw, ch);
-            float p = morphCollapsing ? (float) e : (float) (1 - e);
-            s.morphProgress = p;
-            if (p > 0.85f) setChromeEnabled(false);
-            repaint(); // frame-wide repaint drives the chrome cross-fade
-            if (t >= 1) {
-                morphTimer.stop();
-                if (morphCollapsing) finishCollapse();
-                else finishExpand();
+    void restoreFromCompanion() {
+        Runnable r = () -> {
+            if (inTray) return;
+            if (!isVisible()) {
+                setVisible(true);
+                setExtendedState(maximized ? Frame.MAXIMIZED_BOTH : Frame.NORMAL);
+                updateWindowShape();
+                toFront();
+                requestFocus();
+            } else if ((getExtendedState() & Frame.ICONIFIED) != 0) {
+                setExtendedState(maximized ? Frame.MAXIMIZED_BOTH : Frame.NORMAL);
+                toFront();
             }
-        } catch (Throwable ignored) {}
+        };
+        if (SwingUtilities.isEventDispatchThread()) r.run();
+        else SwingUtilities.invokeLater(r);
     }
 
-    private void finishCollapse() {
-        try {
-            setBounds(morphTo.x, morphTo.y, morphTo.width, morphTo.height);
-            s.morphProgress = 1f;
-            chromeHidden = false; // force re-apply (mode may have flipped mid-glide)
-            setChromeHidden(true);
-            try { setShape(new Ellipse2D.Double(0, 0, MINI_SIZE, MINI_SIZE)); }
-            catch (Throwable ignored) {}
-            try { setAlwaysOnTop(true); } catch (Throwable ignored) {}
-            // Yield OS focus so Robot keystrokes route to the target application.
-            try {
-                setFocusableWindowState(false);
-                KeyboardFocusManager.getCurrentKeyboardFocusManager()
-                        .clearGlobalFocusOwner();
-            } catch (Throwable ignored) {}
-            repaint();
-        } catch (Throwable ignored) {}
-    }
-
-    private void finishExpand() {
-        try {
-            Rectangle r = companionSavedBounds != null ? companionSavedBounds : normalBounds;
-            if (r != null) setBounds(r.x, r.y, r.width, r.height);
-            try { setMinimumSize(new Dimension(780, 500)); } catch (Throwable ignored) {}
-            try { setShape(null); } catch (Throwable ignored) {}
-            try { setAlwaysOnTop(false); } catch (Throwable ignored) {}
-            try { setFocusableWindowState(true); } catch (Throwable ignored) {}
-            s.morphProgress = 0f;
-            chromeHidden = true; // force re-apply so voice-mode dock stays hidden
-            setChromeHidden(false);
-            setChromeEnabled(true);
-            setExtendedState(Frame.NORMAL);
-            toFront();
-            try { requestFocus(); } catch (Throwable ignored) {}
-            repaint();
-        } catch (Throwable ignored) {}
-    }
-
-    private void setChromeHidden(boolean hidden) {
-        if (chromeHidden == hidden) return;
-        chromeHidden = hidden;
-        boolean show = !hidden;
-        titleBar.setVisible(show);
-        rail.setVisible(show);
-        topBar.setVisible(show);
-        stage.headline.setVisible(show);
-        status.setVisible(show);
-        dock.setVisible(show && s.mode != AppMode.VOICE);
-    }
-
-    private void setChromeEnabled(boolean on) {
-        if (chromeEnabledState == on) return;
-        chromeEnabledState = on;
-        titleBar.setEnabled(on);
-        rail.setEnabled(on);
-        topBar.setEnabled(on);
-        stage.headline.setEnabled(on);
-        status.setEnabled(on);
-        dock.setEnabled(on);
-    }
-
-    /** Called (any thread) after plan parse, before first Step: morph to corner. */
+    /** Called (any thread) after plan parse, before first Step: hide frame & show Action Pill. */
     void enterCompanionMode(int totalSteps) {
-        SwingUtilities.invokeLater(this::closeSettings);
         s.abortTask = false;
         s.companionDone = false;
         s.companionMode = true;
         s.companionStep = 0;
         s.companionTotal = totalSteps;
         s.companionLabel = "Starting...";
-        setThinking(true);
-        animateToMini();
+        SwingUtilities.invokeLater(() -> {
+            closeSettings();
+            setThinking(true);
+            companionWasVisible = isVisible() && (getExtendedState() & Frame.ICONIFIED) == 0;
+            if (isVisible()) {
+                setVisible(false);
+            }
+            ensureActionPill().showOverlay();
+        });
     }
 
-    /** Called when steps finish and PROTON is ready to speak: morph back. */
+    /** Called when steps finish: flash emerald Done dot (~900ms) and hide without popping ProtonFrame. */
     void exitCompanionMode(boolean completed) {
         s.companionMode = false;
-        if (!completed) s.companionDone = false;
-        setThinking(false);
-        animateToExpanded();
-        if (completed) {
-            // Clear the completion pulse shortly after restore so the orb idles.
-            javax.swing.Timer clear = new javax.swing.Timer(800, e -> {
+        s.abortTask = false;
+        SwingUtilities.invokeLater(() -> {
+            setThinking(false);
+            if (completed) {
+                s.companionDone = true;
+                s.companionDoneTime = System.currentTimeMillis();
+                s.companionLabel = "Done";
+                if (actionPill != null) actionPill.showDoneThenHide();
+            } else {
                 s.companionDone = false;
-            });
-            clear.setRepeats(false);
-            clear.start();
-        } else {
-            s.companionDone = false;
-        }
+                if (actionPill != null) actionPill.hideOverlay();
+                if (companionWasVisible) restoreFromCompanion();
+            }
+        });
     }
 
-    /** Mini-orb click / Escape: abort background execution, morph back now. */
+    /** Stop button / Escape: abort background execution and restore ProtonFrame now. */
     void abortCompanion() {
         s.abortTask = true;
         queryGen++;
         try { brain.stopSpeaking(); } catch (Throwable ignored) {}
         s.companionMode = false;
         s.companionDone = false;
-        setThinking(false);
-        animateToExpanded();
+        SwingUtilities.invokeLater(() -> {
+            setThinking(false);
+            if (actionPill != null) actionPill.hideOverlay();
+            restoreFromCompanion();
+        });
     }
 
     /* ---------- Settings card ---------- */
 
     void toggleSettings() {
+        dismissPopovers();
         if (settingsPanel != null && settingsPanel.isVisible()) { closeSettings(); return; }
         if (settingsPanel == null) {
             settingsPanel = new SettingsPanel(Prefs.getBool("wake", false),
@@ -2458,6 +2750,10 @@ class ProtonFrame extends JFrame {
     }
 
     void shutdown() {
+        if (outsideClickListener != null) {
+            try { Toolkit.getDefaultToolkit().removeAWTEventListener(outsideClickListener); } catch (Throwable ignored) {}
+            outsideClickListener = null;
+        }
         stopWake();
         removeTray();
         if (ticker != null) ticker.stop();
@@ -2465,7 +2761,7 @@ class ProtonFrame extends JFrame {
         brain.stopSpeaking();
         try { brain.warmWinTts.shutdown(); } catch (Throwable ignored) {}
         try { brain.disposeIde(); } catch (Throwable ignored) {}
-        try { if (companion != null) companion.disposeOverlay(); } catch (Throwable ignored) {}
+        try { if (actionPill != null) actionPill.disposeOverlay(); } catch (Throwable ignored) {}
         try { if (siri != null) siri.disposeOverlay(); } catch (Throwable ignored) {}
         try { ClipboardResultCard.dismiss(); } catch (Throwable ignored) {}
         dispose();
@@ -2480,12 +2776,16 @@ class ProtonFrame extends JFrame {
 
     /** Test-only: full teardown without killing the JVM. */
     void shutdownNoExitForTest() {
+        if (outsideClickListener != null) {
+            try { Toolkit.getDefaultToolkit().removeAWTEventListener(outsideClickListener); } catch (Throwable ignored) {}
+            outsideClickListener = null;
+        }
         if (ticker != null) ticker.stop();
         if (micThread != null) micThread.stopCapture();
         try { brain.stopSpeaking(); } catch (Throwable ignored) {}
         try { brain.warmWinTts.shutdown(); } catch (Throwable ignored) {}
         try { brain.disposeIde(); } catch (Throwable ignored) {}
-        try { if (companion != null) companion.disposeOverlay(); } catch (Throwable ignored) {}
+        try { if (actionPill != null) actionPill.disposeOverlay(); } catch (Throwable ignored) {}
         try { if (siri != null) siri.disposeOverlay(); } catch (Throwable ignored) {}
         try { ClipboardResultCard.dismiss(); } catch (Throwable ignored) {}
         dispose();
@@ -2502,6 +2802,7 @@ class ProtonFrame extends JFrame {
     }
 
     void toggleClipboardQuickActions() {
+        dismissSkillsCard();
         if (s.mode == AppMode.VOICE) setAssistantMode();
         if (composer.isQuickActionsVisible()) {
             composer.hideQuickActions();
@@ -2602,16 +2903,15 @@ class ProtonFrame extends JFrame {
     }
 
     void openAttachDialog() {
-        FileDialog dlg = new FileDialog(this, "Attach Images or Code / Text Files", FileDialog.LOAD);
-        dlg.setMultipleMode(true);
-        dlg.setFile("*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.java;*.py;*.c;*.cpp;*.h;*.html;*.css;*.js;*.ts;*.json;*.csv;*.txt;*.md;*.xml;*.sql;*.bat;*.ps1;*.log");
-        dlg.setVisible(true);
-        File[] chosen = dlg.getFiles();
-        if (chosen != null && chosen.length > 0) {
-            attachFiles(Arrays.asList(chosen));
-        } else if (dlg.getFile() != null) {
-            attachFiles(Collections.singletonList(new File(dlg.getDirectory(), dlg.getFile())));
-        }
+        dismissPopovers();
+        Thread th = new Thread(() -> {
+            List<File> chosen = UiKit.openNativeFilePicker(ProtonFrame.this, true);
+            if (chosen != null && !chosen.isEmpty()) {
+                SwingUtilities.invokeLater(() -> attachFiles(chosen));
+            }
+        }, "proton-attach-picker");
+        th.setDaemon(true);
+        th.start();
     }
 
     void openAttachmentInIde(Attachment att) {
@@ -2620,6 +2920,7 @@ class ProtonFrame extends JFrame {
     }
 
     void startRegionSnip() {
+        dismissPopovers();
         if (snipping) return;
         snipping = true;
         final boolean wasVisible = isVisible();
@@ -2635,7 +2936,10 @@ class ProtonFrame extends JFrame {
                 final Rectangle captureBounds = vb;
                 final BufferedImage capture = new Robot().createScreenCapture(captureBounds);
                 SwingUtilities.invokeLater(() -> {
-                    SnipOverlay overlay = new SnipOverlay(captureBounds, capture, crop -> {
+                    if (wasVisible && !isVisible()) {
+                        setVisible(true);
+                    }
+                    SnipOverlay overlay = new SnipOverlay(ProtonFrame.this, captureBounds, capture, crop -> {
                         try {
                             if (wasVisible) {
                                 setVisible(true);
@@ -2919,7 +3223,6 @@ class ProtonFrame extends JFrame {
     void setThinking(boolean on) {
         s.thinking = on;
         if (on) s.thinkTime = 0;
-        composer.deep.setActive(on);
         rail.repaint();
         topBar.repaint();
         stage.headline.repaint();
@@ -2933,6 +3236,7 @@ class ProtonFrame extends JFrame {
     }
 
     void submitQuery(String text, List<Attachment> attachments) {
+        dismissPopovers();
         final List<Attachment> atts = (attachments == null || attachments.isEmpty())
                 ? Collections.emptyList()
                 : Collections.unmodifiableList(new ArrayList<>(attachments));
@@ -2947,7 +3251,7 @@ class ProtonFrame extends JFrame {
                         : "Summarize and explain the attached file(s).");
         final int gen = ++queryGen;
         if (atts.isEmpty()) {
-            s.transcript = "\u201C" + u + "\u201D";
+            showCaption(u, 4.6f, false);
         } else {
             StringBuilder lbl = new StringBuilder("[");
             for (int i = 0; i < atts.size(); i++) {
@@ -2956,9 +3260,8 @@ class ProtonFrame extends JFrame {
             }
             lbl.append("] ");
             if (!rawText.isEmpty()) lbl.append(rawText);
-            s.transcript = "\u201C" + lbl.toString().trim() + "\u201D";
+            showCaption(lbl.toString().trim(), 4.6f, false);
         }
-        s.transcriptTtl = 4.6f;
         setThinking(true);
         Brain.refreshContextAsync();
         brain.earlySpeaker = spoken -> {
@@ -2969,8 +3272,7 @@ class ProtonFrame extends JFrame {
                     SwingUtilities.invokeLater(() -> {
                         if (gen != queryGen || done.get()) return;
                         s.speaking = true;
-                        s.transcript = "\u201C" + spoken + "\u201D";
-                        s.transcriptTtl = 6.5f;
+                        showCaption(spoken, 6.5f, true);
                     });
                 });
             } finally {
@@ -2991,8 +3293,7 @@ class ProtonFrame extends JFrame {
                 if (toSay == null || toSay.trim().isEmpty()) {
                     SwingUtilities.invokeLater(() -> {
                         if (gen != queryGen) return;
-                        s.transcript = "\u201C" + r + "\u201D";
-                        s.transcriptTtl = 6.5f;
+                        showCaption(r, 7.0f, true);
                         setThinking(false);
                     });
                 } else {
@@ -3003,8 +3304,7 @@ class ProtonFrame extends JFrame {
                             SwingUtilities.invokeLater(() -> {
                                 if (gen != queryGen) return;
                                 if (!speechDone.get()) s.speaking = true;
-                                s.transcript = "\u201C" + r + "\u201D";
-                                s.transcriptTtl = 6.5f;
+                                showCaption(r, 7.0f, true);
                                 setThinking(false);
                             });
                         });
@@ -3037,8 +3337,7 @@ class ProtonFrame extends JFrame {
                 final String m = String.valueOf(ex.getMessage());
                 SwingUtilities.invokeLater(() -> {
                     if (gen != queryGen) return;
-                    s.transcript = "\u201C error: " + m + " \u201D";
-                    s.transcriptTtl = 6f;
+                    showCaption("Error: " + m, 6.5f, true);
                     setThinking(false);
                 });
                 // Re-arm even after errors so the Voice Mode loop never dies.
@@ -3117,6 +3416,7 @@ final class UpdateKit {
 
     static volatile int state = IDLE;
     static volatile String message = "Check GitHub for a newer version of PROTON.";
+    static volatile String errorDetail = "";
     static volatile boolean auto = Prefs.getBool("update.auto", true);
     private static volatile String latestSha = "";
     private static volatile Runnable repaintHook;
@@ -3212,14 +3512,31 @@ final class UpdateKit {
     }
 
     /** Downloads main.java from the latest commit, verifies it compiles, then swaps it in. */
+    private static File stageDir(File appDir) throws IOException {
+        String home = System.getProperty("user.home", "");
+        File pref = (!home.isEmpty())
+                ? new File(new File(home, ".proton"), "update_stage")
+                : new File(appDir, ".proton_update_tmp");
+        try {
+            deleteTree(pref);
+            Files.createDirectories(pref.toPath());
+            return pref;
+        } catch (IOException ex) {
+            File fallback = new File(appDir, ".proton_update_tmp");
+            deleteTree(fallback);
+            Files.createDirectories(fallback.toPath());
+            return fallback;
+        }
+    }
+
     private static void installBlocking(boolean restartWhenDone) throws Exception {
         String sha = latestSha;
         if (sha.isEmpty()) { set(UP_TO_DATE, "Up to date."); return; }
-        File tmp = Files.createTempDirectory("proton-update").toFile();
+        File appDir = appDir();
+        File tmp = stageDir(appDir);
         try {
             set(INSTALLING, "Downloading update\u2026");
             File src = fetchRemoteSource(tmp);
-            File appDir = appDir();
             File classesTarget = classesDir(appDir);
             File target = new File(appDir, "main.java");
             File backup = new File(appDir, "main.java.bak");
@@ -3320,7 +3637,8 @@ final class UpdateKit {
         File zip = new File(tmp, "proton.zip");
         httpDownload(ZIP_URL, zip);
         File outDir = new File(tmp, "source");
-        outDir.mkdirs();
+        Files.createDirectories(outDir.toPath());
+        String canonicalBase = outDir.getCanonicalPath() + File.separator;
         File out = new File(outDir, "main.java");
         String best = null;
         boolean found = false;
@@ -3330,9 +3648,15 @@ final class UpdateKit {
             while ((e = zin.getNextEntry()) != null) {
                 if (e.isDirectory()) continue;
                 String name = e.getName().replace('\\', '/');
+                if (name.contains("..")) continue;
+                File candidate = new File(outDir, name);
+                if (!candidate.getCanonicalPath().startsWith(canonicalBase)) {
+                    throw new IOException("Blocked unsafe ZIP entry: " + name);
+                }
                 if (!name.endsWith("main.java")) continue;
                 if (found && best != null
                         && name.split("/").length > best.split("/").length) continue;
+                Files.createDirectories(out.toPath().getParent());
                 try (OutputStream o = new FileOutputStream(out)) {
                     byte[] b = new byte[16384];
                     int n;
@@ -3437,7 +3761,21 @@ final class UpdateKit {
     }
 
     private static void copyFile(File from, File to) throws IOException {
-        Files.copy(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        if (to.getParentFile() != null) Files.createDirectories(to.getParentFile().toPath());
+        IOException last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                Files.copy(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                return;
+            } catch (IOException ex) {
+                last = ex;
+                try { Thread.sleep(150); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        throw last;
     }
 
     private static void copyTree(File from, File to) throws IOException {
@@ -3483,6 +3821,7 @@ final class UpdateKit {
     private static void set(int st, String msg) {
         state = st;
         message = msg == null ? "" : msg;
+        if (st != FAILED) errorDetail = "";
         fire();
     }
 
@@ -3494,10 +3833,19 @@ final class UpdateKit {
     }
 
     private static void fail(Throwable t) {
-        String m = t == null ? "" : String.valueOf(t.getMessage());
-        if (m == null || m.trim().isEmpty() || "null".equals(m))
-            m = "Couldn't check GitHub for updates.";
-        set(FAILED, m);
+        if (t != null) t.printStackTrace(System.err);
+        String cls = t == null ? "UpdateError" : t.getClass().getSimpleName();
+        if (cls == null || cls.isEmpty()) cls = "UpdateError";
+        String raw = t == null ? "" : String.valueOf(t.getMessage());
+        if (raw == null || raw.trim().isEmpty() || "null".equals(raw)) {
+            raw = "Couldn't check GitHub for updates.";
+        }
+        String singleLine = raw.replace('\r', ' ').replace('\n', ' ').trim();
+        String shortReason = singleLine.length() > 96
+                ? singleLine.substring(0, 93) + "..."
+                : singleLine;
+        errorDetail = cls + ": " + singleLine;
+        set(FAILED, cls + ": " + shortReason);
     }
 
     /** Background auto-update watcher; does nothing while the slider is off. */
@@ -4265,7 +4613,7 @@ final class WarmWinTts {
 @SuppressWarnings("serial")
 class SettingsPanel extends JComponent {
     private static final int PANEL_W = 396;
-    private static final int CONTENT_H = 568;
+    private static final int CONTENT_H = 564;
 
     private final Runnable onClose;
     private final java.util.function.Consumer<Boolean> onWake;
@@ -4287,9 +4635,12 @@ class SettingsPanel extends JComponent {
     private final Rectangle closeR = new Rectangle();
     private final Rectangle keysR = new Rectangle();
     private final Rectangle updateR = new Rectangle();
+    private final Rectangle updateCardR = new Rectangle();
     private final Rectangle autoR = new Rectangle();
     private final Rectangle autoRowR = new Rectangle();
     private final Rectangle[] segR = {new Rectangle(), new Rectangle(), new Rectangle()};
+    final JComboBox<Theme.AccentPreset> themeCombo;
+    private boolean syncingTheme = false;
 
     SettingsPanel(boolean wakeOn, java.util.function.Consumer<Boolean> onWake, Runnable onClose,
                   int noiseLevel, java.util.function.Consumer<Integer> onNoise,
@@ -4303,9 +4654,21 @@ class SettingsPanel extends JComponent {
         this.wakeAnim = wakeOn ? 1f : 0f;
         this.autoAnim = UpdateKit.auto ? 1f : 0f;
         setOpaque(false);
+        setLayout(null);
         setPreferredSize(new Dimension(PANEL_W, CONTENT_H));
         setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
         UpdateKit.setRepaintHook(this::repaint);
+
+        themeCombo = createThemeCombo();
+        themeCombo.setSelectedItem(Theme.currentPreset);
+        themeCombo.addActionListener(e -> {
+            if (syncingTheme) return;
+            Object sel = themeCombo.getSelectedItem();
+            if (sel instanceof Theme.AccentPreset) {
+                Theme.applyPreset((Theme.AccentPreset) sel, true);
+            }
+        });
+        add(themeCombo);
 
         toggleTimer = new javax.swing.Timer(16, e -> {
             float wt = SettingsPanel.this.wakeOn ? 1f : 0f;
@@ -4378,15 +4741,174 @@ class SettingsPanel extends JComponent {
                     hoverWake = hw; hoverAuto = ha; hoverSeg = hs;
                     repaint();
                 }
+                String tip = null;
+                if (p.y >= 58 && updateCardR.contains(p)) {
+                    String errDet = UpdateKit.errorDetail;
+                    if (errDet != null && !errDet.isEmpty()) tip = errDet;
+                }
+                setToolTipText(tip);
             }
         });
 
         addMouseWheelListener(e -> {
             int maxScroll = Math.max(0, CONTENT_H - getHeight());
-            if (maxScroll <= 0) { scrollY = 0; return; }
+            if (maxScroll <= 0) { scrollY = 0; syncThemeComboBounds(); return; }
             scrollY = Math.max(0, Math.min(maxScroll, scrollY + e.getUnitsToScroll() * 14));
+            syncThemeComboBounds();
             repaint();
         });
+    }
+
+    private JComboBox<Theme.AccentPreset> createThemeCombo() {
+        JComboBox<Theme.AccentPreset> cb = new JComboBox<>(Theme.PRESETS);
+        cb.setOpaque(false);
+        cb.setFocusable(false);
+        cb.setMaximumRowCount(Theme.PRESETS.length);
+        cb.setFont(Fnt.get(Font.BOLD, 11.5f));
+        cb.setForeground(Theme.TEXT);
+        cb.setBackground(Theme.ELEVATED);
+        cb.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        cb.setBorder(BorderFactory.createEmptyBorder(2, 6, 2, 4));
+        cb.setRenderer(new ListCellRenderer<Theme.AccentPreset>() {
+            private Theme.AccentPreset curPreset = Theme.currentPreset;
+            private final Icon swatch = new Icon() {
+                @Override public int getIconWidth() { return 14; }
+                @Override public int getIconHeight() { return 14; }
+                @Override public void paintIcon(Component c, Graphics g, int x, int y) {
+                    Graphics2D g2 = UiKit.aa(g);
+                    Color dot = curPreset != null ? curPreset.accent : Theme.ACCENT;
+                    g2.setColor(dot);
+                    g2.fill(new Ellipse2D.Double(x + 2, y + 2, 10, 10));
+                    g2.setColor(new Color(255, 255, 255, 65));
+                    g2.setStroke(new BasicStroke(1f));
+                    g2.draw(new Ellipse2D.Double(x + 2, y + 2, 10, 10));
+                    g2.dispose();
+                }
+            };
+            private final JLabel lbl = new JLabel();
+            {
+                lbl.setIcon(swatch);
+                lbl.setIconTextGap(8);
+                lbl.setFont(Fnt.get(Font.BOLD, 11.5f));
+                lbl.setBorder(new EmptyBorder(5, 8, 5, 8));
+            }
+            @Override
+            public Component getListCellRendererComponent(JList<? extends Theme.AccentPreset> list,
+                    Theme.AccentPreset value, int index, boolean isSelected, boolean cellHasFocus) {
+                curPreset = value != null ? value : Theme.currentPreset;
+                lbl.setText(curPreset != null ? curPreset.name : "Sapphire Blue");
+                if (index < 0) {
+                    lbl.setOpaque(false);
+                    lbl.setForeground(Theme.TEXT);
+                    lbl.setBorder(new EmptyBorder(0, 4, 0, 2));
+                } else {
+                    lbl.setOpaque(true);
+                    lbl.setBackground(isSelected ? Theme.ELEVATED : Theme.SURFACE);
+                    lbl.setForeground(isSelected ? Theme.TEXT : Theme.TEXT2);
+                    lbl.setBorder(new EmptyBorder(6, 10, 6, 10));
+                }
+                return lbl;
+            }
+        });
+        cb.setUI(new javax.swing.plaf.basic.BasicComboBoxUI() {
+            @Override
+            protected JButton createArrowButton() {
+                JButton b = new JButton() {
+                    @Override protected void paintComponent(Graphics g) {
+                        Graphics2D g2 = UiKit.aa(g);
+                        int w = getWidth(), h = getHeight();
+                        double cx = w / 2.0, cy = h / 2.0 + 0.5;
+                        Path2D.Double p = new Path2D.Double();
+                        p.moveTo(cx - 4, cy - 2);
+                        p.lineTo(cx, cy + 2.5);
+                        p.lineTo(cx + 4, cy - 2);
+                        g2.setColor(Theme.TEXT2);
+                        g2.setStroke(new BasicStroke(1.6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                        g2.draw(p);
+                        g2.dispose();
+                    }
+                };
+                b.setOpaque(false);
+                b.setContentAreaFilled(false);
+                b.setBorderPainted(false);
+                b.setFocusPainted(false);
+                b.setPreferredSize(new Dimension(22, 24));
+                return b;
+            }
+            @Override
+            protected javax.swing.plaf.basic.ComboPopup createPopup() {
+                javax.swing.plaf.basic.BasicComboPopup pop = new javax.swing.plaf.basic.BasicComboPopup(comboBox) {
+                    @Override protected void configurePopup() {
+                        super.configurePopup();
+                        setBorder(BorderFactory.createLineBorder(Theme.BORDER, 1));
+                        setBackground(Theme.SURFACE);
+                    }
+                    @Override protected void configureList() {
+                        super.configureList();
+                        list.setBackground(Theme.SURFACE);
+                        list.setForeground(Theme.TEXT);
+                        list.setSelectionBackground(Theme.ELEVATED);
+                        list.setSelectionForeground(Theme.TEXT);
+                    }
+                };
+                return pop;
+            }
+            @Override
+            public void paintCurrentValueBackground(Graphics g, Rectangle bounds, boolean hasFocus) {}
+            @Override
+            public void paint(Graphics g, JComponent c) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = c.getWidth(), h = c.getHeight();
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 8f, 8f);
+                g2.setColor(Theme.ELEVATED);
+                g2.fill(rr);
+                g2.setColor(comboBox.isPopupVisible() ? Theme.BORDER_FOCUS : Theme.BORDER);
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(rr);
+                g2.dispose();
+                super.paint(g, c);
+            }
+        });
+        return cb;
+    }
+
+    private void syncThemeComboBounds() {
+        if (themeCombo == null) return;
+        int w = getWidth() > 0 ? getWidth() : PANEL_W;
+        int h = getHeight() > 0 ? getHeight() : CONTENT_H;
+        int cardX = 20, cardW = w - 40;
+        int c2y = 56 + 162 + 8 - scrollY;
+        int cbW = 176, cbH = 30;
+        int cbX = cardX + cardW - 14 - cbW;
+        int cbY = c2y + 24;
+        boolean vis = cbY >= 56 && (cbY + cbH) <= h - 4;
+        if (themeCombo.isVisible() != vis) themeCombo.setVisible(vis);
+        if (vis) {
+            Rectangle cur = themeCombo.getBounds();
+            if (cur.x != cbX || cur.y != cbY || cur.width != cbW || cur.height != cbH) {
+                themeCombo.setBounds(cbX, cbY, cbW, cbH);
+            }
+        }
+    }
+
+    @Override
+    public void doLayout() {
+        syncThemeComboBounds();
+    }
+
+    void refreshThemeColors() {
+        if (themeCombo != null) {
+            syncingTheme = true;
+            try {
+                if (themeCombo.getSelectedItem() != Theme.currentPreset) {
+                    themeCombo.setSelectedItem(Theme.currentPreset);
+                }
+            } finally {
+                syncingTheme = false;
+            }
+            themeCombo.repaint();
+        }
+        repaint();
     }
 
     void setWake(boolean on) { wakeOn = on; wakeAnim = on ? 1f : 0f; repaint(); }
@@ -4419,10 +4941,10 @@ class SettingsPanel extends JComponent {
     }
 
     private static void drawSubCard(Graphics2D g2, int x, int y, int w, int h) {
-        RoundRectangle2D card = new RoundRectangle2D.Float(x + 0.5f, y + 0.5f, w - 1f, h - 1f, 14f, 14f);
-        g2.setColor(new Color(255, 255, 255, 8));
+        RoundRectangle2D card = new RoundRectangle2D.Float(x + 0.5f, y + 0.5f, w - 1f, h - 1f, 12f, 12f);
+        g2.setColor(Theme.ELEVATED);
         g2.fill(card);
-        g2.setColor(new Color(255, 255, 255, 18));
+        g2.setColor(Theme.BORDER);
         g2.setStroke(new BasicStroke(1f));
         g2.draw(card);
     }
@@ -4430,17 +4952,10 @@ class SettingsPanel extends JComponent {
     private static void drawPillToggle(Graphics2D g2, int x, int y, float anim, boolean hover) {
         int tw = 44, th = 24;
         RoundRectangle2D track = new RoundRectangle2D.Float(x, y, tw, th, th, th);
-        if (anim > 0.05f) {
-            Color offCol = new Color(0x26283B);
-            Color c1 = Theme.mix(offCol, new Color(0x38BDF8), anim);
-            Color c2 = Theme.mix(offCol, new Color(0x8B5CF6), anim);
-            g2.setPaint(new LinearGradientPaint(new Point2D.Float(x, y), new Point2D.Float(x + tw, y),
-                    new float[]{0f, 1f}, new Color[]{c1, c2}));
-        } else {
-            g2.setColor(new Color(0x26283B));
-        }
+        Color trackCol = Theme.mix(Theme.BORDER, Theme.CTA_START, anim);
+        g2.setColor(trackCol);
         g2.fill(track);
-        g2.setColor(new Color(255, 255, 255, hover ? 64 : (anim > 0.5f ? 44 : 24)));
+        g2.setColor(hover ? Theme.ACCENT : new Color(255, 255, 255, anim > 0.5f ? 48 : 22));
         g2.setStroke(new BasicStroke(1f));
         g2.draw(track);
         float kd = th - 6f;
@@ -4461,9 +4976,9 @@ class SettingsPanel extends JComponent {
             g2.fill(chip);
             g2.setColor(Theme.alpha(accent, 0.42));
         } else {
-            g2.setColor(new Color(255, 255, 255, 10));
+            g2.setColor(Theme.SURFACE);
             g2.fill(chip);
-            g2.setColor(new Color(255, 255, 255, 26));
+            g2.setColor(Theme.BORDER);
         }
         g2.setStroke(new BasicStroke(1f));
         g2.draw(chip);
@@ -4473,28 +4988,22 @@ class SettingsPanel extends JComponent {
             g2.fill(new Ellipse2D.Double(x + 7, y + 6.5, 5, 5));
             tx += 8;
         }
-        g2.setColor(active ? Theme.mix(accent, Color.WHITE, 0.35f) : Theme.TEXT3);
+        g2.setColor(active ? Theme.mix(accent, Theme.TEXT, 0.35f) : Theme.TEXT3);
         g2.drawString(label, tx, y + (ch + fm.getAscent() - fm.getDescent()) / 2);
         return cw;
     }
 
     protected void paintComponent(Graphics g) {
-        Graphics2D g2 = (Graphics2D) g.create();
-        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-        g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        Graphics2D g2 = UiKit.aa(g);
 
         int w = getWidth(), h = getHeight();
         int maxScroll = Math.max(0, CONTENT_H - h);
         if (scrollY > maxScroll) scrollY = maxScroll;
 
-        RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1, h - 1, 20, 20);
-        g2.setColor(new Color(9, 8, 18, 242));
+        RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1, h - 1, 18, 18);
+        g2.setColor(Theme.SURFACE);
         g2.fill(rr);
-        g2.setPaint(new GradientPaint(0, 0, new Color(255, 255, 255, 14),
-                0, 90, new Color(255, 255, 255, 0)));
-        g2.fill(rr);
-        g2.setColor(new Color(255, 255, 255, 28));
+        g2.setColor(Theme.BORDER);
         g2.setStroke(new BasicStroke(1f));
         g2.draw(rr);
 
@@ -4505,177 +5014,188 @@ class SettingsPanel extends JComponent {
         g2.drawString("Settings", 50, 33);
         FontMetrics sfm = g2.getFontMetrics();
         int tagX = 50 + sfm.stringWidth("Settings") + 8;
-        g2.setFont(Fnt.get(Font.BOLD, 9.5f));
+        g2.setFont(Fnt.get(Font.BOLD, 10.5f));
         g2.setColor(Theme.TEXT3);
         g2.drawString(main.APP_NAME, tagX, 32);
 
         closeR.setBounds(w - 20 - 28, 14, 28, 28);
         if (hoverClose) {
-            g2.setColor(new Color(255, 255, 255, 16));
+            g2.setColor(Theme.ELEVATED);
             g2.fill(new Ellipse2D.Double(closeR.x, closeR.y, closeR.width, closeR.height));
         }
-        g2.setColor(hoverClose ? Theme.TEXT : new Color(0xA3A5BA));
-        g2.setStroke(new BasicStroke(1.4f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
-        int cx = closeR.x + 14, cy = closeR.y + 14;
-        g2.draw(new Line2D.Double(cx - 4, cy - 4, cx + 4, cy + 4));
-        g2.draw(new Line2D.Double(cx + 4, cy - 4, cx - 4, cy + 4));
+        UiKit.paintCloseX(g2, closeR.x + 14f, closeR.y + 14f, 4.2f,
+                hoverClose ? Theme.TEXT : Theme.TEXT2, 1.5f);
 
-        // ---- Scrollable Glass Sub-Cards Area ----
+        // ---- Scrollable Sub-Cards Area ----
+        syncThemeComboBounds();
         Shape prevClip = g2.getClip();
-        g2.setClip(new RoundRectangle2D.Float(1, 56, w - 2, h - 57, 18, 18));
+        g2.setClip(new RoundRectangle2D.Float(1, 56, w - 2, h - 57, 16, 16));
         int yOff = -scrollY;
         int cardX = 20, cardW = w - 40;
 
         // ---- Card 1: VOICE & AUDIO ----
-        int c1y = 60 + yOff, c1h = 186;
+        int c1y = 56 + yOff, c1h = 162;
         drawSubCard(g2, cardX, c1y, cardW, c1h);
         g2.setFont(Fnt.get(Font.BOLD, 9.5f));
-        g2.setColor(new Color(0x7B819E));
-        g2.drawString("VOICE & AUDIO", cardX + 16, c1y + 21);
+        g2.setColor(Theme.TEXT3);
+        g2.drawString("VOICE & AUDIO", cardX + 16, c1y + 18);
 
-        wakeRowR.setBounds(cardX + 8, c1y + 28, cardW - 16, 56);
+        wakeRowR.setBounds(cardX + 8, c1y + 23, cardW - 16, 46);
         g2.setFont(Fnt.get(Font.BOLD, 12.5f));
         g2.setColor(Theme.TEXT);
-        g2.drawString("Wake PROTON", cardX + 16, c1y + 46);
+        g2.drawString("Wake PROTON", cardX + 16, c1y + 38);
         int wTitleEnd = cardX + 16 + g2.getFontMetrics().stringWidth("Wake PROTON") + 8;
-        drawStatusChip(g2, wTitleEnd, c1y + 32,
-                wakeOn ? "Listening" : "Off", wakeOn, new Color(0x34D399));
+        drawStatusChip(g2, wTitleEnd, c1y + 24,
+                wakeOn ? "Listening" : "Off", wakeOn, Theme.ACCENT);
 
         g2.setFont(Fnt.get(Font.PLAIN, 10.5f));
         g2.setColor(Theme.TEXT2);
-        g2.drawString("Say \u201CHey Proton\u201D \u2014 listens from tray", cardX + 16, c1y + 66);
+        g2.drawString("Say \u201CHey Proton\u201D \u2014 listens from tray", cardX + 16, c1y + 56);
 
-        int tx = cardX + cardW - 16 - 44, ty = c1y + 39;
+        int tx = cardX + cardW - 16 - 44, ty = c1y + 30;
         toggleR.setBounds(tx, ty, 44, 24);
         drawPillToggle(g2, tx, ty, wakeAnim, hoverWake);
 
-        // Internal divider
-        g2.setColor(new Color(255, 255, 255, 14));
-        g2.drawLine(cardX + 16, c1y + 84, cardX + cardW - 16, c1y + 84);
+        g2.setColor(Theme.BORDER);
+        g2.drawLine(cardX + 16, c1y + 72, cardX + cardW - 16, c1y + 72);
 
         g2.setFont(Fnt.get(Font.BOLD, 12.5f));
         g2.setColor(Theme.TEXT);
-        g2.drawString("Noise cancellation", cardX + 16, c1y + 108);
+        g2.drawString("Noise cancellation", cardX + 16, c1y + 92);
         g2.setFont(Fnt.get(Font.PLAIN, 10.5f));
         g2.setColor(Theme.TEXT2);
-        g2.drawString("Filters fans, hum & background noise", cardX + 16, c1y + 126);
+        g2.drawString("Filters fans, hum & background noise", cardX + 16, c1y + 109);
 
         String[] names = {"Off", "Normal", "Strong"};
-        int bx = cardX + 16, by = c1y + 140, bw = cardW - 32, bh = 30, sw = bw / 3;
-        g2.setColor(new Color(255, 255, 255, 10));
-        g2.fill(new RoundRectangle2D.Float(bx, by, bw, bh, bh, bh));
-        g2.setColor(new Color(255, 255, 255, 20));
-        g2.draw(new RoundRectangle2D.Float(bx, by, bw, bh, bh, bh));
+        int bx = cardX + 16, by = c1y + 121, bw = cardW - 32, bh = 29, sw = bw / 3;
+        g2.setColor(Theme.SURFACE);
+        g2.fill(new RoundRectangle2D.Float(bx, by, bw, bh, 8, 8));
+        g2.setColor(Theme.BORDER);
+        g2.draw(new RoundRectangle2D.Float(bx, by, bw, bh, 8, 8));
         for (int i = 0; i < 3; i++) {
             segR[i].setBounds(bx + i * sw, by, i == 2 ? bw - 2 * sw : sw, bh);
             Rectangle r = segR[i];
             if (i == noiseLevel) {
-                RoundRectangle2D pill = new RoundRectangle2D.Float(r.x + 3, r.y + 3, r.width - 6, r.height - 6, bh, bh);
-                if (i == 0) {
-                    g2.setColor(new Color(0x474B66));
-                } else {
-                    g2.setPaint(new LinearGradientPaint(
-                            new Point2D.Float(r.x, r.y), new Point2D.Float(r.x + r.width, r.y),
-                            new float[]{0f, 0.5f, 1f},
-                            new Color[]{new Color(0x3B82F6), new Color(0xA855F7), new Color(0xEC4899)}));
-                }
+                RoundRectangle2D pill = new RoundRectangle2D.Float(r.x + 3, r.y + 3, r.width - 6, r.height - 6, 6, 6);
+                g2.setPaint(new LinearGradientPaint(r.x, r.y, r.x + r.width, r.y + r.height,
+                        new float[]{0f, 1f}, new Color[]{Theme.CTA_START, Theme.CTA_END}));
                 g2.fill(pill);
             } else if (i == hoverSeg) {
-                RoundRectangle2D pill = new RoundRectangle2D.Float(r.x + 3, r.y + 3, r.width - 6, r.height - 6, bh, bh);
-                g2.setColor(new Color(255, 255, 255, 12));
+                RoundRectangle2D pill = new RoundRectangle2D.Float(r.x + 3, r.y + 3, r.width - 6, r.height - 6, 6, 6);
+                g2.setColor(Theme.ELEVATED);
                 g2.fill(pill);
             }
             g2.setFont(Fnt.get(Font.BOLD, 11.5f));
-            g2.setColor(i == noiseLevel ? Color.WHITE : (i == hoverSeg ? Theme.TEXT : Theme.TEXT2));
+            g2.setColor(i == noiseLevel ? Theme.CTA_TEXT : (i == hoverSeg ? Theme.TEXT : Theme.TEXT2));
             FontMetrics fm = g2.getFontMetrics();
             g2.drawString(names[i], r.x + (r.width - fm.stringWidth(names[i])) / 2,
                     r.y + (r.height + fm.getAscent() - fm.getDescent()) / 2);
         }
 
-        // ---- Card 2: AI PROVIDERS (BYOK) ----
-        int c2y = c1y + c1h + 12, c2h = 80;
+        // ---- Card 2: APPEARANCE ----
+        int c2y = c1y + c1h + 8, c2h = 66;
         drawSubCard(g2, cardX, c2y, cardW, c2h);
         g2.setFont(Fnt.get(Font.BOLD, 9.5f));
-        g2.setColor(new Color(0x7B819E));
-        g2.drawString("AI PROVIDERS (BYOK)", cardX + 16, c2y + 21);
+        g2.setColor(Theme.TEXT3);
+        g2.drawString("APPEARANCE", cardX + 16, c2y + 18);
 
         g2.setFont(Fnt.get(Font.BOLD, 12.5f));
         g2.setColor(Theme.TEXT);
-        g2.drawString("API keys", cardX + 16, c2y + 42);
+        g2.drawString("Theme color", cardX + 16, c2y + 38);
+        g2.setFont(Fnt.get(Font.PLAIN, 10.5f));
+        g2.setColor(Theme.TEXT2);
+        g2.drawString("Orb & accent palette", cardX + 16, c2y + 54);
+
+        // ---- Card 3: AI PROVIDERS (BYOK) ----
+        int c3y = c2y + c2h + 8, c3h = 72;
+        drawSubCard(g2, cardX, c3y, cardW, c3h);
+        g2.setFont(Fnt.get(Font.BOLD, 9.5f));
+        g2.setColor(Theme.TEXT3);
+        g2.drawString("AI PROVIDERS (BYOK)", cardX + 16, c3y + 18);
+
+        g2.setFont(Fnt.get(Font.BOLD, 12.5f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("API keys", cardX + 16, c3y + 38);
 
         int chipX = cardX + 16;
-        int chipY = c2y + 51;
+        int chipY = c3y + 46;
         boolean hasG = !main.googleKey.isEmpty();
         boolean hasO = !main.openrouterKey.isEmpty();
         if (hasG) {
-            chipX += drawStatusChip(g2, chipX, chipY, "Google", true, new Color(0x34D399)) + 6;
+            chipX += drawStatusChip(g2, chipX, chipY, "Google", true, Theme.OK) + 6;
         }
         if (hasO) {
-            drawStatusChip(g2, chipX, chipY, "OpenRouter", true, new Color(0x38BDF8));
+            drawStatusChip(g2, chipX, chipY, "OpenRouter", true, Theme.OK);
         }
         if (!hasG && !hasO) {
             drawStatusChip(g2, chipX, chipY, "No keys set", false, Theme.TEXT3);
         }
 
-        int pw = 76, ph = 26, px = cardX + cardW - 16 - pw, py = c2y + 34;
-        keysR.setBounds(px - 6, c2y + 24, pw + 12, 46);
+        int pw = 76, ph = 26, px = cardX + cardW - 16 - pw, py = c3y + 30;
+        keysR.setBounds(px - 6, c3y + 21, pw + 12, 44);
         RoundRectangle2D chBtn = new RoundRectangle2D.Float(px, py, pw, ph, ph, ph);
-        g2.setColor(new Color(255, 255, 255, hoverChange ? 30 : 18));
+        g2.setColor(hoverChange ? Theme.BORDER : Theme.SURFACE);
         g2.fill(chBtn);
-        g2.setColor(hoverChange ? Theme.alpha(new Color(0x38BDF8), 0.55) : new Color(255, 255, 255, 36));
+        g2.setColor(hoverChange ? Theme.BORDER_HOVER : Theme.BORDER);
         g2.setStroke(new BasicStroke(1f));
         g2.draw(chBtn);
         g2.setFont(Fnt.get(Font.BOLD, 11f));
-        g2.setColor(Theme.TEXT);
+        g2.setColor(Theme.BTN_SEC_TEXT);
         FontMetrics fm2 = g2.getFontMetrics();
         g2.drawString("Change", px + (pw - fm2.stringWidth("Change")) / 2,
                 py + (ph + fm2.getAscent() - fm2.getDescent()) / 2);
 
-        // ---- Card 3: SYSTEM & UPDATES ----
-        int c3y = c2y + c2h + 12, c3h = 172;
-        drawSubCard(g2, cardX, c3y, cardW, c3h);
-        g2.setFont(Fnt.get(Font.BOLD, 9.5f));
-        g2.setColor(new Color(0x7B819E));
-        g2.drawString("SYSTEM & UPDATES", cardX + 16, c3y + 21);
+        // ---- Card 4: SYSTEM & UPDATES ----
+        int c4y = c3y + c3h + 8, c4h = 154;
+        updateCardR.setBounds(cardX, c4y, cardW, 98);
+        drawSubCard(g2, cardX, c4y, cardW, c4h);
+        g2.setFont(Fnt.get(Font.BOLD, 10f));
+        g2.setColor(Theme.TEXT3);
+        g2.drawString("SYSTEM & UPDATES", cardX + 16, c4y + 19);
 
         String repo = UpdateKit.OWNER + "/" + UpdateKit.REPO;
-        g2.setFont(Fnt.get(Font.PLAIN, 9.5f));
-        g2.setColor(Theme.TEXT3);
+        g2.setFont(Fnt.get(Font.PLAIN, 10.5f));
+        g2.setColor(Theme.ACCENT);
         FontMetrics rf = g2.getFontMetrics();
-        g2.drawString(repo, cardX + cardW - 16 - rf.stringWidth(repo), c3y + 21);
+        g2.drawString(repo, cardX + cardW - 16 - rf.stringWidth(repo), c4y + 19);
 
         g2.setFont(Fnt.get(Font.BOLD, 12.5f));
         g2.setColor(Theme.TEXT);
-        g2.drawString("Updates", cardX + 16, c3y + 45);
+        g2.drawString("Updates", cardX + 16, c4y + 41);
 
         int ubw = 114, ubh = 28;
-        int ubx = cardX + cardW - 16 - ubw, uby = c3y + 34;
+        int ubx = cardX + cardW - 16 - ubw, uby = c4y + 30;
         updateR.setBounds(ubx, uby, ubw, ubh);
         boolean busy = UpdateKit.isBusy();
         RoundRectangle2D updateBtn = new RoundRectangle2D.Float(ubx, uby, ubw, ubh, ubh, ubh);
         if (busy) {
-            g2.setColor(new Color(0x3A3550));
+            g2.setColor(Theme.SURFACE);
             g2.fill(updateBtn);
+            g2.setColor(Theme.BORDER);
+            g2.setStroke(new BasicStroke(1f));
+            g2.draw(updateBtn);
         } else {
-            g2.setPaint(new LinearGradientPaint(
-                    new Point2D.Float(ubx, uby), new Point2D.Float(ubx + ubw, uby),
-                    new float[]{0f, 0.5f, 1f},
-                    new Color[]{new Color(0x38BDF8), new Color(0x8B5CF6), new Color(0xEC4899)}));
+            Color c1 = hoverUpdate ? Theme.ACCENT_BLUE : Theme.CTA_START;
+            Color c2 = hoverUpdate ? Theme.ACCENT_INDIGO : Theme.CTA_END;
+            g2.setPaint(new LinearGradientPaint(ubx, uby, ubx + ubw, uby + ubh,
+                    new float[]{0f, 1f}, new Color[]{c1, c2}));
             g2.fill(updateBtn);
+            if (hoverUpdate) {
+                g2.setColor(Theme.alpha(Theme.ACTIVE_TINT, 0.45));
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(updateBtn);
+            }
         }
-        g2.setColor(new Color(255, 255, 255, busy ? 30 : (hoverUpdate ? 120 : 58)));
-        g2.setStroke(new BasicStroke(1f));
-        g2.draw(updateBtn);
         String updateLabel = UpdateKit.state == UpdateKit.IDLE ? "Check Updates" : UpdateKit.buttonLabel();
-        g2.setFont(Fnt.get(Font.BOLD, 10.5f));
-        g2.setColor(busy ? new Color(0xC3C5D6) : Color.WHITE);
+        g2.setFont(Fnt.get(Font.BOLD, 11f));
+        g2.setColor(busy ? Theme.TEXT2 : Theme.CTA_TEXT);
         FontMetrics uf = g2.getFontMetrics();
         g2.drawString(updateLabel, ubx + (ubw - uf.stringWidth(updateLabel)) / 2,
                 uby + (ubh + uf.getAscent() - uf.getDescent()) / 2);
 
         g2.setFont(Fnt.get(Font.PLAIN, 10.5f));
         g2.setColor(Theme.TEXT2);
-        g2.drawString("Version: " + main.APP_VERSION, cardX + 16, c3y + 64);
+        g2.drawString("Version: " + main.APP_VERSION, cardX + 16, c4y + 58);
 
         String stText = UpdateKit.state == UpdateKit.IDLE
                 ? ("Ready \u00B7 " + UpdateKit.BRANCH)
@@ -4684,34 +5204,32 @@ class SettingsPanel extends JComponent {
         g2.setFont(Fnt.get(Font.PLAIN, 10f));
         g2.setColor(stColor);
         String[] lines = wrap(g2, stText, cardW - 32 - ubw - 10, 2);
-        int ly = c3y + 80;
+        int ly = c4y + 73;
         for (String line : lines) {
             g2.drawString(line, cardX + 16, ly);
-            ly += 13;
+            ly += 12;
         }
 
-        // Internal divider
-        g2.setColor(new Color(255, 255, 255, 14));
-        g2.drawLine(cardX + 16, c3y + 106, cardX + cardW - 16, c3y + 106);
+        g2.setColor(Theme.BORDER);
+        g2.drawLine(cardX + 16, c4y + 98, cardX + cardW - 16, c4y + 98);
 
-        autoRowR.setBounds(cardX + 8, c3y + 110, cardW - 16, 54);
+        autoRowR.setBounds(cardX + 8, c4y + 102, cardW - 16, 48);
         g2.setFont(Fnt.get(Font.BOLD, 12.5f));
         g2.setColor(Theme.TEXT);
-        g2.drawString("Auto update", cardX + 16, c3y + 131);
+        g2.drawString("Auto update", cardX + 16, c4y + 122);
         g2.setFont(Fnt.get(Font.PLAIN, 10.5f));
         g2.setColor(Theme.TEXT2);
-        g2.drawString("Checks GitHub every 10 minutes", cardX + 16, c3y + 150);
+        g2.drawString("Checks GitHub every 10 minutes", cardX + 16, c4y + 139);
 
-        int atx = cardX + cardW - 16 - 44, aty = c3y + 124;
+        int atx = cardX + cardW - 16 - 44, aty = c4y + 114;
         autoR.setBounds(atx, aty, 44, 24);
         drawPillToggle(g2, atx, aty, autoAnim, hoverAuto);
 
-        // ---- Centered Bottom Brand Footer ----
         String footer = main.APP_NAME + " " + main.APP_VERSION + " \u00B7 " + main.APP_COPYRIGHT_SHORT;
         g2.setFont(Fnt.get(Font.PLAIN, 11f));
-        g2.setColor(new Color(148, 163, 184, 150));
+        g2.setColor(Theme.TEXT3);
         FontMetrics bfm = g2.getFontMetrics();
-        g2.drawString(footer, (w - bfm.stringWidth(footer)) / 2, c3y + c3h + 24);
+        g2.drawString(footer, (w - bfm.stringWidth(footer)) / 2, c4y + c4h + 18);
 
         g2.setClip(prevClip);
         g2.dispose();
@@ -4930,49 +5448,19 @@ class AmbientPanel extends JPanel {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
 
-            double mn = Math.min(w, h);
-
             g2.setColor(Theme.BG);
             g2.fillRect(0, 0, w, h);
 
-            blob(g2, w * 0.19, h * 0.20, mn * 0.36, new Color(43, 107, 255, 56));
-            blob(g2, w * 0.83, h * 0.22, mn * 0.34, new Color(168, 85, 247, 48));
-            blob(g2, w * 0.76, h * 0.88, mn * 0.44, new Color(255, 77, 208, 40));
-            blob(g2, w * 0.15, h * 0.88, mn * 0.40, new Color(56, 110, 255, 28));
-
-            int step = 36;
-            double mx = w / 2.0, my = h * 0.42;
-            double mr = Math.max(w, h) * 0.55;
-            for (int y = step / 2; y < h; y += step) {
-                for (int x = step / 2; x < w; x += step) {
-                    double d = Math.hypot(x - mx, y - my) / mr;
-                    if (d >= 1) continue;
-                    int a = (int) (30 * (1 - d * d));
-                    if (a <= 0) continue;
-                    g2.setColor(new Color(255, 255, 255, a));
-                    g2.fillRect(x, y, 1, 1);
-                }
-            }
-
-            double vr = Math.hypot(w, h) * 0.62;
-            RadialGradientPaint vg = new RadialGradientPaint(
-                new Point2D.Double(mx, h * 0.46), (float) vr,
-                new float[]{0f, 0.34f, 1f},
-                new Color[]{new Color(0,0,0,0), new Color(0,0,0,0), new Color(0,0,0,205)});
-            g2.setPaint(vg);
+            double mx = w / 2.0, my = h * 0.44;
+            double rad = Math.max(w, h) * 0.56;
+            g2.setPaint(new RadialGradientPaint(
+                new Point2D.Double(mx, my), (float) rad,
+                new float[]{0f, 0.55f, 1f},
+                new Color[]{new Color(0x101426), new Color(0x0B0D18), Theme.BG}));
             g2.fillRect(0, 0, w, h);
         } finally {
             g2.dispose();
         }
-    }
-
-    private void blob(Graphics2D g2, double x, double y, double r, Color c) {
-        RadialGradientPaint p = new RadialGradientPaint(
-            new Point2D.Double(x, y), (float) r,
-            new float[]{0f, 1f},
-            new Color[]{c, new Color(c.getRed(), c.getGreen(), c.getBlue(), 0)});
-        g2.setPaint(p);
-        g2.fill(new Ellipse2D.Double(x - r, y - r, r * 2, r * 2));
     }
 }
 
@@ -5119,24 +5607,22 @@ class GlassOverlay extends JPanel {
     void hideTip() { if (tip != null) { tip = null; repaint(); } }
     protected void paintComponent(Graphics g) {
         boolean showDrop = (s != null && s.dropOverlayActive);
-        boolean showVersion = (s == null) || (!s.companionMode && s.morphProgress < 0.08f);
+        boolean showVersion = (s == null) || !s.companionMode;
         if (tip == null && !showVersion && !showDrop) return;
-        Graphics2D g2 = (Graphics2D) g.create();
-        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        Graphics2D g2 = UiKit.aa(g);
 
         if (showDrop && getWidth() > 80 && getHeight() > 80) {
             int w = getWidth(), h = getHeight();
-            RoundRectangle2D outer = new RoundRectangle2D.Float(10f, 10f, w - 20f, h - 20f, 22f, 22f);
-            g2.setColor(new Color(10, 9, 22, 209));
+            RoundRectangle2D outer = new RoundRectangle2D.Float(10f, 10f, w - 20f, h - 20f, 20f, 20f);
+            g2.setColor(Theme.alpha(Theme.BG, 0.88));
             g2.fill(outer);
-            RoundRectangle2D inner = new RoundRectangle2D.Float(22f, 22f, w - 44f, h - 44f, 18f, 18f);
-            g2.setPaint(new GradientPaint(22f, 22f, new Color(0x38BDF8), w - 22f, h - 22f, new Color(0x8B5CF6)));
+            RoundRectangle2D inner = new RoundRectangle2D.Float(22f, 22f, w - 44f, h - 44f, 16f, 16f);
+            g2.setPaint(new GradientPaint(22f, 22f, Theme.ACCENT, w - 22f, h - 22f, Theme.ACCENT_INDIGO));
             g2.setStroke(new BasicStroke(2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND,
                     0f, new float[]{8f, 6f}, 0f));
             g2.draw(inner);
             int cx = w / 2, cy = h / 2;
-            g2.setPaint(new GradientPaint(cx - 120f, cy - 28f, new Color(0x38BDF8), cx + 120f, cy + 28f, new Color(0xEC4899)));
+            g2.setPaint(new GradientPaint(cx - 120f, cy - 28f, Theme.ACCENT, cx + 120f, cy + 28f, Theme.ACCENT_INDIGO));
             g2.setStroke(new BasicStroke(2.2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
             RoundRectangle2D box = new RoundRectangle2D.Float(cx - 20f, cy - 48f, 40f, 34f, 10f, 10f);
             g2.draw(box);
@@ -5158,17 +5644,13 @@ class GlassOverlay extends JPanel {
         }
 
         if (showVersion && getWidth() > 260 && getHeight() > 200) {
-            float fade = (s == null) ? 1f : Math.max(0f, 1f - s.morphProgress / 0.08f);
-            int alpha = Math.round(115 * fade);
-            if (alpha > 2) {
-                g2.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 11));
-                FontMetrics vfm = g2.getFontMetrics();
-                String ver = main.APP_VERSION;
-                int vx = getWidth() - 14 - vfm.stringWidth(ver);
-                int vy = getHeight() - 10 - vfm.getDescent();
-                g2.setColor(new Color(180, 188, 212, alpha));
-                g2.drawString(ver, vx, vy);
-            }
+            g2.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 11));
+            FontMetrics vfm = g2.getFontMetrics();
+            String ver = main.APP_VERSION;
+            int vx = getWidth() - 14 - vfm.stringWidth(ver);
+            int vy = getHeight() - 10 - vfm.getDescent();
+            g2.setColor(Theme.alpha(Theme.TEXT3, 0.72));
+            g2.drawString(ver, vx, vy);
         }
 
         if (tip != null) {
@@ -5180,13 +5662,13 @@ class GlassOverlay extends JPanel {
             int th = fm.getHeight();
             int w = tw + padX * 2, h = th + padY * 2;
             int x = tipX, y = tipY - h / 2;
-            RoundRectangle2D rr = new RoundRectangle2D.Float(x, y, w, h, 9, 9);
-            g2.setColor(new Color(12, 10, 22, 246));
+            RoundRectangle2D rr = new RoundRectangle2D.Float(x, y, w, h, 8, 8);
+            g2.setColor(Theme.ELEVATED);
             g2.fill(rr);
-            g2.setColor(new Color(255, 255, 255, 24));
+            g2.setColor(Theme.BORDER);
             g2.setStroke(new BasicStroke(1f));
             g2.draw(rr);
-            g2.setColor(new Color(0xDF, 0xE1, 0xEE));
+            g2.setColor(Theme.TEXT);
             g2.drawString(tip, x + padX, y + padY + fm.getAscent());
         }
         g2.dispose();
@@ -5240,31 +5722,23 @@ class IconButton extends JComponent {
         float a = alpha;
 
         if (hasBg) {
-            RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1, h - 1, 13, 13);
+            RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1, h - 1, 10, 10);
             if (active) {
-                LinearGradientPaint lg = new LinearGradientPaint(
-                    new Point2D.Float(0, 0), new Point2D.Float(w, h),
-                    new float[]{0f, 0.5f, 1f},
-                    new Color[]{
-                        Theme.alpha(new Color(43, 107, 255), a * 0.22),
-                        Theme.alpha(new Color(168, 85, 247), a * 0.20),
-                        Theme.alpha(new Color(255, 77, 208), a * 0.16)});
-                g2.setPaint(lg);
+                g2.setColor(Theme.alpha(Theme.ACCENT, a * 0.14));
                 g2.fill(rr);
-                g2.setColor(Theme.alpha(Color.WHITE, a * 0.10));
+                g2.setColor(Theme.alpha(Theme.ACCENT, a * 0.50));
                 g2.setStroke(new BasicStroke(1f));
                 g2.draw(rr);
             } else if (hover) {
-                g2.setColor(Theme.alpha(Color.WHITE, a * 0.065));
+                g2.setColor(Theme.alpha(Theme.ELEVATED, a * 0.90));
                 g2.fill(rr);
             }
         }
 
         Color icon;
-        if (active)     icon = Theme.alpha(new Color(0xC9A0FF), a);
-        else if (hover) icon = Theme.alpha(new Color(0xD6D8E6), a);
-        else            icon = Theme.alpha(railStyle ? new Color(0x6F7189)
-                                                     : new Color(0x7C7E96), a);
+        if (active)     icon = Theme.alpha(Theme.ACTIVE_TINT, a);
+        else if (hover) icon = Theme.alpha(Theme.TEXT, a);
+        else            icon = Theme.alpha(Theme.TEXT3, a);
         painter.paint(g2, w / 2.0, h / 2.0, iconSize, icon, strokeW);
         g2.dispose();
     }
@@ -5292,22 +5766,20 @@ class SendButton extends JComponent {
 
     protected void paintComponent(Graphics g) {
         if (alpha < 0.02f) return;
-        Graphics2D g2 = (Graphics2D) g.create();
-        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        Graphics2D g2 = UiKit.aa(g);
         int w = getWidth(), h = getHeight();
-        RoundRectangle2D rr = new RoundRectangle2D.Float(0, 0, w, h, h, h);
-        LinearGradientPaint lg = new LinearGradientPaint(
-            new Point2D.Float(0, 0), new Point2D.Float(w, h),
-            new float[]{0f, 0.34f, 0.66f, 1f},
-            new Color[]{new Color(43, 107, 255), new Color(124, 91, 255),
-                        new Color(184, 85, 247), new Color(255, 77, 208)});
-        g2.setPaint(lg);
+        float lift = hover ? -0.5f : 0f;
+        RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f + lift, w - 1f, h - 1f, h, h);
         g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, Math.max(0f, Math.min(1f, alpha))));
+        Color c1 = hover ? Theme.ACCENT_BLUE : Theme.CTA_START;
+        Color c2 = hover ? Theme.ACCENT_INDIGO : Theme.CTA_END;
+        g2.setPaint(new LinearGradientPaint(0, 0, w, h, new float[]{0f, 1f}, new Color[]{c1, c2}));
         g2.fill(rr);
-        g2.setColor(new Color(255, 255, 255, (int) (46 * Math.max(0f, Math.min(1f, alpha)))));
-        g2.setStroke(new BasicStroke(1f));
-        g2.draw(rr);
+        if (hover) {
+            g2.setColor(Theme.alpha(Theme.ACTIVE_TINT, 0.50));
+            g2.setStroke(new BasicStroke(1f));
+            g2.draw(rr);
+        }
 
         Font f = Fnt.get(Font.BOLD, 13f);
         g2.setFont(f);
@@ -5317,10 +5789,10 @@ class SendButton extends JComponent {
         int arrowW = 14, gap = 8;
         int total = tw + gap + arrowW;
         int tx = (w - total) / 2;
-        int ty = (h + fm.getAscent() - fm.getDescent()) / 2;
-        g2.setColor(Color.WHITE);
+        int ty = (int) ((h + fm.getAscent() - fm.getDescent()) / 2 + lift);
+        g2.setColor(Theme.CTA_TEXT);
         g2.drawString(label, tx, ty);
-        Icons.arrow(g2, tx + tw + gap + arrowW / 2.0, h / 2.0, 15, Color.WHITE, 2.2f);
+        Icons.arrow(g2, tx + tw + gap + arrowW / 2.0, h / 2.0 + lift, 15, Theme.CTA_TEXT, 2.2f);
         g2.dispose();
     }
 }
@@ -5428,18 +5900,11 @@ class RailPanel extends JPanel {
     }
 
     protected void paintComponent(Graphics g) {
-        Graphics2D g2 = (Graphics2D) g.create();
-        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        Graphics2D g2 = UiKit.aa(g);
         int w = getWidth(), h = getHeight();
-        // Kinetic morph: peripheral chrome cross-fades as the window compresses.
-        float fade = 1f - s.morphProgress;
-        if (fade <= 0.01f) { g2.dispose(); return; }
-        if (fade < 1f) g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, fade));
-        g2.setPaint(new GradientPaint(0, 0, new Color(255, 255, 255, 9),
-                                      0, h, new Color(255, 255, 255, 2)));
+        g2.setColor(Theme.CHROME_BG);
         g2.fillRect(0, 0, w, h);
-        g2.setColor(new Color(255, 255, 255, 13));
+        g2.setColor(Theme.BORDER);
         g2.drawLine(w - 1, 0, w - 1, h);
 
         int ls = 40;
@@ -5450,15 +5915,15 @@ class RailPanel extends JPanel {
             float gcx = lx + ls / 2f, gcy = ly + ls / 2f;
             g2.setPaint(new RadialGradientPaint(new Point2D.Float(gcx, gcy), 26f,
                     new float[]{0f, 0.6f, 1f},
-                    new Color[]{Theme.alpha(new Color(0x38BDF8), 0.24),
-                                Theme.alpha(new Color(0xA855F7), 0.12),
+                    new Color[]{Theme.alpha(Theme.ACCENT, 0.24),
+                                Theme.alpha(Theme.ACCENT_INDIGO, 0.12),
                                 new Color(0, 0, 0, 0)}));
             g2.fill(new Ellipse2D.Float(gcx - 26f, gcy - 26f, 52f, 52f));
         }
-        RoundRectangle2D logoTile = new RoundRectangle2D.Float(lx + 0.5f, ly + 0.5f, ls - 1f, ls - 1f, 13, 13);
-        g2.setColor(new Color(255, 255, 255, brandHover ? 22 : 13));
+        RoundRectangle2D logoTile = new RoundRectangle2D.Float(lx + 0.5f, ly + 0.5f, ls - 1f, ls - 1f, 12, 12);
+        g2.setColor(brandHover ? Theme.BORDER : Theme.ELEVATED);
         g2.fill(logoTile);
-        g2.setColor(brandHover ? Theme.alpha(new Color(0x38BDF8), 0.45) : new Color(255, 255, 255, 26));
+        g2.setColor(brandHover ? Theme.BORDER_FOCUS : Theme.BORDER);
         g2.setStroke(new BasicStroke(1f));
         g2.draw(logoTile);
         BrandLogo.drawSharp(g2, lx + (ls - 32) / 2, ly + (ls - 32) / 2, 32);
@@ -5467,13 +5932,10 @@ class RailPanel extends JPanel {
             IconButton ab = btns[activeIndex];
             if (ab != null) {
                 int ay = ab.getY() + ab.getHeight() / 2 - 10;
-                LinearGradientPaint marker = new LinearGradientPaint(
-                    new Point2D.Float(0, ay), new Point2D.Float(0, ay + 20),
-                    new float[]{0f, 0.5f, 1f},
-                    new Color[]{new Color(43, 107, 255), new Color(168, 85, 247),
-                                new Color(255, 77, 208)});
-                g2.setPaint(marker);
-                g2.fill(new RoundRectangle2D.Float(-1, ay, 3, 20, 3, 3));
+                g2.setColor(Theme.alpha(Theme.ACCENT, 0.35));
+                g2.fill(new RoundRectangle2D.Float(0, ay - 2, 4, 24, 3, 3));
+                g2.setColor(Theme.ACCENT);
+                g2.fill(new RoundRectangle2D.Float(0, ay, 2, 20, 2, 2));
             }
         }
         g2.dispose();
@@ -5487,45 +5949,38 @@ class TopBar extends JPanel {
     TopBar(S s) {
         this.s = s;
         setOpaque(false);
-        setPreferredSize(new Dimension(100, 48));
+        setPreferredSize(new Dimension(100, 38));
     }
 
     protected void paintComponent(Graphics g) {
-        Graphics2D g2 = (Graphics2D) g.create();
-        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        Graphics2D g2 = UiKit.aa(g);
         int h = getHeight();
-        int cy = h / 2 + 2;
-        // Kinetic morph: peripheral chrome cross-fades as the window compresses.
-        float fade = 1f - s.morphProgress;
-        if (fade <= 0.01f) { g2.dispose(); return; }
-        if (fade < 1f) g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, fade));
+        int cy = h / 2 + 1;
 
         int dx = 28;
         Color dotCol;
-        if (s.thinking)        dotCol = new Color(0x8CE9FF);
-        else if (s.micActive)  dotCol = new Color(0x3DDC97);
-        else if (s.speaking)   dotCol = new Color(0xC9A0FF);
-        else                   dotCol = Theme.GREY;
+        if (s.micActive)       dotCol = Theme.OK;
+        else if (s.thinking)   dotCol = Theme.ACCENT_INDIGO;
+        else if (s.speaking)   dotCol = Theme.CYAN_BRIGHT;
+        else                   dotCol = Theme.ACCENT;
         double pulse = 0.5 + 0.5 * Math.sin(System.currentTimeMillis() / 500.0);
         Color halo;
-        if (s.thinking)        halo = new Color(120, 180, 255, (int) (14 + pulse * 12));
-        else if (s.micActive)  halo = new Color(126, 224, 168, (int) (14 + pulse * 12));
-        else if (s.speaking)   halo = new Color(190, 140, 255, (int) (14 + pulse * 12));
-        else                   halo = new Color(67, 69, 90, 20);
+        if (s.micActive)                    halo = Theme.alpha(Theme.OK, 0.22 + pulse * 0.22);
+        else if (s.thinking || s.speaking)  halo = Theme.alpha(dotCol, 0.18 + pulse * 0.18);
+        else                                halo = Theme.alpha(Theme.ACCENT, 0.16 + pulse * 0.10);
 
         g2.setColor(halo);
-        g2.fill(new Ellipse2D.Double(dx - 5, cy - 5, 10, 10));
+        g2.fill(new Ellipse2D.Double(dx - 6, cy - 6, 12, 12));
         g2.setColor(dotCol);
         g2.fill(new Ellipse2D.Double(dx - 3.5, cy - 3.5, 7, 7));
 
-        g2.setFont(Fnt.get(Font.BOLD, 12.5f));
-        g2.setColor(new Color(0xECEEF8));
+        g2.setFont(Fnt.get(Font.BOLD, 12f));
+        g2.setColor(Theme.TEXT);
         FontMetrics fm = g2.getFontMetrics();
         int tx = dx + 16;
         g2.drawString("P R O T O N", tx, cy + fm.getAscent() / 2 - 1);
         tx += fm.stringWidth("P R O T O N") + 10;
-        g2.setColor(new Color(255, 255, 255, 32));
+        g2.setColor(Theme.BORDER);
         g2.drawLine(tx, cy - 7, tx, cy + 7);
         tx += 11;
 
@@ -5533,14 +5988,456 @@ class TopBar extends JPanel {
                   : s.micActive ? (s.micHeard ? "Hearing you" : "Listening")
                   : s.speaking ? "Speaking"
                   : "Standby";
-        Color stCol = s.thinking ? new Color(0x7CC4FF)
-                    : s.micActive ? new Color(0x9A9CB4)
-                    : s.speaking ? new Color(0xB98BFF)
-                    : Theme.TEXT3;
-        g2.setFont(Fnt.get(Font.PLAIN, 12.5f));
+        Color stCol = s.micActive ? Theme.OK
+                    : (s.thinking || s.speaking) ? Theme.ACTIVE_TINT
+                    : Theme.TEXT2;
+        g2.setFont(Fnt.get(Font.PLAIN, 12f));
         g2.setColor(stCol);
         g2.drawString(st, tx, cy + fm.getAscent() / 2 - 1);
         g2.dispose();
+    }
+}
+
+@SuppressWarnings("serial")
+class SkillsCardPanel extends JPanel {
+    static final int CARD_W     = 380;
+    static final int HEADER_H   = 38;
+    static final int ROW_H      = 48;
+    static final int MIN_CARD_H = 118;
+    static final int MAX_CARD_H = 290;
+    static final int SH_X       = 10;
+    static final int SH_TOP     = 6;
+    static final int SH_BOT     = 14;
+
+    private final JLabel titleLbl = new JLabel("S K I L L S");
+    private final JLabel countBadge;
+    private final JPanel bodyCard;
+    private final JPanel rowsPanel;
+    private final JScrollPane rowsScroll;
+    private final JComponent closeBtn;
+    private Runnable onDismiss;
+    private java.util.function.BiConsumer<Map<String, Object>, Boolean> onToggle;
+    private java.util.function.Consumer<Map<String, Object>> onDelete;
+    private List<Map<String, Object>> currentSkills = Collections.emptyList();
+    private int cardHeight = MIN_CARD_H;
+
+    SkillsCardPanel() {
+        setOpaque(false);
+        setLayout(new BorderLayout());
+        setVisible(false);
+        setBorder(new EmptyBorder(SH_TOP, SH_X, SH_BOT, SH_X));
+
+        bodyCard = new JPanel(new BorderLayout()) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 14f, 14f);
+                g2.setColor(Theme.SURFACE);
+                g2.fill(rr);
+                g2.setColor(Theme.BORDER);
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(rr);
+                g2.dispose();
+            }
+        };
+        bodyCard.setOpaque(false);
+
+        JPanel head = new JPanel(new BorderLayout(8, 0));
+        head.setOpaque(false);
+        head.setPreferredSize(new Dimension(CARD_W, HEADER_H));
+        head.setBorder(new EmptyBorder(0, 14, 0, 10));
+
+        JPanel headLeft = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 9));
+        headLeft.setOpaque(false);
+        titleLbl.setFont(Fnt.get(Font.BOLD, 10.5f));
+        titleLbl.setForeground(Theme.TEXT);
+        countBadge = new JLabel("0 active") {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                boolean hasActive = getText() != null && !getText().startsWith("0 ");
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, h, h);
+                g2.setColor(hasActive ? Theme.alpha(Theme.ACCENT, 0.14) : Theme.ELEVATED);
+                g2.fill(rr);
+                g2.setColor(hasActive ? Theme.alpha(Theme.ACCENT, 0.35) : Theme.BORDER);
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(rr);
+                g2.dispose();
+                super.paintComponent(g);
+            }
+        };
+        countBadge.setOpaque(false);
+        countBadge.setFont(Fnt.get(Font.BOLD, 10f));
+        countBadge.setForeground(Theme.TEXT3);
+        countBadge.setBorder(new EmptyBorder(2, 8, 2, 8));
+        headLeft.add(titleLbl);
+        headLeft.add(countBadge);
+
+        // Crisp 24x24 vector close button -- never truncates to "..."
+        closeBtn = new JComponent() {
+            private boolean hover = false;
+            {
+                setPreferredSize(new Dimension(24, 24));
+                setMinimumSize(new Dimension(24, 24));
+                setMaximumSize(new Dimension(24, 24));
+                setOpaque(false);
+                setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                setToolTipText("Close Skills (Esc)");
+                addMouseListener(new MouseAdapter() {
+                    @Override public void mouseEntered(MouseEvent e) { hover = true; repaint(); }
+                    @Override public void mouseExited(MouseEvent e)  { hover = false; repaint(); }
+                    @Override public void mouseClicked(MouseEvent e) {
+                        if (SwingUtilities.isLeftMouseButton(e)) {
+                            if (onDismiss != null) onDismiss.run();
+                            else hideSkills();
+                        }
+                    }
+                });
+            }
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                if (hover) {
+                    g2.setColor(Theme.ELEVATED);
+                    g2.fill(new RoundRectangle2D.Float(1f, 1f, w - 2f, h - 2f, 7f, 7f));
+                }
+                UiKit.paintCloseX(g2, w / 2f, h / 2f, 4.0f,
+                        hover ? Theme.TEXT : Theme.TEXT2, 1.5f);
+                g2.dispose();
+            }
+        };
+
+        JPanel rightWrap = new JPanel(new GridBagLayout());
+        rightWrap.setOpaque(false);
+        rightWrap.add(closeBtn);
+
+        head.add(headLeft, BorderLayout.WEST);
+        head.add(rightWrap, BorderLayout.EAST);
+
+        JPanel divider = new JPanel() {
+            @Override public Dimension getPreferredSize() { return new Dimension(CARD_W, 1); }
+            @Override protected void paintComponent(Graphics g) {
+                g.setColor(new Color(0x1E2233));
+                g.fillRect(0, 0, getWidth(), 1);
+            }
+        };
+        divider.setOpaque(false);
+
+        JPanel topWrap = new JPanel(new BorderLayout());
+        topWrap.setOpaque(false);
+        topWrap.add(head, BorderLayout.CENTER);
+        topWrap.add(divider, BorderLayout.SOUTH);
+
+        class ScrollableRowsPanel extends JPanel implements Scrollable {
+            ScrollableRowsPanel() {
+                setOpaque(false);
+                setLayout(new BoxLayout(this, BoxLayout.Y_AXIS));
+            }
+            @Override public Dimension getPreferredScrollableViewportSize() { return getPreferredSize(); }
+            @Override public int getScrollableUnitIncrement(Rectangle vr, int o, int d) { return 16; }
+            @Override public int getScrollableBlockIncrement(Rectangle vr, int o, int d) { return ROW_H; }
+            @Override public boolean getScrollableTracksViewportWidth() { return true; }
+            @Override public boolean getScrollableTracksViewportHeight() { return false; }
+        }
+        rowsPanel = new ScrollableRowsPanel();
+
+        rowsScroll = new JScrollPane(rowsPanel,
+                ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+                ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+        rowsScroll.setBorder(BorderFactory.createEmptyBorder());
+        rowsScroll.setViewportBorder(BorderFactory.createEmptyBorder());
+        rowsScroll.setOpaque(false);
+        rowsScroll.getViewport().setOpaque(false);
+        rowsScroll.getVerticalScrollBar().setUI(new ProtonIDE.DarkScrollBarUI(Theme.SURFACE));
+        rowsScroll.getVerticalScrollBar().setUnitIncrement(16);
+
+        bodyCard.add(topWrap, BorderLayout.NORTH);
+        bodyCard.add(rowsScroll, BorderLayout.CENTER);
+        add(bodyCard, BorderLayout.CENTER);
+    }
+
+    int getCardWidth() { return CARD_W; }
+    int getCardHeight() { return cardHeight; }
+
+    @Override protected void paintComponent(Graphics g) {
+        Graphics2D g2 = UiKit.aa(g);
+        int cw = getWidth() - 2 * SH_X;
+        int ch = getHeight() - SH_TOP - SH_BOT;
+        if (cw > 0 && ch > 0) {
+            int[] alphas = {42, 26, 14};
+            int[] spreads = {6, 4, 2};
+            for (int i = 0; i < spreads.length; i++) {
+                int sp = spreads[i];
+                g2.setColor(new Color(0, 0, 0, alphas[i]));
+                g2.fill(new RoundRectangle2D.Float(
+                        SH_X - sp / 2f, SH_TOP + sp * 0.5f,
+                        cw + sp, ch + sp, 16f, 16f));
+            }
+        }
+        g2.dispose();
+        super.paintComponent(g);
+    }
+
+    private static String fitText(FontMetrics fm, String s, int maxW) {
+        if (s == null) return "";
+        String clean = s.replaceAll("\\s+", " ").trim();
+        if (clean.isEmpty() || maxW <= 8) return "";
+        if (fm.stringWidth(clean) <= maxW) return clean;
+        String t = clean;
+        while (t.length() > 1 && fm.stringWidth(t + "\u2026") > maxW) {
+            t = t.substring(0, t.length() - 1).trim();
+        }
+        return t + "\u2026";
+    }
+
+    @SuppressWarnings("unchecked")
+    private static String buildSubtitle(Map<String, Object> sp, boolean approved, boolean enabled) {
+        if (!approved) return "Pending approval";
+        String mode = SkillStore.str(sp.get("mode"));
+        if ("monitor".equals(mode)) {
+            long iv = Math.max(10L, (long) ProtonMemory.n(sp.get("interval"), 30));
+            return (enabled ? "Every " : "Paused \u00B7 Every ") + iv + "s";
+        }
+        Object trig = sp.get("triggers");
+        if (trig instanceof List && !((List<Object>) trig).isEmpty()) {
+            String first = SkillStore.str(((List<Object>) trig).get(0));
+            if (!first.isEmpty()) {
+                return (enabled ? "Trigger: \"" : "Paused \u00B7 \"") + first + "\"";
+            }
+        }
+        String desc = SkillStore.str(sp.get("description"));
+        if (!desc.isEmpty()) return (enabled ? "" : "Paused \u00B7 ") + desc;
+        return enabled ? "On-demand workflow" : "Paused";
+    }
+
+    private final class SkillRowPanel extends JPanel {
+        private final Map<String, Object> spec;
+        private final String displayTitle;
+        private final String subtitle;
+        private final boolean approved;
+        private final boolean enabled;
+        private boolean rowHover = false;
+
+        SkillRowPanel(Map<String, Object> sp) {
+            this.spec = sp;
+            String rawName = SkillStore.str(sp.get("name"));
+            String title = SkillStore.str(sp.get("title"));
+            this.displayTitle = !title.isEmpty() ? title : (rawName.isEmpty() ? "skill" : rawName);
+            this.approved = SkillStore.truthy(sp.get("approved"));
+            this.enabled = approved && (sp.get("enabled") == null || SkillStore.truthy(sp.get("enabled")));
+            this.subtitle = buildSubtitle(sp, approved, enabled);
+
+            setOpaque(false);
+            setLayout(new BorderLayout(8, 0));
+            setPreferredSize(new Dimension(CARD_W - 16, ROW_H));
+            setMinimumSize(new Dimension(100, ROW_H));
+            setMaximumSize(new Dimension(CARD_W - 16, ROW_H));
+            setBorder(new EmptyBorder(0, 10, 0, 10));
+
+            MouseAdapter hoverTrack = new MouseAdapter() {
+                @Override public void mouseEntered(MouseEvent e) { rowHover = true; repaint(); }
+                @Override public void mouseExited(MouseEvent e) {
+                    Point p = SwingUtilities.convertPoint(e.getComponent(), e.getPoint(), SkillRowPanel.this);
+                    if (!contains(p)) { rowHover = false; repaint(); }
+                }
+            };
+            addMouseListener(hoverTrack);
+
+            // Custom compact 30x16 pill toggle switch
+            JComponent toggle = new JComponent() {
+                private boolean hover = false;
+                {
+                    String key = SkillStore.clean(rawName);
+                    setName("skill-toggle-" + key);
+                    setPreferredSize(new Dimension(30, 16));
+                    setMinimumSize(new Dimension(30, 16));
+                    setMaximumSize(new Dimension(30, 16));
+                    setOpaque(false);
+                    setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                    setToolTipText(approved ? (enabled ? "Pause skill" : "Enable skill") : "Approve skill");
+                    addMouseListener(new MouseAdapter() {
+                        @Override public void mouseEntered(MouseEvent e) { hover = true; rowHover = true; repaint(); SkillRowPanel.this.repaint(); }
+                        @Override public void mouseExited(MouseEvent e)  { hover = false; hoverTrack.mouseExited(e); repaint(); }
+                        @Override public void mouseClicked(MouseEvent e) {
+                            if (SwingUtilities.isLeftMouseButton(e) && onToggle != null) {
+                                onToggle.accept(spec, !enabled);
+                            }
+                        }
+                    });
+                }
+                @Override protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = UiKit.aa(g);
+                    int w = getWidth(), h = getHeight();
+                    RoundRectangle2D track = new RoundRectangle2D.Float(0f, 0f, w, h, h, h);
+                    Color trackCol = enabled ? Theme.ACCENT : (hover ? Theme.BORDER_HOVER : Theme.BORDER);
+                    g2.setColor(trackCol);
+                    g2.fill(track);
+                    float thumbD = 12f;
+                    float tx = enabled ? (w - thumbD - 2f) : 2f;
+                    float ty = (h - thumbD) / 2f;
+                    g2.setColor(Color.WHITE);
+                    g2.fill(new Ellipse2D.Float(tx, ty, thumbD, thumbD));
+                    g2.dispose();
+                }
+            };
+
+            // Custom 24x24 vector minimalist trash delete button
+            JComponent deleteBtn = new JComponent() {
+                private boolean hover = false;
+                {
+                    String key = SkillStore.clean(rawName);
+                    setName("skill-delete-" + key);
+                    setPreferredSize(new Dimension(24, 24));
+                    setMinimumSize(new Dimension(24, 24));
+                    setMaximumSize(new Dimension(24, 24));
+                    setOpaque(false);
+                    setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                    setToolTipText("Delete skill");
+                    addMouseListener(new MouseAdapter() {
+                        @Override public void mouseEntered(MouseEvent e) { hover = true; rowHover = true; repaint(); SkillRowPanel.this.repaint(); }
+                        @Override public void mouseExited(MouseEvent e)  { hover = false; hoverTrack.mouseExited(e); repaint(); }
+                        @Override public void mouseClicked(MouseEvent e) {
+                            if (SwingUtilities.isLeftMouseButton(e) && onDelete != null) {
+                                onDelete.accept(spec);
+                            }
+                        }
+                    });
+                }
+                @Override protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = UiKit.aa(g);
+                    int w = getWidth(), h = getHeight();
+                    if (hover) {
+                        g2.setColor(new Color(239, 68, 68, 36));
+                        g2.fill(new RoundRectangle2D.Float(0f, 0f, w, h, 6f, 6f));
+                    }
+                    g2.setColor(hover ? Theme.ERR : Theme.TEXT3);
+                    g2.setStroke(new BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    float cx = w / 2f, cy = h / 2f;
+                    // Minimalist trash can: handle + lid + trapezoid bin + 2 ribs
+                    g2.draw(new RoundRectangle2D.Float(cx - 2f, cy - 5.5f, 4f, 1.8f, 1f, 1f));
+                    g2.draw(new Line2D.Float(cx - 5f, cy - 3.6f, cx + 5f, cy - 3.6f));
+                    java.awt.geom.Path2D bin = new java.awt.geom.Path2D.Float();
+                    bin.moveTo(cx - 3.8f, cy - 3.4f);
+                    bin.lineTo(cx - 3.0f, cy + 5.0f);
+                    bin.lineTo(cx + 3.0f, cy + 5.0f);
+                    bin.lineTo(cx + 3.8f, cy - 3.4f);
+                    g2.draw(bin);
+                    g2.draw(new Line2D.Float(cx - 1.3f, cy - 1.2f, cx - 1.0f, cy + 2.8f));
+                    g2.draw(new Line2D.Float(cx + 1.3f, cy - 1.2f, cx + 1.0f, cy + 2.8f));
+                    g2.dispose();
+                }
+            };
+
+            JPanel controls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 12));
+            controls.setOpaque(false);
+            controls.add(toggle);
+            controls.add(deleteBtn);
+            add(controls, BorderLayout.EAST);
+        }
+
+        @Override protected void paintComponent(Graphics g) {
+            Graphics2D g2 = UiKit.aa(g);
+            int w = getWidth(), h = getHeight();
+            if (rowHover) {
+                g2.setColor(new Color(0x161926));
+                g2.fill(new RoundRectangle2D.Float(0f, 1f, w, h - 2f, 8f, 8f));
+            }
+            // Status dot (6px) on the left
+            int dotX = 10;
+            int dotY = h / 2 - 3;
+            Color dotCol = enabled ? Theme.ACCENT : (approved ? new Color(0x475569) : new Color(0xF59E0B));
+            g2.setColor(dotCol);
+            g2.fill(new Ellipse2D.Float(dotX, dotY, 6f, 6f));
+
+            // Title & quiet 1-line subtitle
+            int textX = dotX + 14;
+            int rightReserve = 82; // toggle (30) + gap (6) + delete (24) + padding (22)
+            int maxTextW = Math.max(40, w - textX - rightReserve);
+
+            Font tf = Fnt.get(Font.BOLD, 12.5f);
+            g2.setFont(tf);
+            FontMetrics tfm = g2.getFontMetrics();
+            String fittedTitle = fitText(tfm, displayTitle, maxTextW);
+            g2.setColor(enabled ? new Color(0xF1F5F9) : Theme.TEXT3);
+            g2.drawString(fittedTitle, textX, 19);
+
+            Font sf = Fnt.get(Font.PLAIN, 10.5f);
+            g2.setFont(sf);
+            FontMetrics sfm = g2.getFontMetrics();
+            String fittedSub = fitText(sfm, subtitle, maxTextW);
+            g2.setColor(Theme.TEXT3);
+            g2.drawString(fittedSub, textX, 35);
+
+            g2.dispose();
+        }
+    }
+
+    void setCallbacks(Runnable onDismiss,
+                      java.util.function.BiConsumer<Map<String, Object>, Boolean> onToggle,
+                      java.util.function.Consumer<Map<String, Object>> onDelete) {
+        this.onDismiss = onDismiss;
+        this.onToggle = onToggle;
+        this.onDelete = onDelete;
+    }
+
+    void refreshSkills(List<Map<String, Object>> skills) {
+        showSkills(skills, onDismiss, onToggle, onDelete);
+    }
+
+    void showSkills(List<Map<String, Object>> skills, Runnable onDismiss,
+                    java.util.function.BiConsumer<Map<String, Object>, Boolean> onToggle,
+                    java.util.function.Consumer<Map<String, Object>> onDelete) {
+        this.onDismiss = onDismiss;
+        this.onToggle = onToggle;
+        this.onDelete = onDelete;
+        this.currentSkills = skills == null ? Collections.emptyList() : new ArrayList<>(skills);
+        rowsPanel.removeAll();
+
+        int activeCount = 0;
+        for (Map<String, Object> sp : currentSkills) {
+            boolean app = SkillStore.truthy(sp.get("approved"));
+            boolean en = app && (sp.get("enabled") == null || SkillStore.truthy(sp.get("enabled")));
+            if (en) activeCount++;
+        }
+        int total = currentSkills.size();
+        countBadge.setText(activeCount + " active");
+        countBadge.setForeground(activeCount > 0 ? Theme.ACTIVE_TINT : Theme.TEXT3);
+
+        if (total == 0) {
+            rowsPanel.setBorder(new EmptyBorder(14, 14, 14, 14));
+            JLabel empty = new JLabel(
+                    "<html><body style='width:340px;line-height:1.4'>No skills saved yet.<br>"
+                    + "Ask PROTON to create a recurring workflow.</body></html>");
+            empty.setFont(Fnt.get(Font.PLAIN, 12f));
+            empty.setForeground(Theme.TEXT3);
+            empty.setAlignmentX(Component.LEFT_ALIGNMENT);
+            rowsPanel.add(empty);
+            cardHeight = MIN_CARD_H;
+        } else {
+            rowsPanel.setBorder(new EmptyBorder(6, 8, 6, 8));
+            for (int i = 0; i < total; i++) {
+                SkillRowPanel row = new SkillRowPanel(currentSkills.get(i));
+                row.setAlignmentX(Component.LEFT_ALIGNMENT);
+                rowsPanel.add(row);
+            }
+            int bodyH = 12 + total * ROW_H;
+            cardHeight = Math.min(MAX_CARD_H, Math.max(MIN_CARD_H, HEADER_H + 1 + bodyH));
+        }
+
+        setPreferredSize(new Dimension(CARD_W + 2 * SH_X, cardHeight + SH_TOP + SH_BOT));
+        setSize(getPreferredSize());
+        setVisible(true);
+        rowsPanel.revalidate();
+        rowsScroll.revalidate();
+        revalidate();
+        repaint();
+    }
+
+    void hideSkills() {
+        if (!isVisible()) return;
+        setVisible(false);
+        revalidate();
+        repaint();
     }
 }
 
@@ -5555,11 +6452,13 @@ class StagePanel extends JPanel {
         headline = new HeadlinePanel(s);
         orb      = new OrbPanel(s);
         status   = new StatusPanel(s);
+
         add(headline, BorderLayout.NORTH);
         add(orb,      BorderLayout.CENTER);
         add(status,   BorderLayout.SOUTH);
     }
 }
+
 
 @SuppressWarnings("serial")
 class HeadlinePanel extends JPanel {
@@ -5571,20 +6470,14 @@ class HeadlinePanel extends JPanel {
     HeadlinePanel(S s) {
         this.s = s;
         setOpaque(false);
-        setPreferredSize(new Dimension(100, 36));
+        setPreferredSize(new Dimension(100, 32));
     }
 
     protected void paintComponent(Graphics g) {
-        Graphics2D g2 = (Graphics2D) g.create();
-        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        Graphics2D g2 = UiKit.aa(g);
         FontRenderContext frc = g2.getFontRenderContext();
-        // Kinetic morph: peripheral chrome cross-fades as the window compresses.
-        float fade = 1f - s.morphProgress;
-        if (fade <= 0.01f) { g2.dispose(); return; }
-        if (fade < 1f) g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, fade));
 
-        float base = 18.5f;
+        float base = 19.0f;
         Font fDim = Fnt.get(Font.PLAIN, base);
         Font fAcc = Fnt.get(Font.BOLD, base);
         TextLayout l1 = new TextLayout(S1, fDim, frc);
@@ -5606,25 +6499,15 @@ class HeadlinePanel extends JPanel {
         double y = getHeight() / 2.0 + (l1.getAscent() - l1.getDescent()) / 2.0;
 
         float tp = s.thinkPhase;
-        Color dimC = Theme.mix(Theme.TEXT_DIM, new Color(0x5A7898), tp);
-        g2.setColor(dimC);
+        g2.setColor(Theme.mix(Theme.TEXT2, Theme.TEXT, tp * 0.35f));
         g2.fill(l1.getOutline(AffineTransform.getTranslateInstance(x, y)));
         g2.fill(l3.getOutline(AffineTransform.getTranslateInstance(
             x + l1.getAdvance() + l2.getAdvance(), y)));
 
         Shape accShape = l2.getOutline(AffineTransform.getTranslateInstance(
             x + l1.getAdvance(), y));
-        Rectangle2D b = accShape.getBounds2D();
-        if (b.getWidth() > 1 && b.getHeight() > 1) {
-            Color[] pal = Theme.palette(tp);
-            LinearGradientPaint gp = new LinearGradientPaint(
-                new Point2D.Double(b.getMinX(), b.getMinY()),
-                new Point2D.Double(b.getMaxX(), b.getMaxY()),
-                new float[]{0f, 0.34f, 0.62f, 1f},
-                new Color[]{pal[0], pal[2], pal[3], pal[4]});
-            g2.setPaint(gp);
-            g2.fill(accShape);
-        }
+        g2.setColor(Theme.TEXT);
+        g2.fill(accShape);
         g2.dispose();
     }
 }
@@ -5644,20 +6527,19 @@ class OrbPanel extends JPanel {
     float getActivation() { return activation; }
     void setSiriMode(boolean on) { siriMode = on; }
 
-    // Phase 2 Module A: clamped wireframe stride cuts trig evals ~30%.
     private static final int LATN = 22, LONN = 36, STRIDE = LONN + 1;
     private static final int COUNT = (LATN + 1) * STRIDE;
     private static final int BUCKETS = 8;
     private static final float[] BUCKET_ALPHA = {
-        0.045f, 0.070f, 0.105f, 0.150f, 0.210f, 0.300f, 0.425f, 0.605f };
+        0.024f, 0.045f, 0.080f, 0.140f, 0.230f, 0.370f, 0.590f, 0.850f };
 
-    // Phase 2 Module A: cached paints -- recreated only when R shifts >2px
-    // or quantized dynamic params shift (avoids freezing level feedback
-    // while eliminating per-frame RadialGradientPaint allocation).
+    // Cached paints -- recreated only when R/bounds/palette shift.
     private RadialGradientPaint bloomPaint, rimPaint, corePaint;
     private LinearGradientPaint wirePaint;
-    private double cacheR = -1, cacheCx = -1, cacheCy = -1;
+    private double cacheR = -1, cacheCx = -1, cacheCy = -1, cacheMaxR = -1;
     private float cacheLvl = -1, cacheTp = -1;
+    private boolean cacheMic = false;
+    private int cacheAccentRgb = 0;
     // Reused shapes -- zero per-frame allocation for blits.
     private final Ellipse2D.Double bloomEllipse = new Ellipse2D.Double();
     private final Ellipse2D.Double rimEllipse = new Ellipse2D.Double();
@@ -5666,12 +6548,6 @@ class OrbPanel extends JPanel {
     private final Ellipse2D.Double dotEllipse = new Ellipse2D.Double();
     private final Ellipse2D.Double haloEllipse = new Ellipse2D.Double();
     private final Rectangle2D.Double dustRect = new Rectangle2D.Double();
-    private final RoundRectangle2D.Float badgeRect = new RoundRectangle2D.Float();
-    private final Arc2D.Double accentArc = new Arc2D.Double();
-    private static final Font BADGE_FONT = new Font(Font.MONOSPACED, Font.BOLD, 10);
-    private static final BasicStroke BADGE_STROKE = new BasicStroke(1f);
-    private static final BasicStroke ACCENT_STROKE = new BasicStroke(2f,
-            BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND);
 
     private final float[] px = new float[COUNT];
     private final float[] py = new float[COUNT];
@@ -5694,7 +6570,7 @@ class OrbPanel extends JPanel {
         {1.15,  0.35, -2.05,  2.4, 0.62, 1.20}
     };
     private static final double TILT  = -0.34;
-    private static final double PERSP = 5.0;
+    private static final double PERSP = 10.0;
 
     OrbPanel(S s) {
         this.s = s;
@@ -5736,46 +6612,76 @@ class OrbPanel extends JPanel {
     private static final BasicStroke WIRE_STROKE = new BasicStroke(0.90f,
             BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND);
 
-    private void ensureCachedPaints(double cx, double cy, double R,
-                                    float lvl, float tp) {
+    void invalidatePaints() {
+        cacheAccentRgb = 0;
+        bloomPaint = null;
+        rimPaint = null;
+        corePaint = null;
+        wirePaint = null;
+        repaint();
+    }
+
+    private void ensureCachedPaints(double cx, double cy, double R, double maxSafeR,
+                                    float lvl, float tp, boolean micOn) {
+        int accRgb = Theme.ACCENT.getRGB();
         boolean stale = bloomPaint == null || rimPaint == null || corePaint == null || wirePaint == null
                 || Math.abs(R - cacheR) > 2.0
+                || Math.abs(maxSafeR - cacheMaxR) > 2.0
                 || Math.abs(cx - cacheCx) > 2.0 || Math.abs(cy - cacheCy) > 2.0
-                || Math.abs(lvl - cacheLvl) > 0.05f || Math.abs(tp - cacheTp) > 0.05f;
+                || Math.abs(lvl - cacheLvl) > 0.05f || Math.abs(tp - cacheTp) > 0.05f
+                || micOn != cacheMic
+                || accRgb != cacheAccentRgb;
         if (!stale) return;
-        double bloomR = R * 2.05;
+        Color baseTint = micOn ? Theme.CYAN_BRIGHT : Theme.mix(Theme.ACCENT, Theme.ACCENT_BLUE, 0.35f);
+        Color secTint  = micOn ? Theme.ACCENT : Theme.ACCENT_INDIGO;
+
+        double bloomR = Math.min(R * 1.38, maxSafeR);
         bloomPaint = new RadialGradientPaint(
             new Point2D.Double(cx, cy), (float) bloomR,
-            new float[]{0f, 0.44f, 1f},
+            new float[]{0f, 0.46f, 0.84f, 1f},
             new Color[]{
-                new Color(110, 75, 255, Theme.clamp255(255 * (0.085 + lvl * 0.28 + tp * 0.13))),
-                new Color(180, 70, 255, Theme.clamp255(255 * (0.042 + lvl * 0.18 + tp * 0.06))),
+                new Color(baseTint.getRed(), baseTint.getGreen(), baseTint.getBlue(),
+                        Theme.clamp255(255 * (0.14 + lvl * 0.20 + tp * 0.10))),
+                new Color(secTint.getRed(), secTint.getGreen(), secTint.getBlue(),
+                        Theme.clamp255(255 * (0.055 + lvl * 0.10 + tp * 0.05))),
+                new Color(secTint.getRed(), secTint.getGreen(), secTint.getBlue(), 0),
                 new Color(0, 0, 0, 0)});
-        double rimR = R * 1.42;
+        double rimR = Math.min(R * 1.22, maxSafeR);
         rimPaint = new RadialGradientPaint(
             new Point2D.Double(cx, cy), (float) rimR,
-            new float[]{0f, 0.5915f, 0.7304f, 0.8611f, 1f},
+            new float[]{0f, 0.56f, 0.72f, 0.88f, 1f},
             new Color[]{
                 new Color(0, 0, 0, 0),
                 new Color(0, 0, 0, 0),
-                new Color(130, 90, 255, Theme.clamp255(255 * (0.085 + lvl * 0.22 + tp * 0.07))),
-                new Color(255, 80, 215, Theme.clamp255(255 * (0.042 + lvl * 0.13))),
+                new Color(baseTint.getRed(), baseTint.getGreen(), baseTint.getBlue(),
+                        Theme.clamp255(255 * (0.10 + lvl * 0.14 + tp * 0.07))),
+                new Color(secTint.getRed(), secTint.getGreen(), secTint.getBlue(),
+                        Theme.clamp255(255 * (0.04 + lvl * 0.07))),
                 new Color(0, 0, 0, 0)});
+        double coreR = Math.min(R * 1.00, maxSafeR);
+        Color coreHi = Theme.mix(Color.WHITE, Theme.ACTIVE_TINT, 0.45f);
         corePaint = new RadialGradientPaint(
-            new Point2D.Double(cx - R * 0.10, cy - R * 0.12), (float) (R * 1.02),
-            new float[]{0f, 0.48f, 1f},
+            new Point2D.Double(cx - R * 0.10, cy - R * 0.12), (float) coreR,
+            new float[]{0f, 0.48f, 0.92f, 1f},
             new Color[]{
-                new Color(160, 120, 255, Theme.clamp255(255 * (0.10 + lvl * 0.25 + tp * 0.16))),
-                new Color(90, 60, 210, Theme.clamp255(255 * (0.045 + lvl * 0.13 + tp * 0.05))),
+                new Color(coreHi.getRed(), coreHi.getGreen(), coreHi.getBlue(),
+                        Theme.clamp255(255 * (0.12 + lvl * 0.15 + tp * 0.09))),
+                new Color(secTint.getRed(), secTint.getGreen(), secTint.getBlue(),
+                        Theme.clamp255(255 * (0.055 + lvl * 0.09 + tp * 0.05))),
+                new Color(secTint.getRed(), secTint.getGreen(), secTint.getBlue(), 0),
                 new Color(0, 0, 0, 0)});
         Color[] pal = Theme.palette(tp);
-        // Copy palette: Theme.palette allocates a fresh array; LinearGradientPaint
-        // holds the reference, so cache the paint and reuse until tp/R shifts.
+        if (micOn) {
+            for (int i = 0; i < pal.length; i++) {
+                pal[i] = Theme.mix(pal[i], Theme.CYAN_BRIGHT, 0.42f + (i / (float) Math.max(1, pal.length - 1)) * 0.30f);
+            }
+        }
         wirePaint = new LinearGradientPaint(
             new Point2D.Double(cx - R * 1.12, cy - R * 1.12),
             new Point2D.Double(cx + R * 1.12, cy + R * 1.12),
             Theme.PAL_FR, pal);
-        cacheR = R; cacheCx = cx; cacheCy = cy; cacheLvl = lvl; cacheTp = tp;
+        cacheR = R; cacheCx = cx; cacheCy = cy; cacheMaxR = maxSafeR; cacheLvl = lvl; cacheTp = tp; cacheMic = micOn;
+        cacheAccentRgb = accRgb;
     }
 
     protected void paintComponent(Graphics g) {
@@ -5787,36 +6693,31 @@ class OrbPanel extends JPanel {
         int w = getWidth(), h = getHeight();
         if (w < 8 || h < 8) { g2.dispose(); return; }
 
-        // Kinetic morph: the sphere scales naturally with the window -- from
-        // ~200px expanded down to ~45px in the 150px corner companion.
-        boolean mini = !siriMode && (s.morphProgress > 0.5f || s.companionMode || s.companionDone);
         double cx = w / 2.0, cy = h / 2.0;
-        double R = Math.min(w * 0.30, h * 0.40);
-        R = Math.max(38, Math.min(R, 262));
+        double minDim = Math.min(w, h);
+        double maxSafeR = minDim * 0.46;
+        double R = minDim * 0.415;
+        R = Math.max(44, Math.min(R, 270));
         // Siri wake overlay: the sphere blooms out of a single luminous point.
         float act = activation;
         if (act <= 0.004f) { g2.dispose(); return; }
         R *= 0.16 + 0.84 * act;
-        if (mini) cy -= 6; // leave room for the step micro-badge pill
 
-        float  rawLvl = s.level;
-        // Companion working state stays energetic even while silent.
-        float  lvl = (mini && !s.companionDone) ? Math.max(rawLvl, 0.55f) : rawLvl;
+        float  lvl = s.level;
         float  tp  = Math.max(0f, Math.min(1f, s.thinkPhase));
         double t   = s.noiseT;
         double rotY = s.rotY;
-        boolean micOn = s.micActive && !mini;
+        boolean micOn = s.micActive;
 
         if (micOn && tp < 0.5f) {
-            Color rc = Theme.mix(new Color(168, 110, 255), new Color(120, 180, 255), tp);
-            Color ringColBase = rc;
+            Color rc = Theme.CYAN_BRIGHT;
             for (int k = 0; k < 3; k++) {
                 double ph = ((s.ringTime * 0.38 + k / 3.0) % 1.0);
-                double ringR = R * (1.0 + ph * 0.85);
-                float a = (float) ((1 - ph) * 0.55) * act;
+                double ringR = R + ph * Math.max(4.0, maxSafeR - R);
+                float a = (float) ((1 - ph) * 0.52) * act;
                 if (a < 0.02f) continue;
-                g2.setColor(new Color(ringColBase.getRed(), ringColBase.getGreen(),
-                        ringColBase.getBlue(), (int)(a * 255)));
+                g2.setColor(new Color(rc.getRed(), rc.getGreen(),
+                        rc.getBlue(), (int)(a * 255)));
                 g2.setStroke(RING_STROKE);
                 ringEllipse.setFrame(cx - ringR, cy - ringR, ringR * 2, ringR * 2);
                 g2.draw(ringEllipse);
@@ -5824,23 +6725,24 @@ class OrbPanel extends JPanel {
         }
 
         // Cached gradients: rebuilt only on significant R shift (>2px) or
-        // quantized level/think change -- zero per-frame RadialGradientPaint churn.
-        ensureCachedPaints(cx, cy, R, lvl, tp);
+        // quantized level/think/theme change -- zero per-frame RadialGradientPaint churn.
+        ensureCachedPaints(cx, cy, R, maxSafeR, lvl, tp, micOn);
         Composite baseComp = g2.getComposite();
         if (act < 0.999f) g2.setComposite(AlphaComposite.getInstance(
                 AlphaComposite.SRC_OVER, act));
-        double bloomR = R * 2.05;
+        double bloomR = Math.min(R * 1.38, maxSafeR);
         g2.setPaint(bloomPaint);
         bloomEllipse.setFrame(cx - bloomR, cy - bloomR, bloomR * 2, bloomR * 2);
         g2.fill(bloomEllipse);
 
-        double rimR = R * 1.42;
+        double rimR = Math.min(R * 1.22, maxSafeR);
         g2.setPaint(rimPaint);
         rimEllipse.setFrame(cx - rimR, cy - rimR, rimR * 2, rimR * 2);
         g2.fill(rimEllipse);
 
+        double coreR = Math.min(R * 1.00, maxSafeR);
         g2.setPaint(corePaint);
-        coreEllipse.setFrame(cx - R * 1.02, cy - R * 1.02, R * 2.04, R * 2.04);
+        coreEllipse.setFrame(cx - coreR, cy - coreR, coreR * 2, coreR * 2);
         g2.fill(coreEllipse);
         g2.setComposite(baseComp);
 
@@ -5957,89 +6859,19 @@ class OrbPanel extends JPanel {
             double sy = cy + y1 * R * f;
             double depth = Math.max(0, (z2 + 1) * 0.5);
             double size  = dsz[k] * (0.7 + f * 0.5) * dustBoost;
+            double dist  = Math.hypot(sx - cx, sy - cy);
+            if (dist >= maxSafeR - size) continue;
+            double edgeFade = Math.max(0.0, 1.0 - Math.pow(dist / Math.max(1.0, maxSafeR), 2.4));
             float a = (float) Math.min(1.0,
-                dal[k] * (0.18 + depth * 0.82) * (1 + tp * 0.15)) * act;
+                dal[k] * (0.18 + depth * 0.82) * (1 + tp * 0.15) * edgeFade) * act;
+            if (a < 0.01f) continue;
             g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, a));
             g2.setPaint(lg);
             dustRect.setRect(sx, sy, size, size);
             g2.fill(dustRect);
         }
         g2.setComposite(oldComp);
-        // Mini companion: Theme-synced status chrome (badge + rim accent).
-        if (mini) paintCompanionChrome(g2, w, h, cx, cy, R);
         g2.dispose();
-    }
-
-    /**
-     * Companion-only overlay: completion pulse + bottom step pill + rim
-     * accent arc. Strictly Theme tokens: BG #04030A, PAL_A cyan/magenta,
-     * violet/cyan core glow. Reuses shapes; primitives only per frame.
-     */
-    private void paintCompanionChrome(Graphics2D g2, int w, int h,
-                                      double cx, double cy, double R) {
-        Composite prev = g2.getComposite();
-        boolean done = s.companionDone;
-        // Completion pulse in signature violet (Theme core-glow family).
-        if (done) {
-            long age = System.currentTimeMillis() - s.companionDoneTime;
-            float fade = age < 700 ? (1f - age / 700f) : 0f;
-            if (fade > 0.01f) {
-                g2.setComposite(AlphaComposite.getInstance(
-                        AlphaComposite.SRC_OVER, Math.min(1f, fade * 0.45f)));
-                g2.setColor(new Color(168, 85, 247));
-                int d = (int) (R * 2.6);
-                g2.fillOval((int) (cx - d / 2.0), (int) (cy - d / 2.0), d, d);
-                g2.setComposite(prev);
-            }
-        }
-        // Pulsating rim accent arc: cyan -> magenta (PAL_A[0] / PAL_A[4]).
-        double arcR = R * 1.12;
-        double head = 90.0 - (s.ringTime * 140.0 % 360.0);
-        accentArc.setArc(cx - arcR, cy - arcR, arcR * 2, arcR * 2, head, 75, Arc2D.OPEN);
-        g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.85f));
-        g2.setPaint(wirePaint);
-        g2.setStroke(ACCENT_STROKE);
-        g2.draw(accentArc);
-        // Indicator dot riding the arc head in magenta.
-        double a = Math.toRadians(head + 75);
-        double dx = cx + Math.cos(a) * arcR, dy = cy - Math.sin(a) * arcR;
-        g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.95f));
-        g2.setColor(Theme.PAL_A[4]);
-        g2.fillOval((int) (dx - 2.5), (int) (dy - 2.5), 5, 5);
-        g2.setComposite(prev);
-        String label;
-        if (done) {
-            label = "\u2713 Done";
-        } else if (s.companionTotal > 0) {
-            String act = s.companionLabel == null ? "" : s.companionLabel.trim();
-            if (act.length() > 14) act = act.substring(0, 14);
-            label = "\u26A1 Step " + Math.max(1, s.companionStep)
-                    + "/" + s.companionTotal + (act.isEmpty() ? "" : ": " + act);
-        } else {
-            label = "\u25CF Working...";
-        }
-        g2.setFont(BADGE_FONT);
-        FontMetrics fm = g2.getFontMetrics();
-        int tw = fm.stringWidth(label);
-        int pw = Math.min(w - 8, tw + 16);
-        int ph = 18;
-        int px = (w - pw) / 2;
-        int py = h - ph - 6;
-        badgeRect.setRoundRect(px, py, pw, ph, ph, ph);
-        g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.72f));
-        g2.setColor(new Color(6, 12, 20, 210));
-        g2.fill(badgeRect);
-        Color accent = done ? Theme.PAL_A[4] : Theme.PAL_A[0];
-        Color ink = done ? Theme.PAL_A[4] : Theme.PAL_B[0];
-        g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.9f));
-        g2.setColor(accent);
-        g2.setStroke(BADGE_STROKE);
-        g2.draw(badgeRect);
-        g2.setColor(ink);
-        int tx = px + (pw - tw) / 2;
-        int ty = py + (ph + fm.getAscent() - fm.getDescent()) / 2;
-        g2.drawString(label, tx, ty);
-        g2.setComposite(prev);
     }
 
     private void drawOrbit(Graphics2D g2, double cx, double cy, double R,
@@ -6155,6 +6987,13 @@ final class SiriOverlay {
     private String status = "Listening...";
     private String pendingQuery;
     private MicCapture mic;
+
+    void repaint() {
+        try {
+            if (orb != null) orb.invalidatePaints();
+            if (win != null) win.repaint();
+        } catch (Throwable ignored) {}
+    }
 
     SiriOverlay(ProtonFrame owner, S s, Brain brain) {
         this.owner = owner;
@@ -6677,8 +7516,8 @@ class SiriStage extends JPanel {
         double t = owner.clock();
 
         float breathe = (float) (0.5 + 0.5 * Math.sin(t * 1.55));
-        Color warm = Theme.mix(new Color(0x6A5BFF), new Color(0xFF5BD6), 0.35f + 0.30f * breathe);
-        Color cool = Theme.mix(new Color(0x5AD7FF), new Color(0x8F5BFF),
+        Color warm = Theme.mix(Theme.ACCENT_BLUE, Theme.ACCENT, 0.35f + 0.30f * breathe);
+        Color cool = Theme.mix(Theme.ACCENT_INDIGO, Theme.CYAN_BRIGHT,
                 0.5f + 0.15f * (float) Math.sin(t * 0.7));
 
         // Layered ambient bloom: soft, wide, and darker near the edges.
@@ -6744,9 +7583,9 @@ class SiriStage extends JPanel {
         int py = h - ph - 20;
 
         pill.setRoundRect(px, py, pw, ph, ph, ph);
-        g2.setColor(new Color(8, 8, 14, Theme.clamp255(180 * ui)));
+        g2.setColor(Theme.alpha(Theme.SURFACE, 0.88 * ui));
         g2.fill(pill);
-        g2.setColor(new Color(255, 255, 255, Theme.clamp255(26 * ui)));
+        g2.setColor(Theme.alpha(Theme.BORDER, ui));
         g2.setStroke(hairline);
         g2.draw(pill);
 
@@ -6755,13 +7594,15 @@ class SiriStage extends JPanel {
         int midY = py + ph / 2;
         float lvl = owner.level();
         float tp = owner.thinkPhase();
+        boolean listening = label.startsWith("Listening");
+        Color barCol = listening ? Theme.CYAN_BRIGHT : Theme.ACCENT;
         for (int k = 0; k < 3; k++) {
             double amp;
             if (label.startsWith("Thinking")) {
                 amp = 0.45 + 0.28 * Math.sin(t * 2.4 + k * 1.4);
             } else if (label.startsWith("Speaking")) {
                 amp = 0.38 + 0.56 * lvl;
-            } else if (label.startsWith("Listening")) {
+            } else if (listening) {
                 amp = 0.28 + 0.72 * lvl;
             } else {
                 amp = 0.22 + tp * 0.30;
@@ -6771,14 +7612,13 @@ class SiriStage extends JPanel {
             if (bh > 18) bh = 18;
             bar.setRoundRect(bx + k * 5, midY - bh / 2f, 2.6f, bh, 2.6f, 2.6f);
             float ba = 0.55f + 0.45f * (float) Math.sin(t * 3.1 + k);
-            g2.setColor(new Color(158, 150, 255, Theme.clamp255(255 * ba * ui)));
+            g2.setColor(Theme.alpha(barCol, ba * ui));
             g2.fill(bar);
         }
 
-        Color ink = Theme.mix(new Color(0xC9C3FF), new Color(0xB8ECFF),
+        Color ink = Theme.mix(Theme.ACTIVE_TINT, Theme.TEXT,
                 (float) (0.5 + 0.5 * Math.sin(t * 0.8)));
-        g2.setColor(new Color(ink.getRed(), ink.getGreen(), ink.getBlue(),
-                Theme.clamp255(238 * ui)));
+        g2.setColor(Theme.alpha(ink, 0.95 * ui));
         int tx = bx + 22;
         int ty = py + (ph + fm.getAscent() - fm.getDescent()) / 2;
         g2.drawString(label, tx, ty);
@@ -6794,26 +7634,24 @@ class SiriStage extends JPanel {
 @SuppressWarnings("serial")
 class ProtonIDE extends JFrame {
 
-    private static final Color WIN_BG   = new Color(0x070612);
-    private static final Color HDR_BG   = new Color(0x0B0A1A);
-    private static final Color ED_BG    = new Color(0x0A0916);
-    private static final Color GUT_BG   = new Color(0x080712);
-    private static final Color CON_HDR  = new Color(0x0D0B1C);
-    private static final Color CON_BG   = new Color(0x06050E);
-    private static final Color STAT_BG  = new Color(0x080714);
-    private static final Color DIV_BG   = new Color(0x141226);
+    private static final Color WIN_BG   = new Color(0x08090F);
+    private static final Color HDR_BG   = new Color(0x11131D);
+    private static final Color ED_BG    = new Color(0x0A0C14);
+    private static final Color GUT_BG   = new Color(0x08090F);
+    private static final Color CON_HDR  = new Color(0x11131D);
+    private static final Color CON_BG   = new Color(0x08090F);
+    private static final Color STAT_BG  = new Color(0x0D101B);
+    private static final Color DIV_BG   = new Color(0x252A3D);
 
-    private static final Color LINE     = new Color(255, 255, 255, 18);
-    private static final Color TEXT     = new Color(0xE2E8F0);
+    private static final Color LINE     = new Color(0x252A3D);
+    private static final Color TEXT     = new Color(0xF8FAFC);
     private static final Color MUTED    = new Color(0x64748B);
-    private static final Color ACCENT   = new Color(0x38BDF8);
-    private static final Color VIOLET   = new Color(0x8B5CF6);
     private static final Color ADD_FG   = new Color(0x86EFAC);
     private static final Color DEL_FG   = new Color(0xFCA5A5);
-    private static final Color ADD_BG   = new Color(34, 197, 94, 46);
-    private static final Color DEL_BG   = new Color(239, 68, 68, 46);
+    private static final Color ADD_BG   = new Color(34, 197, 94, 42);
+    private static final Color DEL_BG   = new Color(239, 68, 68, 42);
     static final Color OK  = new Color(0x34D399);
-    static final Color ERR = new Color(0xFB7185);
+    static final Color ERR = new Color(0xEF4444);
 
     private static final Color WARN = new Color(0xFBBF24);
 
@@ -6932,17 +7770,21 @@ class ProtonIDE extends JFrame {
 
         JPanel root = new JPanel(new BorderLayout()) {
             @Override public void paint(Graphics g) {
-                Graphics2D g2 = (Graphics2D) g.create();
-                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                Graphics2D g2 = UiKit.aa(g);
                 int w = getWidth(), h = getHeight();
-                RoundRectangle2D clipShape = new RoundRectangle2D.Float(1f, 1f, w - 2f, h - 2f, 17, 17);
-                Shape oldClip = g2.getClip();
-                g2.setClip(clipShape);
-                super.paint(g2);
-                g2.setClip(oldClip);
-                g2.setColor(new Color(255, 255, 255, 31));
-                g2.setStroke(new BasicStroke(1f));
-                g2.draw(new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 18, 18));
+                boolean isMax = (ProtonIDE.this.getExtendedState() & Frame.MAXIMIZED_BOTH) != 0;
+                if (isMax) {
+                    super.paint(g2);
+                } else {
+                    RoundRectangle2D clipShape = new RoundRectangle2D.Float(1f, 1f, w - 2f, h - 2f, 17, 17);
+                    Shape oldClip = g2.getClip();
+                    g2.setClip(clipShape);
+                    super.paint(g2);
+                    g2.setClip(oldClip);
+                    g2.setColor(Theme.BORDER);
+                    g2.setStroke(new BasicStroke(1f));
+                    g2.draw(new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 18, 18));
+                }
                 g2.dispose();
             }
             @Override protected void paintComponent(Graphics g) {
@@ -6950,9 +7792,6 @@ class ProtonIDE extends JFrame {
                 int w = getWidth(), h = getHeight();
                 g2.setColor(WIN_BG);
                 g2.fillRect(0, 0, w, h);
-                g2.setPaint(new GradientPaint(0, 0, new Color(255, 255, 255, 16),
-                        0, 48, new Color(255, 255, 255, 0)));
-                g2.fillRect(0, 0, w, 48);
                 g2.dispose();
             }
         };
@@ -7075,7 +7914,7 @@ class ProtonIDE extends JFrame {
         code.setForeground(TEXT);
         code.setFont(new Font(MONO, Font.PLAIN, editorFontSize));
         code.setBorder(new EmptyBorder(12, 12, 12, 12));
-        code.setCaretColor(ACCENT);
+        code.setCaretColor(Theme.ACCENT);
         code.setSelectionColor(new Color(0x283A63));
         code.setSelectedTextColor(TEXT);
 
@@ -7241,7 +8080,7 @@ class ProtonIDE extends JFrame {
                         Graphics2D g2 = (Graphics2D) g.create();
                         int w = getWidth(), h = getHeight();
                         if (hover) {
-                            g2.setPaint(new GradientPaint(0, 0, ACCENT, w, 0, VIOLET));
+                            g2.setPaint(new GradientPaint(0, 0, Theme.ACCENT, w, 0, Theme.ACCENT_INDIGO));
                         } else {
                             g2.setColor(DIV_BG);
                         }
@@ -7331,10 +8170,38 @@ class ProtonIDE extends JFrame {
         });
 
         initShortcuts(root);
+        addComponentListener(new ComponentAdapter() {
+            @Override public void componentResized(ComponentEvent e) { updateIdeShape(); }
+        });
+        addWindowStateListener(e -> updateIdeShape());
+        updateIdeShape();
         IdeTab initial = createTab("Main.java", "java", null);
         tabs.add(initial);
         switchToTab(initial);
         tabBar.rebuild();
+    }
+
+    void updateIdeShape() {
+        try {
+            boolean isMax = (getExtendedState() & Frame.MAXIMIZED_BOTH) != 0;
+            int w = getWidth(), h = getHeight();
+            if (isMax || w <= 0 || h <= 0) {
+                setShape(null);
+            } else {
+                setShape(new RoundRectangle2D.Double(0, 0, w, h, 18, 18));
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    void refreshThemeColors() {
+        try {
+            code.setCaretColor(Theme.ACCENT);
+            stdinField.setCaretColor(Theme.ACCENT);
+            tabBar.repaint();
+            langPill.repaint();
+            statusPill.repaint();
+            repaint();
+        } catch (Throwable ignored) {}
     }
 
     private void initShortcuts(JComponent root) {
@@ -7667,7 +8534,7 @@ class ProtonIDE extends JFrame {
             }
             updateHeaderState();
             tabBar.rebuild();
-            status("THINKING", ACCENT);
+            status("THINKING", Theme.ACCENT);
             showWindow();
         });
     }
@@ -7736,7 +8603,7 @@ class ProtonIDE extends JFrame {
                 IdeTab existing = findTabByFile(f);
                 if (existing != null) {
                     switchToTab(existing);
-                    status("OPENED", ACCENT);
+                    status("OPENED", Theme.ACCENT);
                     showWindow();
                     return;
                 }
@@ -7792,7 +8659,7 @@ class ProtonIDE extends JFrame {
             if (animate && lines.length > 0) {
                 revealLines = lines;
                 revealAt = 0;
-                status("WRITING", ACCENT);
+                status("WRITING", Theme.ACCENT);
                 reveal = new javax.swing.Timer(16, e -> {
                     updatingDoc = true;
                     try {
@@ -7895,7 +8762,7 @@ class ProtonIDE extends JFrame {
             gutter.repaint();
             tabBar.repaint();
             updateFooterMeta();
-            status("DIFF +" + adds + " -" + dels, ACCENT);
+            status("DIFF +" + adds + " -" + dels, Theme.ACCENT);
             code.setCaretPosition(0);
             code.repaint();
             if (summary != null && !summary.isEmpty()) {
@@ -7968,14 +8835,23 @@ class ProtonIDE extends JFrame {
     }
 
     private void openFileAction() {
-        File curDir = activeFile != null && activeFile.getParentFile() != null
+        final File curDir = activeFile != null && activeFile.getParentFile() != null
                 ? activeFile.getParentFile()
                 : Brain.workspaceDir();
-        FileDialog dlg = new FileDialog(this, "Open File", FileDialog.LOAD);
-        if (curDir != null && curDir.isDirectory()) dlg.setDirectory(curDir.getAbsolutePath());
-        dlg.setVisible(true);
-        if (dlg.getFile() == null) return;
-        openFile(new File(dlg.getDirectory(), dlg.getFile()));
+        openBtn.setEnabled(false);
+        Thread th = new Thread(() -> {
+            try {
+                List<File> chosen = UiKit.openNativeFilePicker(ProtonIDE.this, false, curDir);
+                if (chosen != null && !chosen.isEmpty()) {
+                    File pick = chosen.get(0);
+                    SwingUtilities.invokeLater(() -> openFile(pick));
+                }
+            } finally {
+                SwingUtilities.invokeLater(() -> openBtn.setEnabled(true));
+            }
+        }, "proton-ide-open");
+        th.setDaemon(true);
+        th.start();
     }
 
     private void saveAction() {
@@ -8178,8 +9054,8 @@ class ProtonIDE extends JFrame {
 
         debugBtn.setEnabled(false);
         debugBtn.setText("Debugging\u2026");
-        status("DEBUGGING\u2026", VIOLET);
-        appendConsole("[debug] Sending " + fname + " to PROTON...\n", ACCENT);
+        status("DEBUGGING\u2026", Theme.ACCENT_INDIGO);
+        appendConsole("[debug] Sending " + fname + " to PROTON...\n", Theme.ACCENT);
         if (thHook != null) thHook.accept(true);
 
         Thread th = new Thread(() -> {
@@ -8416,7 +9292,7 @@ class ProtonIDE extends JFrame {
         if (cmd == null) return true;
 
         clearConsolePreserveErrors(false);
-        status("COMPILING\u2026", ACCENT);
+        status("COMPILING\u2026", Theme.ACCENT);
         appendConsole("$ " + String.join(" ", cmd) + "\n", MUTED);
 
         StringBuilder errBuf = new StringBuilder();
@@ -8549,7 +9425,7 @@ class ProtonIDE extends JFrame {
             return;
         }
 
-        status("RUNNING", ACCENT);
+        status("RUNNING", Theme.ACCENT);
         appendConsole("$ " + String.join(" ", cmd) + "\n", MUTED);
 
         StringBuilder errBuf = new StringBuilder();
@@ -8669,7 +9545,7 @@ class ProtonIDE extends JFrame {
             OutputStream os = p.getOutputStream();
             os.write((line + System.lineSeparator()).getBytes(StandardCharsets.UTF_8));
             os.flush();
-            appendConsole("> " + line + "\n", ACCENT);
+            appendConsole("> " + line + "\n", Theme.ACCENT);
         } catch (Throwable ex) {
             appendConsole("stdin error: " + ex.getMessage() + "\n", ERR);
         }
@@ -9194,16 +10070,16 @@ class ProtonIDE extends JFrame {
                 g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
                 int w = getWidth(), h = getHeight();
                 boolean active = (tab == activeTab);
-                Color bg = active ? new Color(0x131126) : (hover ? new Color(0x111022) : new Color(0x0B0A18));
+                Color bg = active ? Theme.ELEVATED : (hover ? new Color(0x151927) : HDR_BG);
                 RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 8f, 8f);
                 g2.setColor(bg);
                 g2.fill(rr);
-                g2.setColor(new Color(255, 255, 255, active ? 32 : 16));
+                g2.setColor(active ? Theme.BORDER_FOCUS : LINE);
                 g2.draw(rr);
                 if (active) {
                     Shape prev = g2.getClip();
                     g2.setClip(rr);
-                    g2.setPaint(new GradientPaint(0, 0, ACCENT, w, 0, VIOLET));
+                    g2.setColor(Theme.ACCENT);
                     g2.fillRect(0, 0, w, 2);
                     g2.setClip(prev);
                 }
@@ -9234,7 +10110,7 @@ class ProtonIDE extends JFrame {
                 g2.setClip(prevClip);
 
                 if (tab.dirty) {
-                    g2.setColor(ACCENT);
+                    g2.setColor(Theme.ACCENT);
                     g2.fill(new Ellipse2D.Float(closeX - 10f, h / 2f - 3f, 6f, 6f));
                 }
 
@@ -9306,7 +10182,7 @@ class ProtonIDE extends JFrame {
             queryField.setOpaque(false);
             queryField.setBorder(new EmptyBorder(2, 4, 2, 4));
             queryField.setForeground(TEXT);
-            queryField.setCaretColor(ACCENT);
+            queryField.setCaretColor(Theme.ACCENT);
             queryField.setSelectionColor(new Color(0x283A63));
             queryField.setSelectedTextColor(TEXT);
             queryField.setFont(new Font(MONO, Font.PLAIN, 12));
@@ -9564,13 +10440,13 @@ class ProtonIDE extends JFrame {
             g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
             int w = getWidth(), h = getHeight();
             RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 12f, 12f);
-            g2.setColor(new Color(56, 189, 248, 30));
+            g2.setColor(Theme.alpha(Theme.ACCENT, 0.14));
             g2.fill(rr);
-            g2.setColor(new Color(56, 189, 248, 76));
+            g2.setColor(Theme.alpha(Theme.ACCENT, 0.36));
             g2.setStroke(new BasicStroke(1f));
             g2.draw(rr);
             g2.setFont(Fnt.get(Font.BOLD, 10f));
-            g2.setColor(ACCENT);
+            g2.setColor(Theme.ACCENT);
             FontMetrics fm = g2.getFontMetrics();
             g2.drawString(text, (w - fm.stringWidth(text)) / 2, (h + fm.getAscent() - fm.getDescent()) / 2);
             g2.dispose();
@@ -9640,8 +10516,8 @@ class ProtonIDE extends JFrame {
         StdinField() {
             setOpaque(false);
             setForeground(new Color(0xE2E8F0));
-            setCaretColor(ACCENT);
-            setSelectionColor(Theme.alpha(VIOLET, 0.35));
+            setCaretColor(Theme.ACCENT);
+            setSelectionColor(Theme.BORDER_HOVER);
             setSelectedTextColor(Color.WHITE);
             setFont(new Font(MONO, Font.PLAIN, 12));
             setBorder(BorderFactory.createEmptyBorder(6, 26, 6, 12));
@@ -9656,16 +10532,16 @@ class ProtonIDE extends JFrame {
             g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
             int w = getWidth(), h = getHeight();
             RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 16f, 16f);
-            g2.setColor(new Color(0x0D0C1D));
+            g2.setColor(Theme.ELEVATED);
             g2.fill(rr);
-            g2.setColor(focused ? Theme.alpha(ACCENT, 0.65) : new Color(255, 255, 255, 26));
+            g2.setColor(focused ? Theme.BORDER_FOCUS : LINE);
             g2.setStroke(new BasicStroke(1f));
             g2.draw(rr);
 
             FontMetrics fm = g2.getFontMetrics(getFont());
             int baseY = (h + fm.getAscent() - fm.getDescent()) / 2;
             g2.setFont(new Font(MONO, Font.BOLD, 13));
-            g2.setColor(ACCENT);
+            g2.setColor(Theme.ACCENT);
             g2.drawString("\u203A", 11, baseY);
 
             if (getText().isEmpty()) {
@@ -9760,29 +10636,26 @@ class ProtonIDE extends JFrame {
             Color fg = TEXT;
 
             switch (variant) {
-                case PRIMARY:
-                    g2.setPaint(new LinearGradientPaint(0, 0, w, 0,
-                            new float[]{0f, 1f},
-                            new Color[]{new Color(0x38BDF8), new Color(0x6366F1)}));
+                case PRIMARY: {
+                    Color c1 = hover ? Theme.ACCENT_BLUE : Theme.CTA_START;
+                    Color c2 = hover ? Theme.ACCENT_INDIGO : Theme.CTA_END;
+                    g2.setPaint(new LinearGradientPaint(0, 0, w, h, new float[]{0f, 1f}, new Color[]{c1, c2}));
                     g2.fill(rr);
-                    if (hover) {
-                        g2.setColor(new Color(255, 255, 255, 28));
-                        g2.fill(rr);
-                    }
-                    border = new Color(255, 255, 255, hover ? 120 : 60);
-                    fg = Color.WHITE;
+                    border = hover ? Theme.BORDER_FOCUS : Theme.alpha(Theme.ACTIVE_TINT, 0.28);
+                    fg = Theme.CTA_TEXT;
                     break;
+                }
                 case CYAN:
-                    g2.setColor(Theme.alpha(ACCENT, hover ? 0.24 : 0.13));
+                    g2.setColor(Theme.alpha(Theme.ACCENT, hover ? 0.24 : 0.13));
                     g2.fill(rr);
-                    border = Theme.alpha(ACCENT, hover ? 0.65 : 0.40);
-                    fg = new Color(0xBAE6FD);
+                    border = Theme.alpha(Theme.ACCENT, hover ? 0.65 : 0.40);
+                    fg = Theme.ACTIVE_TINT;
                     break;
                 case VIOLET:
-                    g2.setColor(Theme.alpha(ProtonIDE.VIOLET, hover ? 0.25 : 0.14));
+                    g2.setColor(Theme.alpha(Theme.ACCENT_INDIGO, hover ? 0.25 : 0.14));
                     g2.fill(rr);
-                    border = Theme.alpha(ProtonIDE.VIOLET, hover ? 0.68 : 0.42);
-                    fg = new Color(0xE9D5FF);
+                    border = Theme.alpha(Theme.ACCENT_INDIGO, hover ? 0.68 : 0.42);
+                    fg = Theme.mix(Theme.ACCENT_INDIGO, Color.WHITE, 0.55f);
                     break;
                 case SUCCESS:
                     g2.setColor(Theme.alpha(OK, 0.22));
@@ -9797,14 +10670,16 @@ class ProtonIDE extends JFrame {
                     fg = new Color(0xFFE4E6);
                     break;
                 case SUBTLE:
-                    g2.setColor(new Color(255, 255, 255, hover ? 20 : 8));
+                    g2.setColor(hover ? Theme.ELEVATED : Theme.SURFACE);
                     g2.fill(rr);
-                    border = new Color(255, 255, 255, hover ? 44 : 18);
+                    border = hover ? Theme.BORDER_HOVER : LINE;
                     fg = hover ? TEXT : MUTED;
                     break;
                 default:
-                    g2.setColor(new Color(255, 255, 255, hover ? 24 : 13));
+                    g2.setColor(hover ? Theme.BORDER : Theme.ELEVATED);
                     g2.fill(rr);
+                    border = hover ? Theme.BORDER_HOVER : LINE;
+                    fg = Theme.BTN_SEC_TEXT;
                     break;
             }
             g2.setColor(border);
@@ -10474,75 +11349,209 @@ class ProtonIDE extends JFrame {
 }
 
 /* =============================================================== */
-/*  CORNER MINI-ORB COMPANION HUD (Picture-in-Picture Task Mode)   */
+/*  ACTION PILL OVERLAY (Floating Top-Center Non-Focusable HUD)    */
 /* =============================================================== */
 
 @SuppressWarnings("serial")
-class MiniCompanionOverlay extends JWindow {
-    static final int SIZE = 150;
+class ActionPillOverlay extends JWindow {
+    static final int W = 340;
+    static final int H = 42;
+    private static volatile ActionPillOverlay activeInstance;
+    private static volatile boolean captureSuspended = false;
 
     private final S s;
-    private final OrbPanel miniOrb;
-    private final javax.swing.Timer miniTicker;
     private final Runnable onAbort;
+    private final Runnable onRestore;
+    private final javax.swing.Timer pulseTimer;
+    private javax.swing.Timer hideTimer;
+    private boolean hoverStop = false;
+    private boolean hoverPill = false;
+    private final Rectangle stopR = new Rectangle();
 
-    MiniCompanionOverlay(Window owner, S s, Runnable onAbort) {
-        super(owner);
+    ActionPillOverlay(S s, Runnable onAbort, Runnable onRestore) {
+        super((Frame) null);
+        activeInstance = this;
         this.s = s;
         this.onAbort = onAbort;
+        this.onRestore = onRestore;
         setAlwaysOnTop(true);
-        // Never steal keyboard focus from the app PROTON is driving.
         setFocusableWindowState(false);
-        setBackground(new Color(0, 0, 0, 0));
-        setSize(SIZE, SIZE);
+        try { setAutoRequestFocus(false); } catch (Throwable ignored) {}
+        try { setBackground(new Color(0, 0, 0, 0)); } catch (Throwable ignored) { setBackground(Theme.SURFACE); }
+        setSize(W, H);
         setLayout(new BorderLayout());
 
-        miniOrb = new OrbPanel(s);
-        miniOrb.setOpaque(false);
-        add(miniOrb, BorderLayout.CENTER);
+        JComponent pill = new JComponent() {
+            {
+                setOpaque(false);
+                setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                MouseAdapter ma = new MouseAdapter() {
+                    @Override public void mouseMoved(MouseEvent e) {
+                        boolean hs = stopR.contains(e.getPoint());
+                        boolean hp = !hs;
+                        if (hs != hoverStop || hp != hoverPill) {
+                            hoverStop = hs; hoverPill = hp; repaint();
+                        }
+                    }
+                    @Override public void mouseExited(MouseEvent e) {
+                        if (hoverStop || hoverPill) {
+                            hoverStop = false; hoverPill = false; repaint();
+                        }
+                    }
+                    @Override public void mouseClicked(MouseEvent e) {
+                        if (!SwingUtilities.isLeftMouseButton(e)) return;
+                        if (stopR.contains(e.getPoint())) {
+                            if (ActionPillOverlay.this.onAbort != null) ActionPillOverlay.this.onAbort.run();
+                        } else {
+                            if (ActionPillOverlay.this.onRestore != null) ActionPillOverlay.this.onRestore.run();
+                        }
+                    }
+                };
+                addMouseListener(ma);
+                addMouseMotionListener(ma);
+            }
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, h, h);
+                g2.setColor(Theme.SURFACE);
+                g2.fill(rr);
+                g2.setColor(hoverPill ? Theme.BORDER_FOCUS : Theme.BORDER);
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(rr);
 
-        MouseAdapter abort = new MouseAdapter() {
-            @Override public void mouseClicked(MouseEvent e) {
-                Runnable r = MiniCompanionOverlay.this.onAbort;
-                if (r != null) r.run();
+                boolean done = s.companionDone;
+                Color dotCol = done ? new Color(0x22C55E) : Theme.ACCENT;
+                double pulse = done ? 1.0 : (0.55 + 0.45 * Math.sin(System.currentTimeMillis() / 240.0));
+                int dx = 18, cy = h / 2;
+                g2.setColor(Theme.alpha(dotCol, 0.25 * pulse));
+                g2.fill(new Ellipse2D.Double(dx - 7, cy - 7, 14, 14));
+                g2.setColor(dotCol);
+                g2.fill(new Ellipse2D.Double(dx - 4, cy - 4, 8, 8));
+
+                int sbW = 54, sbH = 26;
+                int sbX = w - 10 - sbW, sbY = (h - sbH) / 2;
+                stopR.setBounds(sbX, sbY, sbW, sbH);
+
+                if (!done) {
+                    RoundRectangle2D srr = new RoundRectangle2D.Float(sbX, sbY, sbW, sbH, sbH, sbH);
+                    g2.setColor(hoverStop ? Theme.alpha(Theme.ERR, 0.26) : Theme.ELEVATED);
+                    g2.fill(srr);
+                    g2.setColor(hoverStop ? Theme.ERR : Theme.BORDER);
+                    g2.setStroke(new BasicStroke(1f));
+                    g2.draw(srr);
+                    g2.setFont(Fnt.get(Font.BOLD, 11f));
+                    g2.setColor(hoverStop ? Color.WHITE : Theme.TEXT2);
+                    FontMetrics sfm = g2.getFontMetrics();
+                    g2.drawString("Stop", sbX + (sbW - sfm.stringWidth("Stop")) / 2,
+                            sbY + (sbH + sfm.getAscent() - sfm.getDescent()) / 2);
+                }
+
+                String label;
+                if (done) {
+                    label = "Done";
+                } else {
+                    String act = s.companionLabel == null ? "" : s.companionLabel.trim();
+                    if (s.companionTotal > 0 && s.companionStep > 0) {
+                        label = s.companionStep + "/" + s.companionTotal
+                                + (act.isEmpty() ? "" : " \u00B7 " + act);
+                    } else {
+                        label = act.isEmpty() ? "Working..." : act;
+                    }
+                }
+                int textX = 34;
+                int maxW = (done ? w - 16 : sbX - 10) - textX;
+                g2.setFont(Fnt.get(Font.BOLD, 12f));
+                g2.setColor(done ? new Color(0x86EFAC) : Theme.TEXT);
+                FontMetrics tfm = g2.getFontMetrics();
+                if (tfm.stringWidth(label) > maxW && maxW > 20) {
+                    while (label.length() > 3 && tfm.stringWidth(label + "\u2026") > maxW) {
+                        label = label.substring(0, label.length() - 1);
+                    }
+                    label = label + "\u2026";
+                }
+                g2.drawString(label, textX, cy + (tfm.getAscent() - tfm.getDescent()) / 2);
+                g2.dispose();
             }
         };
-        addMouseListener(abort);
-        miniOrb.addMouseListener(abort);
+        add(pill, BorderLayout.CENTER);
 
-        miniTicker = new javax.swing.Timer(16, e -> {
-            if (isVisible()) miniOrb.repaint();
+        pulseTimer = new javax.swing.Timer(40, e -> {
+            if (isVisible()) repaint();
         });
-        miniTicker.setCoalesce(true);
-        miniTicker.start();
-
-        positionBottomRight();
+        pulseTimer.setCoalesce(true);
+        positionTopCenter();
     }
 
-    void positionBottomRight() {
+    void positionTopCenter() {
         try {
-            Dimension scr = Toolkit.getDefaultToolkit().getScreenSize();
-            int pad = 24;
-            int x = scr.width - SIZE - pad;
-            int y = scr.height - SIZE - pad - 48; // clamped above Windows taskbar
-            if (x < 0) x = 0;
-            if (y < 0) y = 0;
+            Rectangle scr = GraphicsEnvironment.getLocalGraphicsEnvironment()
+                    .getDefaultScreenDevice().getDefaultConfiguration().getBounds();
+            int x = scr.x + (scr.width - W) / 2;
+            int y = scr.y + 18;
             setLocation(x, y);
         } catch (Throwable ignored) {}
     }
 
     void showOverlay() {
-        positionBottomRight();
-        setVisible(true);
-        miniOrb.repaint();
+        if (hideTimer != null) hideTimer.stop();
+        positionTopCenter();
+        if (!isVisible()) setVisible(true);
+        if (!pulseTimer.isRunning()) pulseTimer.start();
+        repaint();
+    }
+
+    void showDoneThenHide() {
+        if (hideTimer != null) hideTimer.stop();
+        repaint();
+        hideTimer = new javax.swing.Timer(900, e -> hideOverlay());
+        hideTimer.setRepeats(false);
+        hideTimer.start();
     }
 
     void hideOverlay() {
-        setVisible(false);
+        captureSuspended = false;
+        if (hideTimer != null) hideTimer.stop();
+        if (pulseTimer.isRunning()) pulseTimer.stop();
+        if (isVisible()) setVisible(false);
+    }
+
+    static boolean suspendForCapture() {
+        ActionPillOverlay p = activeInstance;
+        if (p == null) return false;
+        final boolean[] was = {false};
+        try {
+            Runnable r = () -> {
+                if (p.isVisible()) {
+                    p.setVisible(false);
+                    captureSuspended = true;
+                    was[0] = true;
+                }
+            };
+            if (SwingUtilities.isEventDispatchThread()) r.run();
+            else SwingUtilities.invokeAndWait(r);
+            if (was[0]) Thread.sleep(75);
+        } catch (Throwable ignored) {}
+        return was[0];
+    }
+
+    static void resumeForCapture() {
+        if (!captureSuspended) return;
+        captureSuspended = false;
+        ActionPillOverlay p = activeInstance;
+        if (p != null) {
+            SwingUtilities.invokeLater(() -> {
+                if (!p.isVisible()) {
+                    p.positionTopCenter();
+                    p.setVisible(true);
+                }
+            });
+        }
     }
 
     void disposeOverlay() {
-        try { miniTicker.stop(); } catch (Throwable ignored) {}
+        if (activeInstance == this) activeInstance = null;
+        hideOverlay();
         try { dispose(); } catch (Throwable ignored) {}
     }
 }
@@ -10556,8 +11565,53 @@ class StatusPanel extends JPanel {
     StatusPanel(S s) {
         this.s = s;
         setOpaque(false);
-        setPreferredSize(new Dimension(100, 68));
+        setPreferredSize(new Dimension(100, 78));
         for (int i = 0; i < N; i++) scales[i] = 0.06f;
+    }
+
+    private static List<String> wrapCaption(String text, FontMetrics fm, int maxW, int maxLines) {
+        List<String> out = new ArrayList<>();
+        if (text == null) return out;
+        String clean = text.replaceAll("\\s+", " ").trim();
+        if (clean.isEmpty()) return out;
+        String[] words = clean.split(" ");
+        StringBuilder line = new StringBuilder();
+        int wi = 0;
+        while (wi < words.length && out.size() < maxLines) {
+            String word = words[wi];
+            if (line.length() == 0) {
+                while (word.length() > 1 && fm.stringWidth(word) > maxW) {
+                    int cut = word.length();
+                    while (cut > 1 && fm.stringWidth(word.substring(0, cut)) > maxW) cut--;
+                    out.add(word.substring(0, cut));
+                    word = word.substring(cut);
+                    if (out.size() >= maxLines) break;
+                }
+                if (out.size() < maxLines) line.append(word);
+                wi++;
+            } else {
+                String cand = line + " " + word;
+                if (fm.stringWidth(cand) <= maxW) {
+                    line.append(' ').append(word);
+                    wi++;
+                } else {
+                    out.add(line.toString());
+                    line.setLength(0);
+                }
+            }
+        }
+        if (line.length() > 0 && out.size() < maxLines) {
+            out.add(line.toString());
+        }
+        if (wi < words.length && !out.isEmpty()) {
+            int last = out.size() - 1;
+            String ln = out.get(last);
+            while (ln.length() > 1 && fm.stringWidth(ln + "\u2026") > maxW) {
+                ln = ln.substring(0, ln.length() - 1).trim();
+            }
+            out.set(last, ln + "\u2026");
+        }
+        return out;
     }
 
     private void updateBars() {
@@ -10585,27 +11639,21 @@ class StatusPanel extends JPanel {
     }
 
     protected void paintComponent(Graphics g) {
-        Graphics2D g2 = (Graphics2D) g.create();
-        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        Graphics2D g2 = UiKit.aa(g);
         updateBars();
         int w = getWidth();
         float tp = s.thinkPhase;
-        // Kinetic morph: peripheral chrome cross-fades as the window compresses.
-        float fade = 1f - s.morphProgress;
-        if (fade <= 0.01f) { g2.dispose(); return; }
-        if (fade < 1f) g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, fade));
 
         int barW = 3, gap = 3;
         int totalW = N * barW + (N - 1) * gap;
         int startX = (w - totalW) / 2;
-        int waveH = 30;
+        int waveH = 24;
         int midY = waveH / 2;
         float maxH = waveH * 0.94f;
 
-        Color cTop = Theme.mix(new Color(0xFF8CE0), new Color(0x8CE9FF), tp);
-        Color cMid = Theme.mix(new Color(0xA855F7), new Color(0x5AA7FF), tp);
-        Color cBot = Theme.mix(new Color(0x2B6BFF), new Color(0x3D6BFF), tp);
+        Color cTop = s.micActive ? Theme.CYAN_BRIGHT : Theme.mix(Theme.ACTIVE_TINT, Theme.mix(Color.WHITE, Theme.ACCENT, 0.30f), tp);
+        Color cMid = s.micActive ? Theme.ACCENT      : Theme.mix(Theme.ACCENT_BLUE, Theme.ACCENT, tp);
+        Color cBot = s.micActive ? Theme.ACCENT_BLUE : Theme.mix(Theme.ACCENT_INDIGO, Theme.CTA_END, tp);
 
         for (int i = 0; i < N; i++) {
             float sc = scales[i];
@@ -10624,15 +11672,15 @@ class StatusPanel extends JPanel {
         Color hintCol;
         if (tp > 0.4f) {
             hintText = "Deep reasoning \u2014 analysing context and options";
-            hintCol  = new Color(0x7CC4FF);
+            hintCol  = Theme.TEXT2;
         } else if (s.micActive) {
             if (!s.micLive)       hintText = "Starting microphone\u2026";
             else if (s.micHeard)  hintText = "Hearing you \u2014 pause and I'll respond";
             else                  hintText = "Listening \u2014 go ahead, I'll respond when you pause";
-            hintCol = new Color(0xB98BFF);
+            hintCol = Theme.OK;
         } else if (s.speaking) {
             hintText = "Speaking \u2014 tap the microphone to interrupt";
-            hintCol  = new Color(0xB98BFF);
+            hintCol  = Theme.ACTIVE_TINT;
         } else {
             hintText = "Tap the microphone and speak, or press / to type";
             hintCol  = Theme.TEXT3;
@@ -10640,26 +11688,26 @@ class StatusPanel extends JPanel {
         Font hf = Fnt.get(Font.PLAIN, 12.5f);
         g2.setFont(hf);
         FontMetrics hfm = g2.getFontMetrics();
-        int hy = waveH + 12 + hfm.getAscent();
+        int hy = waveH + 10 + hfm.getAscent();
         if (s.hintAlpha > 0.01f) {
             g2.setColor(Theme.alpha(hintCol, s.hintAlpha));
             g2.drawString(hintText, (w - hfm.stringWidth(hintText)) / 2, hy);
         }
 
         if (s.transcriptAlpha > 0.01f && s.transcript != null && !s.transcript.isEmpty()) {
-            Font tf = Fnt.get(Font.ITALIC, 12.5f);
+            Font tf = Fnt.get(Font.PLAIN, 13.5f);
             g2.setFont(tf);
             FontMetrics tfm = g2.getFontMetrics();
-            int maxW = Math.min(w - 40, 720);
-            String txt = s.transcript;
-            if (tfm.stringWidth(txt) > maxW) {
-                while (txt.length() > 4 && tfm.stringWidth(txt + "\u2026") > maxW)
-                    txt = txt.substring(0, txt.length() - 1);
-                txt = txt + "\u2026";
+            int maxW = Math.max(180, Math.min(w - 64, 620));
+            List<String> lines = wrapCaption(s.transcript, tfm, maxW, 3);
+            Color baseCol = s.transcriptIsReply ? Theme.CAPTION_TEXT : Theme.TEXT2;
+            g2.setColor(Theme.alpha(baseCol, s.transcriptAlpha));
+            int lineH = Math.max(17, tfm.getHeight() + 2);
+            int startY = waveH + 8 + tfm.getAscent();
+            for (int li = 0; li < lines.size(); li++) {
+                String ln = lines.get(li);
+                g2.drawString(ln, (w - tfm.stringWidth(ln)) / 2, startY + li * lineH);
             }
-            g2.setColor(Theme.alpha(new Color(0x8F8FAE), s.transcriptAlpha));
-            g2.drawString(txt, (w - tfm.stringWidth(txt)) / 2,
-                          waveH + 12 + tfm.getAscent());
         }
         g2.dispose();
     }
@@ -10844,11 +11892,13 @@ final class SnipOverlay extends JWindow {
     private final Rectangle virtualBounds;
     private final java.util.function.Consumer<BufferedImage> onComplete;
     private final java.util.concurrent.atomic.AtomicBoolean finished = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private KeyEventDispatcher escDispatcher;
     private Point anchor;
     private Point current;
 
-    SnipOverlay(Rectangle virtualBounds, BufferedImage capture,
+    SnipOverlay(Frame owner, Rectangle virtualBounds, BufferedImage capture,
                 java.util.function.Consumer<BufferedImage> onComplete) {
+        super(owner);
         this.virtualBounds = virtualBounds;
         this.capture = capture;
         this.onComplete = onComplete;
@@ -10870,15 +11920,14 @@ final class SnipOverlay extends JWindow {
         final int hintTopY = Math.max(18, (primaryBounds.y - virtualBounds.y) + 22);
 
         JPanel canvas = new JPanel() {
-            { setDoubleBuffered(true); setOpaque(true); }
+            { setDoubleBuffered(true); setOpaque(true); setFocusable(true); }
 
             @Override protected void paintComponent(Graphics g) {
                 Graphics2D g2 = (Graphics2D) g.create();
-                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-                g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+                UiKit.aa(g2);
                 int w = getWidth(), h = getHeight();
                 g2.drawImage(capture, 0, 0, w, h, null);
-                g2.setColor(new Color(4, 3, 10, 148));
+                g2.setColor(Theme.alpha(Theme.BG, 0.65));
                 g2.fillRect(0, 0, w, h);
 
                 Rectangle sel = selectionRect();
@@ -10889,8 +11938,8 @@ final class SnipOverlay extends JWindow {
                             sel.x, sel.y, sel.x + sel.width, sel.y + sel.height, null);
                     g2.setClip(prevClip);
 
-                    g2.setPaint(new GradientPaint(sel.x, sel.y, new Color(0x38BDF8),
-                            sel.x + sel.width, sel.y + sel.height, new Color(0x8B5CF6)));
+                    g2.setPaint(new GradientPaint(sel.x, sel.y, Theme.ACCENT,
+                            sel.x + sel.width, sel.y + sel.height, Theme.ACCENT_INDIGO));
                     g2.setStroke(new BasicStroke(1.5f));
                     g2.drawRect(sel.x, sel.y, sel.width, sel.height);
 
@@ -10903,9 +11952,9 @@ final class SnipOverlay extends JWindow {
                         {sel.x + sel.width - 3, sel.y + sel.height - 3}
                     };
                     for (int[] c : corners) {
-                        g2.setColor(new Color(0x070612));
+                        g2.setColor(Theme.BG);
                         g2.fill(new RoundRectangle2D.Float(c[0], c[1], hs, hs, 2f, 2f));
-                        g2.setColor(new Color(0x38BDF8));
+                        g2.setColor(Theme.ACCENT);
                         g2.draw(new RoundRectangle2D.Float(c[0], c[1], hs, hs, 2f, 2f));
                     }
 
@@ -10920,12 +11969,12 @@ final class SnipOverlay extends JWindow {
                             ? (sel.y + sel.height + 8)
                             : Math.max(8, sel.y - dh - 8);
                     RoundRectangle2D drr = new RoundRectangle2D.Float(dx, dy, dw, dh, 11f, 11f);
-                    g2.setColor(new Color(10, 9, 22, 232));
+                    g2.setColor(Theme.alpha(Theme.ELEVATED, 0.92));
                     g2.fill(drr);
-                    g2.setColor(new Color(56, 189, 248, 130));
+                    g2.setColor(Theme.alpha(Theme.ACCENT, 0.57));
                     g2.setStroke(new BasicStroke(1f));
                     g2.draw(drr);
-                    g2.setColor(new Color(0xE2E8F0));
+                    g2.setColor(Theme.TEXT);
                     g2.drawString(dim, dx + 8, dy + (dh + dfm.getAscent() - dfm.getDescent()) / 2);
                 }
 
@@ -10938,13 +11987,12 @@ final class SnipOverlay extends JWindow {
                 int hx = Math.max(12, Math.min(w - hw - 12, hintCenterX - hw / 2));
                 int hy = hintTopY;
                 RoundRectangle2D hrr = new RoundRectangle2D.Float(hx, hy, hw, hh, 16f, 16f);
-                g2.setColor(new Color(10, 9, 22, 228));
+                g2.setColor(Theme.alpha(Theme.SURFACE, 0.92));
                 g2.fill(hrr);
-                g2.setPaint(new GradientPaint(hx, hy, new Color(56, 189, 248, 135),
-                        hx + hw, hy, new Color(139, 92, 246, 135)));
+                g2.setColor(Theme.BORDER);
                 g2.setStroke(new BasicStroke(1f));
                 g2.draw(hrr);
-                g2.setColor(new Color(0xF8FAFC));
+                g2.setColor(Theme.TEXT);
                 g2.drawString(hint, hx + 14, hy + (hh + hfm.getAscent() - hfm.getDescent()) / 2);
                 g2.dispose();
             }
@@ -11004,7 +12052,35 @@ final class SnipOverlay extends JWindow {
         getRootPane().getActionMap().put("snip-cancel", new AbstractAction() {
             @Override public void actionPerformed(ActionEvent e) { complete(null); }
         });
+        escDispatcher = e -> {
+            if (!finished.get() && isVisible()
+                    && e.getID() == KeyEvent.KEY_PRESSED
+                    && e.getKeyCode() == KeyEvent.VK_ESCAPE) {
+                complete(null);
+                return true;
+            }
+            return false;
+        };
+        KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(escDispatcher);
         setContentPane(canvas);
+    }
+
+    @Override public void setVisible(boolean b) {
+        super.setVisible(b);
+        if (b) {
+            toFront();
+            requestFocus();
+            if (getContentPane() != null) getContentPane().requestFocusInWindow();
+        }
+    }
+
+    @Override public void dispose() {
+        KeyEventDispatcher d = escDispatcher;
+        escDispatcher = null;
+        if (d != null) {
+            KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(d);
+        }
+        super.dispose();
     }
 
     Rectangle selectionRect() {
@@ -11105,28 +12181,27 @@ final class ClipboardResultCard extends JWindow {
     ClipboardResultCard() {
         setAlwaysOnTop(true);
         setFocusableWindowState(true);
-        try { setBackground(new Color(0, 0, 0, 0)); } catch (Throwable ignored) { setBackground(new Color(0x070612)); }
+        try { setBackground(new Color(0, 0, 0, 0)); } catch (Throwable ignored) { setBackground(Theme.BG); }
         setSize(440, 260);
         setMinimumSize(new Dimension(340, 200));
 
         JPanel root = new JPanel(new BorderLayout()) {
             @Override public void paint(Graphics g) {
-                Graphics2D g2 = (Graphics2D) g.create();
-                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                Graphics2D g2 = UiKit.aa(g);
                 int w = getWidth(), h = getHeight();
                 RoundRectangle2D clip = new RoundRectangle2D.Float(1f, 1f, w - 2f, h - 2f, 16, 16);
                 Shape oldClip = g2.getClip();
                 g2.setClip(clip);
                 super.paint(g2);
                 g2.setClip(oldClip);
-                g2.setPaint(new GradientPaint(0, 0, new Color(56, 189, 248, 125), w, 0, new Color(139, 92, 246, 125)));
-                g2.setStroke(new BasicStroke(1.1f));
+                g2.setColor(Theme.BORDER);
+                g2.setStroke(new BasicStroke(1f));
                 g2.draw(new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 17, 17));
                 g2.dispose();
             }
             @Override protected void paintComponent(Graphics g) {
                 Graphics2D g2 = (Graphics2D) g.create();
-                g2.setColor(new Color(0x070612));
+                g2.setColor(Theme.BG);
                 g2.fillRect(0, 0, getWidth(), getHeight());
                 g2.dispose();
             }
@@ -11137,9 +12212,9 @@ final class ClipboardResultCard extends JWindow {
         JPanel head = new JPanel(new BorderLayout(8, 0)) {
             @Override protected void paintComponent(Graphics g) {
                 Graphics2D g2 = (Graphics2D) g.create();
-                g2.setColor(new Color(0x0A0916));
+                g2.setColor(Theme.SURFACE);
                 g2.fillRect(0, 0, getWidth(), getHeight());
-                g2.setColor(new Color(255, 255, 255, 22));
+                g2.setColor(Theme.BORDER);
                 g2.drawLine(0, getHeight() - 1, getWidth(), getHeight() - 1);
                 g2.dispose();
             }
@@ -11200,10 +12275,10 @@ final class ClipboardResultCard extends JWindow {
         bodyArea.setEditable(false);
         bodyArea.setLineWrap(true);
         bodyArea.setWrapStyleWord(true);
-        bodyArea.setBackground(new Color(0x070612));
-        bodyArea.setForeground(new Color(0xE2E8F0));
-        bodyArea.setCaretColor(new Color(0x38BDF8));
-        bodyArea.setSelectionColor(new Color(139, 92, 246, 95));
+        bodyArea.setBackground(Theme.BG);
+        bodyArea.setForeground(Theme.BTN_SEC_TEXT);
+        bodyArea.setCaretColor(Theme.ACCENT);
+        bodyArea.setSelectionColor(Theme.BORDER_HOVER);
         bodyArea.setSelectedTextColor(Color.WHITE);
         bodyArea.setFont(Fnt.get(Font.PLAIN, 13f));
         bodyArea.setBorder(new EmptyBorder(10, 14, 10, 12));
@@ -11211,18 +12286,18 @@ final class ClipboardResultCard extends JWindow {
         JScrollPane sp = new JScrollPane(bodyArea);
         sp.setBorder(BorderFactory.createEmptyBorder());
         sp.setViewportBorder(BorderFactory.createEmptyBorder());
-        sp.setBackground(new Color(0x070612));
-        sp.getViewport().setBackground(new Color(0x070612));
-        sp.getVerticalScrollBar().setUI(new ProtonIDE.DarkScrollBarUI(new Color(0x070612)));
-        sp.getHorizontalScrollBar().setUI(new ProtonIDE.DarkScrollBarUI(new Color(0x070612)));
+        sp.setBackground(Theme.BG);
+        sp.getViewport().setBackground(Theme.BG);
+        sp.getVerticalScrollBar().setUI(new ProtonIDE.DarkScrollBarUI(Theme.BG));
+        sp.getHorizontalScrollBar().setUI(new ProtonIDE.DarkScrollBarUI(Theme.BG));
 
         // Footer (44px)
         JPanel foot = new JPanel(new BorderLayout(6, 0)) {
             @Override protected void paintComponent(Graphics g) {
                 Graphics2D g2 = (Graphics2D) g.create();
-                g2.setColor(new Color(0x090814));
+                g2.setColor(Theme.SURFACE);
                 g2.fillRect(0, 0, getWidth(), getHeight());
-                g2.setColor(new Color(255, 255, 255, 18));
+                g2.setColor(Theme.BORDER);
                 g2.drawLine(0, 0, getWidth(), 0);
                 g2.dispose();
             }
@@ -11377,19 +12452,93 @@ final class ClipboardResultCard extends JWindow {
 class DockPanel extends JPanel {
     private final S s;
     final ComposerPanel composer;
-    private static final int COMPOSER_H = 56, TOP_PAD = 14, BASE_DOCK_H = 112;
+    private final JPanel idleChipsBar = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 2));
+    private final JButton clipChipBtn;
+    private final JButton skillsChipBtn;
+    private boolean idleChipsVisible = true;
+    private Runnable onIdeChip, onSnipChip, onClipChip, onSkillsChip;
+    private static final int COMPOSER_H = 52, TOP_PAD = 6, CHIPS_H = 30, BASE_DOCK_H = 96;
 
     DockPanel(S s) {
         this.s = s;
         setOpaque(false);
         setLayout(null);
-        setPreferredSize(new Dimension(100, BASE_DOCK_H));
+        setPreferredSize(new Dimension(100, BASE_DOCK_H + CHIPS_H));
+
+        idleChipsBar.setOpaque(false);
+        idleChipsBar.add(makeIdleChip("IDE", "Open PROTON IDE", () -> { if (onIdeChip != null) onIdeChip.run(); }));
+        idleChipsBar.add(makeIdleChip("Snip", "Capture screen region (Ctrl+Shift+S)", () -> { if (onSnipChip != null) onSnipChip.run(); }));
+        clipChipBtn = makeIdleChip("Clipboard", "Clipboard Quick Actions (Ctrl+Shift+C)", () -> { if (onClipChip != null) onClipChip.run(); });
+        skillsChipBtn = makeIdleChip("Skills", "Manage saved skills", () -> { if (onSkillsChip != null) onSkillsChip.run(); });
+        idleChipsBar.add(clipChipBtn);
+        idleChipsBar.add(skillsChipBtn);
+        add(idleChipsBar);
+
         composer = new ComposerPanel(s);
         add(composer);
     }
 
+    private JButton makeIdleChip(String label, String tip, Runnable action) {
+        JButton b = new JButton(label) {
+            private boolean h = false;
+            {
+                setOpaque(false);
+                setContentAreaFilled(false);
+                setBorderPainted(false);
+                setFocusPainted(false);
+                setForeground(Theme.TEXT2);
+                setFont(Fnt.get(Font.BOLD, 11f));
+                setToolTipText(tip);
+                setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                setBorder(new EmptyBorder(4, 12, 4, 12));
+                addMouseListener(new MouseAdapter() {
+                    @Override public void mouseEntered(MouseEvent e) { h = true; setForeground(Theme.TEXT); repaint(); }
+                    @Override public void mouseExited(MouseEvent e) { h = false; setForeground(Theme.TEXT2); repaint(); }
+                });
+                addActionListener(e -> action.run());
+            }
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), hgt = getHeight();
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, hgt - 1f, 10f, 10f);
+                g2.setColor(h ? Theme.ELEVATED : Theme.SURFACE);
+                g2.fill(rr);
+                g2.setColor(h ? Theme.BORDER_FOCUS : Theme.BORDER);
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(rr);
+                g2.dispose();
+                super.paintComponent(g);
+            }
+        };
+        return b;
+    }
+
+    void setIdleChipActions(Runnable onIde, Runnable onSnip, Runnable onClip, Runnable onSkills) {
+        this.onIdeChip = onIde;
+        this.onSnipChip = onSnip;
+        this.onClipChip = onClip;
+        this.onSkillsChip = onSkills;
+    }
+
+    JButton getClipChip() { return clipChipBtn; }
+    JButton getSkillsChip() { return skillsChipBtn; }
+
+    void setIdleChipsVisible(boolean visible) {
+        this.idleChipsVisible = visible;
+        syncHeight();
+    }
+
+    private boolean showIdleChipsNow() {
+        return idleChipsVisible
+                && s.mode == AppMode.ASSISTANT
+                && !composer.isQuickActionsVisible()
+                && !composer.hasAttachments();
+    }
+
     void syncHeight() {
-        int want = BASE_DOCK_H + composer.topTrayHeight();
+        boolean chips = showIdleChipsNow();
+        if (idleChipsBar.isVisible() != chips) idleChipsBar.setVisible(chips);
+        int want = BASE_DOCK_H + (chips ? CHIPS_H : 0) + composer.topTrayHeight();
         Dimension cur = getPreferredSize();
         if (cur.height != want) {
             setPreferredSize(new Dimension(100, want));
@@ -11402,47 +12551,44 @@ class DockPanel extends JPanel {
 
     public void doLayout() {
         int w = getWidth();
+        boolean chips = showIdleChipsNow();
+        if (idleChipsBar.isVisible() != chips) idleChipsBar.setVisible(chips);
+        int compY = TOP_PAD;
+        if (chips) {
+            idleChipsBar.setBounds(12, 4, Math.max(40, w - 24), CHIPS_H - 4);
+            compY = CHIPS_H + 4;
+        }
         float e = s.composerExpand;
         int targetW = Math.round(340 + (770 - 340) * e);
         targetW = Math.min(targetW, w - 48);
         if (targetW < 200) targetW = Math.min(200, w - 20);
         int cx = (w - targetW) / 2;
-        composer.setBounds(cx, TOP_PAD, targetW, COMPOSER_H + composer.topTrayHeight());
+        composer.setBounds(cx, compY, targetW, COMPOSER_H + composer.topTrayHeight());
     }
 
     protected void paintComponent(Graphics g) {
-        Graphics2D g2 = (Graphics2D) g.create();
-        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        // Kinetic morph: peripheral chrome cross-fades as the window compresses.
-        float fade = 1f - s.morphProgress;
-        if (fade <= 0.01f) { g2.dispose(); return; }
-        if (fade < 1f) g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, fade));
+        Graphics2D g2 = UiKit.aa(g);
         Rectangle b = composer.getBounds();
-        int mx = b.x, my = b.y + b.height + 10, mw = b.width;
-        g2.setColor(new Color(255, 255, 255, 14));
+        int mx = b.x, my = b.y + b.height + 8, mw = b.width;
+        g2.setColor(Theme.BORDER);
         g2.fill(new RoundRectangle2D.Float(mx, my, mw, 2, 2, 2));
         float mv = Math.min(1f, s.level * 1.5f + s.thinkPhase * 0.42f);
         if (mv > 0.004f) {
             int fw = Math.max(1, (int)(mw * mv));
-            Color c1 = Theme.mix(new Color(0x2B6BFF), new Color(0x8CE9FF), s.thinkPhase);
-            Color c2 = Theme.mix(new Color(0xFF4DD0), new Color(0x5AA7FF), s.thinkPhase);
-            LinearGradientPaint lg = new LinearGradientPaint(
-                new Point2D.Float(mx, 0), new Point2D.Float(mx + mw, 0),
-                new float[]{0f, 1f}, new Color[]{c1, c2});
-            g2.setPaint(lg);
+            g2.setColor(s.micActive ? Theme.OK : Theme.ACCENT);
             g2.fill(new RoundRectangle2D.Float(mx, my, fw, 2, 2, 2));
         }
 
         String[] parts = {"Click the mic to talk", "Press / to type", "Ctrl+Shift+S to snip", "Esc to close"};
-        Font f = Fnt.get(Font.PLAIN, 11.5f);
+        Font f = Fnt.get(Font.PLAIN, 11f);
         g2.setFont(f);
         FontMetrics fm = g2.getFontMetrics();
         int gap = 14;
         int totalT = gap * (parts.length - 1);
         for (String p : parts) totalT += fm.stringWidth(p);
         int tx = (getWidth() - totalT) / 2;
-        int ty = my + 22;
-        g2.setColor(new Color(0x4E5068));
+        int ty = my + 20;
+        g2.setColor(Theme.TEXT3);
         for (String p : parts) {
             g2.drawString(p, tx, ty);
             tx += fm.stringWidth(p) + gap;
@@ -11458,7 +12604,6 @@ class ComposerPanel extends JPanel {
     final IconButton attach;
     final IconButton snip;
     final IconButton quickClip;
-    final IconButton deep;
     final IconButton mic;
     final SendButton send;
     final List<Attachment> attachments = new ArrayList<>();
@@ -11482,10 +12627,10 @@ class ComposerPanel extends JPanel {
         input = new JTextField();
         input.setOpaque(false);
         input.setBorder(null);
-        input.setForeground(Theme.TEXT);
-        input.setCaretColor(new Color(0xC9A0FF));
-        input.setFont(Fnt.get(Font.PLAIN, 14f));
-        input.setSelectionColor(new Color(168, 85, 247, 90));
+        input.setForeground(Theme.COMPOSER_TEXT);
+        input.setCaretColor(Theme.ACCENT);
+        input.setFont(Fnt.get(Font.PLAIN, 13.5f));
+        input.setSelectionColor(Theme.BORDER_HOVER);
         input.setSelectedTextColor(Color.WHITE);
         add(input);
 
@@ -11520,19 +12665,16 @@ class ComposerPanel extends JPanel {
         attach    = new IconButton(Icons::clip,            16, 1.7f, true, false);
         snip      = new IconButton(Icons::crop,            16, 1.7f, true, false);
         quickClip = new IconButton(Icons::clipboardAction, 16, 1.7f, true, false);
-        deep      = new IconButton(Icons::spark,           16, 1.7f, true, false);
         mic       = new IconButton(Icons::mic,             17, 1.8f, true, false);
         send      = new SendButton(this::submitAndClose);
         attach.setAlpha(0f);
         snip.setAlpha(0f);
         quickClip.setAlpha(0f);
-        deep.setAlpha(0f);
         send.alpha = 0f;
 
         attach.setToolTipText("Attach images, code, or text files");
         snip.setToolTipText("Screen Region Snip (Ctrl+Shift+S)");
         quickClip.setToolTipText("Clipboard Quick Actions (Ctrl+Shift+C)");
-        deep.setToolTipText("Toggle Deep Thinking");
 
         attach.setOnClick(() -> {
             Window w = SwingUtilities.getWindowAncestor(ComposerPanel.this);
@@ -11547,16 +12689,12 @@ class ComposerPanel extends JPanel {
             Window w = SwingUtilities.getWindowAncestor(ComposerPanel.this);
             if (w instanceof ProtonFrame) ((ProtonFrame) w).toggleClipboardQuickActions();
         });
-        deep.setOnClick(() -> {
-            Window w = SwingUtilities.getWindowAncestor(ComposerPanel.this);
-            if (w instanceof ProtonFrame) ((ProtonFrame) w).toggleThinking();
-        });
         mic.setOnClick(() -> {
             Window w = SwingUtilities.getWindowAncestor(ComposerPanel.this);
             if (w instanceof ProtonFrame) ((ProtonFrame) w).toggleMic();
         });
 
-        add(attach); add(snip); add(quickClip); add(deep); add(mic); add(send);
+        add(attach); add(snip); add(quickClip); add(mic); add(send);
 
         addMouseListener(new MouseAdapter() {
             public void mousePressed(MouseEvent e) {
@@ -11582,6 +12720,8 @@ class ComposerPanel extends JPanel {
     }
 
     void showQuickActions(String clipboardPreview) {
+        Window w = SwingUtilities.getWindowAncestor(this);
+        if (w instanceof ProtonFrame) ((ProtonFrame) w).dismissSkillsCard();
         quickBar.setPreview(clipboardPreview);
         quickBar.setVisible(true);
         quickClip.setActive(true);
@@ -11850,7 +12990,7 @@ class ComposerPanel extends JPanel {
                     private boolean h = false;
                     {
                         setOpaque(false);
-                        setForeground(new Color(0x38BDF8));
+                        setForeground(Theme.ACCENT);
                         setFont(Fnt.get(Font.BOLD, 10f));
                         setBorder(new EmptyBorder(2, 6, 2, 6));
                         setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
@@ -11864,11 +13004,10 @@ class ComposerPanel extends JPanel {
                         });
                     }
                     @Override protected void paintComponent(Graphics g) {
-                        Graphics2D g2 = (Graphics2D) g.create();
-                        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-                        g2.setColor(new Color(56, 189, 248, h ? 52 : 28));
+                        Graphics2D g2 = UiKit.aa(g);
+                        g2.setColor(Theme.alpha(Theme.ACCENT, h ? 0.22 : 0.12));
                         g2.fill(new RoundRectangle2D.Float(0, 0, getWidth(), getHeight(), 10f, 10f));
-                        g2.setColor(new Color(56, 189, 248, h ? 160 : 88));
+                        g2.setColor(Theme.alpha(Theme.ACCENT, h ? 0.65 : 0.35));
                         g2.draw(new RoundRectangle2D.Float(0.5f, 0.5f, getWidth() - 1f, getHeight() - 1f, 10f, 10f));
                         g2.dispose();
                         super.paintComponent(g);
@@ -11968,16 +13107,14 @@ class ComposerPanel extends JPanel {
         attach.setAlpha(aLead);
         snip.setAlpha(aLead);
         quickClip.setAlpha(aLead);
-        deep.setAlpha(aLead);
         send.alpha = e;
         boolean showLead = aLead > 0.02f;
         attach.setVisible(showLead);
         snip.setVisible(showLead);
         quickClip.setVisible(showLead);
-        deep.setVisible(showLead);
 
         int padL = 9, padR = 8;
-        int leadW = Math.round(154 * e);
+        int leadW = Math.round(116 * e);
         int sendW = Math.round(84 * e);
         int micD = 40;
         int rightW = micD + (sendW > 0 ? 6 + sendW : 0);
@@ -11991,7 +13128,6 @@ class ComposerPanel extends JPanel {
         attach.setBounds(padL, by, 38, 38);
         snip.setBounds(padL + 38, by, 38, 38);
         quickClip.setBounds(padL + 76, by, 38, 38);
-        deep.setBounds(padL + 114, by, 38, 38);
 
         int micX = w - padR - rightW;
         mic.setBounds(micX, pillY + (ph - micD) / 2, micD, micD);
@@ -12000,44 +13136,22 @@ class ComposerPanel extends JPanel {
     }
 
     protected void paintComponent(Graphics g) {
-        Graphics2D g2 = (Graphics2D) g.create();
-        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        Graphics2D g2 = UiKit.aa(g);
         int w = getWidth(), pillY = topTrayHeight(), h = Math.max(20, getHeight() - pillY);
         float e = s.composerExpand;
-        float tp = s.thinkPhase;
-        // Kinetic morph: peripheral chrome cross-fades as the window compresses.
-        float fade = 1f - s.morphProgress;
-        if (fade <= 0.01f) { g2.dispose(); return; }
-        if (fade < 1f) g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, fade));
 
         g2.translate(0, pillY);
-        if (e > 0.05f || tp > 0.05f) {
-            int gxA = (int)(e * 26 + tp * 22);
-            if (gxA > 0) {
-                Color gc = Theme.mix(new Color(168, 85, 247), new Color(90, 167, 255), tp);
-                g2.setColor(new Color(gc.getRed(), gc.getGreen(), gc.getBlue(), gxA));
-                g2.setStroke(new BasicStroke(3f));
-                g2.draw(new RoundRectangle2D.Float(-2.5f, -2.5f, w + 5, h + 5, h + 5, h + 5));
-            }
-        }
-
         RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1, h - 1, h, h);
-        int bgA = (int)(13 + 5 * e + 4 * tp);
-        g2.setColor(new Color(255, 255, 255, bgA));
+        g2.setColor(Theme.mix(Theme.SURFACE, Theme.ELEVATED, e));
         g2.fill(rr);
 
-        Color b1 = new Color(255, 255, 255, 24);
-        Color b2 = new Color(168, 85, 247, 92);
-        Color b3 = new Color(90, 167, 255, 108);
-        Color bMid = Theme.mix(b1, b2, e);
-        Color bCol = Theme.mix(bMid, b3, tp);
+        Color bCol = s.micActive
+                ? Theme.OK
+                : (input.hasFocus() ? Theme.BORDER_FOCUS : Theme.BORDER);
         g2.setColor(bCol);
         g2.setStroke(new BasicStroke(1f));
         g2.draw(rr);
 
-        g2.setColor(new Color(255, 255, 255, 18));
-        g2.setStroke(new BasicStroke(1f));
-        g2.draw(new Arc2D.Double(6, 1.5, w - 12, h - 3, 20, 140, Arc2D.OPEN));
         g2.dispose();
     }
 }
@@ -12435,7 +13549,7 @@ final class ApprovalDialog {
 
     @SuppressWarnings("serial")
     static final class Panel extends JComponent {
-        static final Color BLACK = new Color(0x0A0A0A), RED = new Color(0xFF1E2D), DEEP = new Color(0x7A0A12), TXT = new Color(0xF2F2F2), DIM = new Color(0x9A9A9A);
+        static final Color BLACK = Theme.BG, RED = Theme.ERR, DEEP = new Color(0x991B1B), TXT = Theme.TEXT, DIM = Theme.TEXT2;
         final String title, desc;
         final List<String> reasons;
         final List<String> codeLines = new ArrayList<>();
@@ -12706,6 +13820,18 @@ final class SkillStore {
     }
 
     @SuppressWarnings("unchecked")
+    static synchronized boolean setEnabled(String name, boolean enabled) {
+        Map<String, Object> sp = get(name);
+        if (sp == null) return false;
+        sp.put("enabled", enabled);
+        try {
+            ProtonMemory.save(specFile(clean(name)), sp);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     static synchronized void update(String name, java.util.function.Consumer<Map<String, Object>> fn) {
         Map<String, Object> sp = get(name);
         if (sp == null) return;
@@ -12728,6 +13854,8 @@ final class SkillStore {
         Set<String> tt = UiaScanner.toks(n);
         Map<String, Object> best = null; double bs = 0;
         for (Map<String, Object> sp : list()) {
+            if (!truthy(sp.get("approved"))) continue;
+            if (sp.get("enabled") != null && !truthy(sp.get("enabled"))) continue;
             Object to = sp.get("triggers");
             if (!(to instanceof List)) continue;
             for (Object t : (List<Object>) to) {
@@ -13371,20 +14499,16 @@ final class MemoryToast {
         }
 
         @Override protected void paintComponent(Graphics g0) {
-            Graphics2D g = (Graphics2D) g0.create();
-            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+            Graphics2D g = UiKit.aa(g0);
             int w = getWidth(), h = getHeight();
-            Color c1 = kind == 2 ? new Color(0x22D3EE) : kind == 1 ? new Color(0x34D399) : Theme.PAL_A[2];
-            Color c2 = kind == 2 ? new Color(0x2B6BFF) : kind == 1 ? Theme.PAL_B[0] : Theme.PAL_A[4];
+            Color c1 = kind == 2 ? Theme.ACCENT : kind == 1 ? Theme.OK : Theme.ACCENT_INDIGO;
+            Color c2 = kind == 2 ? Theme.ACCENT_BLUE : kind == 1 ? Theme.ACTIVE_TINT : Theme.ACCENT;
             if (!translucent) { g.setColor(Theme.BG); g.fillRect(0, 0, w, h); }
-            RoundRectangle2D.Float shape = new RoundRectangle2D.Float(1, 1, w - 2, h - 2, 22, 22);
-            g.setPaint(new GradientPaint(0, 0, new Color(12, 11, 26, 244), 0, h, new Color(23, 20, 51, 244)));
+            RoundRectangle2D.Float shape = new RoundRectangle2D.Float(1, 1, w - 2, h - 2, 16, 16);
+            g.setColor(Theme.SURFACE);
             g.fill(shape);
-            g.setPaint(new GradientPaint(0, 0, Theme.alpha(c1, 0.22), w, 0, Theme.alpha(c2, 0.05)));
-            g.fill(shape);
-            g.setStroke(new BasicStroke(1.4f));
-            g.setPaint(new GradientPaint(0, 0, Theme.alpha(c1, 0.95), w, h, Theme.alpha(c2, 0.95)));
+            g.setStroke(new BasicStroke(1.1f));
+            g.setColor(Theme.BORDER);
             g.draw(shape);
 
             // memory orb with three linked nodes
@@ -15341,7 +16465,7 @@ class Brain {
                 remember("assistant", "(could not parse plan)");
                 return "Sorry, I didn't quite get that. Could you say it again?";
             }
-            normalizePlan(p);
+            normalizePlan(p, userText);
             if (p.steps != null && !p.steps.isEmpty() && !mentionsExternalEditor(userText)) {
                 Step wc = null;
                 for (Step s : p.steps) {
@@ -16386,8 +17510,44 @@ class Brain {
     }
 
     void stopMonitor(String name) {
+        String key = SkillStore.clean(name);
         java.util.concurrent.ScheduledFuture<?> f = monitors.remove(name);
-        if (f != null) f.cancel(false);
+        if (f != null) f.cancel(true);
+        if (!key.equals(name)) {
+            java.util.concurrent.ScheduledFuture<?> f2 = monitors.remove(key);
+            if (f2 != null) f2.cancel(true);
+        }
+    }
+
+    boolean setSkillEnabled(String name, boolean enabled) {
+        String cleanName = SkillStore.clean(name);
+        Map<String, Object> sp = SkillStore.get(cleanName);
+        if (sp == null) return false;
+        if (!SkillStore.truthy(sp.get("approved"))) {
+            if (enabled) openApprovalFor(sp, null);
+            return false;
+        }
+        if (!SkillStore.setEnabled(cleanName, enabled)) return false;
+        if (enabled) {
+            Map<String, Object> fresh = SkillStore.get(cleanName);
+            if (fresh != null && "monitor".equals(SkillStore.str(fresh.get("mode")))) {
+                startMonitor(fresh);
+            }
+        } else {
+            stopMonitor(cleanName);
+        }
+        return true;
+    }
+
+    boolean deleteSkill(String name) {
+        String cleanName = SkillStore.clean(name);
+        stopMonitor(cleanName);
+        stopMonitor(name);
+        skillStatus.remove(name);
+        skillStatus.remove(cleanName);
+        skillStatusAt.remove(name);
+        skillStatusAt.remove(cleanName);
+        return SkillStore.delete(cleanName);
     }
 
     void monitorTick(String name) {
@@ -16437,6 +17597,9 @@ class Brain {
         if (!SkillStore.truthy(sp.get("approved"))) {
             openApprovalFor(sp, null);
             return title + " is waiting for your approval. I've opened the approval window.";
+        }
+        if (sp.get("enabled") != null && !SkillStore.truthy(sp.get("enabled"))) {
+            return "The " + title + " skill is currently paused. Toggle it back on in Skills when you want it active.";
         }
         String mode = SkillStore.str(sp.get("mode"));
         long iv = (long) ProtonMemory.n(sp.get("interval"), 30);
@@ -16865,8 +18028,33 @@ class Brain {
       + "joke|riddle|motivate|brainstorm|write (?:me )?(?:a|an) (?:poem|story|joke|haiku|limerick)|i want to (?:know|understand|learn)|i wonder|"
       + "help me understand|why is|why does|what would|imagine)\\b");
 
+    static final java.util.regex.Pattern IMPERATIVE_FOLLOWUP_RX = java.util.regex.Pattern.compile(
+        "^(?:please\\s+)?(?:hey |ok |okay )?(?:proton[, ]+)?(?:"
+      + "(?:play|click|tap|press|hit|open|select|pause|resume|stop|mute|unmute)\\s+(?:it|that|this|"
+      + "the\\s+(?:(?:first|second|third|top|next|prev(?:ious)?|last|play|pause)\\s+)?"
+      + "(?:video|song|track|trailer|result|link|button|item|tab|option|one|ad|first|second|third|next)"
+      + "|(?:first|second|third|top|next)\\s+(?:one|video|song|track|result|link|item)|play|pause|next|skip)"
+      + "|skip\\s+(?:the\\s+)?ad(?:s)?|fullscreen|full\\s+screen|theat(?:er|re)\\s+mode"
+      + ")[.!?]*$", java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    static boolean isImperativeFollowUp(String t) {
+        return t != null && IMPERATIVE_FOLLOWUP_RX.matcher(t.replaceAll("\\s+", " ").trim()).matches();
+    }
+
+    static String extractExplicitBrowser(String t) {
+        if (t == null) return null;
+        String n = t.toLowerCase(Locale.ROOT);
+        if (n.contains("google chrome") || n.matches(".*\\bchrome\\b.*")) return "chrome";
+        if (n.contains("microsoft edge") || n.matches(".*\\bedge\\b.*")) return "edge";
+        if (n.matches(".*\\bbrave\\b.*")) return "brave";
+        if (n.matches(".*\\bfirefox\\b.*")) return "firefox";
+        if (n.matches(".*\\bopera\\b.*")) return "opera";
+        return null;
+    }
+
     boolean isChatLike(String t) {
         if (t == null) return false;
+        if (isImperativeFollowUp(t)) return false;
         String n = t.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
         if (n.length() < 4) return false;
         if (DESKTOP_CMD_RX.matcher(n).find()) return false;
@@ -17036,8 +18224,13 @@ class Brain {
         "  - Only open a new app if the user explicitly names one.\n" +
         "- OPEN WINDOWS & URL AWARENESS:\n" +
         "  - Inspect OPEN WINDOWS in `<current_session>`. If the requested app/site is already open, use `focus` instead of reopening.\n" +
-        "  - For websites/web apps (ChatGPT, Gemini, Claude, YouTube, Gmail), emit ONE `openurl` step; NEVER precede `openurl` with `openapp` browser.\n" +
+        "  - If the user explicitly names a browser (e.g. 'open chrome', 'open brave', 'in edge'), keep `openapp` `<browser>` before navigating unless it is already open.\n" +
+        "  - For websites/web apps (ChatGPT, Gemini, Claude, YouTube, Gmail) when NO specific browser was named, emit ONE `openurl` step without preceding `openapp` browser.\n" +
         "  - Use `closeapp` with the app/site name to close a window or browser tab.\n" +
+        "- IMPERATIVE FOLLOW-UPS MUST ACT:\n" +
+        "  - Short imperative commands like 'play it', 'click it', 'open the first one', 'pause it', 'skip ad' MUST emit `focus` (on the active window/browser) + `gui` describing the on-screen target—NEVER return speech-only `steps: []`.\n" +
+        "- MULTI-STEP MEDIA PLAYBACK:\n" +
+        "  - When asked 'open youtube and play <query>' or 'open chrome and play <query>', emit `openurl` (`https://www.youtube.com/results?search_query=...`) or `youtube` with realistic settle wait (>=2800 ms) followed by a `gui` step to click the matching video thumbnail/title to start playback.\n" +
         "- VISUAL COORDINATE VERIFICATION:\n" +
         "  - Never guess raw pixel coordinates blindly before GUI interaction; verify target UI elements on screen via `findclick`, `finddoubleclick`, `findmove`, or `gui` (which locates, clicks, types, and verifies screenshots step by step).\n" +
         "  - Use raw `move`/`click` only for explicitly relative offsets (`moverel`) or known screen actions.\n" +
@@ -17071,6 +18264,8 @@ class Brain {
         "\"move mouse right 200 then click\" -> {\"speech\":\"Moving the cursor.\",\"steps\":[{\"action\":\"moverel\",\"target\":\"right 200\"},{\"action\":\"click\",\"target\":\"left\"}]}\n" +
         "\"what is a blockchain\" -> {\"speech\":\"A blockchain is a distributed, tamper-resistant ledger.\",\"steps\":[]}\n" +
         "\"open chatgpt and type hello\" -> {\"speech\":\"Opening ChatGPT and typing hello.\",\"steps\":[{\"action\":\"openurl\",\"target\":\"https://chatgpt.com\",\"wait\":6000},{\"action\":\"type\",\"target\":\"hello\"}]}\n" +
+        "\"open youtube and play lofi beats\" -> {\"speech\":\"Opening YouTube and playing lofi beats.\",\"steps\":[{\"action\":\"openurl\",\"target\":\"https://www.youtube.com/results?search_query=lofi+beats\",\"wait\":3000},{\"action\":\"gui\",\"target\":\"Click the first matching lofi beats video thumbnail or title to start playback\"}]}\n" +
+        "\"play it\" -> {\"speech\":\"On it.\",\"steps\":[{\"action\":\"gui\",\"target\":\"Click the Play button or first video result on the current page\"}]}\n" +
         "\"close notepad\" -> {\"speech\":\"Closing Notepad.\",\"steps\":[{\"action\":\"closeapp\",\"target\":\"notepad\"}]}\n" +
         "\"what is the latest news about ISRO\" -> {\"speech\":\"Let me check.\",\"steps\":[{\"action\":\"websearch\",\"target\":\"latest news about ISRO\"}]}\n" +
         "\"open bluj and write a code for factorial\" -> {\"speech\":\"Opening BlueJ.\",\"steps\":[{\"action\":\"bluej\",\"target\":\"write a java program for factorial\"}]}\n" +
@@ -17148,7 +18343,7 @@ class Brain {
     static final java.util.regex.Pattern WEB_QUESTION_RX = java.util.regex.Pattern.compile(
         "^(please )?(hey |ok |okay )?(proton )?(what|what'?s|whats|who|who'?s|when|where|which|how|is|are|does|did|will|can you tell|tell me|give me|any|show me)\\b");
     static final java.util.regex.Pattern DESKTOP_CMD_RX = java.util.regex.Pattern.compile(
-        "^(please )?(hey |ok |okay )?(proton )?(open|close|quit|launch|start|click|double click|right click|type|press|play|go to|write|take a screenshot|screenshot|save|move|scroll|focus|say|volume|mute|unmute|lock|youtube)\\b");
+        "^(please )?(hey |ok |okay )?(proton )?(open|close|quit|launch|start|click|double click|right click|type|press|play|pause|resume|skip|tap|select|hit|watch|go to|write|take a screenshot|screenshot|save|move|scroll|focus|say|volume|mute|unmute|lock|youtube)\\b");
 
     static boolean isWebQuestion(String text) {
         if (text == null) return false;
@@ -18099,7 +19294,46 @@ class Brain {
 
     /** Cleans an LLM plan: one browser only, no duplicate opens, realistic settle waits. */
     Plan normalizePlan(Plan p) {
-        if (p == null || p.steps == null || p.steps.isEmpty()) return p;
+        return normalizePlan(p, "");
+    }
+
+    Plan normalizePlan(Plan p, String userText) {
+        if (p == null) return null;
+        if (p.steps == null) p.steps = new ArrayList<>();
+        String u = userText == null ? "" : userText.trim();
+        String explicitBrowser = extractExplicitBrowser(u);
+
+        // Imperative follow-ups must act, never respond with speech-only empty steps.
+        if (isImperativeFollowUp(u)) {
+            boolean hasRealAction = false;
+            for (Step st : p.steps) {
+                String a = st.action == null ? "" : st.action.trim().toLowerCase(Locale.ROOT);
+                if (!a.isEmpty() && !a.equals("chat") && !a.equals("wait")) { hasRealAction = true; break; }
+            }
+            if (!hasRealAction) {
+                List<Step> forced = new ArrayList<>();
+                String win = (sLastWindow != null && !sLastWindow.isEmpty()) ? sLastWindow
+                        : (sLastApp != null && !sLastApp.isEmpty() ? sLastApp : "");
+                if (!win.isEmpty()) {
+                    Step fs = new Step();
+                    fs.action = "focus";
+                    fs.target = win;
+                    fs.waitMs = 450;
+                    forced.add(fs);
+                }
+                Step gs = new Step();
+                gs.action = "gui";
+                gs.target = "Click or activate the requested element on screen: " + u;
+                forced.add(gs);
+                p.steps = forced;
+                if (p.speech == null || p.speech.trim().isEmpty() || p.speech.length() > 75) {
+                    p.speech = "On it.";
+                }
+                return p;
+            }
+        }
+
+        if (p.steps.isEmpty()) return p;
         List<Step> in = p.steps, out = new ArrayList<>();
         Set<String> opened = new HashSet<>();
         for (int i = 0; i < in.size(); i++) {
@@ -18109,13 +19343,13 @@ class Brain {
             if ("openapp".equals(act)) {
                 String web = wellKnownWebApp(tgt);
                 if (web != null) { st.action = "openurl"; st.target = web; act = "openurl"; tgt = web; }
-                else if (isBrowserName(tgt)) {
+                else if (isBrowserName(tgt) && explicitBrowser == null) {
                     boolean urlLater = false;
                     for (int j = i + 1; j < in.size(); j++) {
                         String a = in.get(j).action;
                         if ("openurl".equals(a) || "search".equals(a) || "youtube".equals(a)) { urlLater = true; break; }
                     }
-                    if (urlLater) continue; // the URL step opens the browser itself
+                    if (urlLater) continue; // the URL step opens the browser itself unless user explicitly named one
                 }
             } else if ("openurl".equals(act)) {
                 String web = wellKnownWebApp(tgt);
@@ -18127,6 +19361,52 @@ class Brain {
             }
             out.add(st);
         }
+
+        // Preserve explicit browser if user asked e.g. "open chrome and play X"
+        if (explicitBrowser != null) {
+            boolean hasBrowserOpen = false;
+            boolean hasNavLater = false;
+            for (Step st : out) {
+                if ("openapp".equals(st.action) && isBrowserName(st.target)) hasBrowserOpen = true;
+                if ("openurl".equals(st.action) || "search".equals(st.action) || "youtube".equals(st.action)) hasNavLater = true;
+            }
+            if (!hasBrowserOpen && hasNavLater) {
+                Step bs = new Step();
+                bs.action = "openapp";
+                bs.target = explicitBrowser;
+                bs.waitMs = 2800;
+                out.add(0, bs);
+            }
+        }
+
+        // Ensure multi-step media playback when user asks to play/watch on YouTube
+        boolean wantsMediaPlay = u.toLowerCase(Locale.ROOT).matches(".*\\b(play|watch)\\b.*")
+                && (u.toLowerCase(Locale.ROOT).contains("youtube") || explicitBrowser != null);
+        if (wantsMediaPlay) {
+            int mediaIdx = -1;
+            String mediaQuery = "";
+            boolean hasGuiAfter = false;
+            for (int i = 0; i < out.size(); i++) {
+                Step st = out.get(i);
+                if ("youtube".equals(st.action)
+                        || ("openurl".equals(st.action) && st.target != null && st.target.toLowerCase(Locale.ROOT).contains("youtube.com"))) {
+                    mediaIdx = i;
+                    mediaQuery = st.target == null ? "" : st.target.trim();
+                } else if (mediaIdx >= 0 && ("gui".equals(st.action) || "click".equals(st.action) || "findclick".equals(st.action))) {
+                    hasGuiAfter = true;
+                }
+            }
+            if (mediaIdx >= 0 && !hasGuiAfter) {
+                Step nav = out.get(mediaIdx);
+                if (nav.waitMs < 2800) nav.waitMs = 2800;
+                Step gs = new Step();
+                gs.action = "gui";
+                gs.target = "Click the first matching video thumbnail or title on YouTube to start playback"
+                        + (mediaQuery.isEmpty() || mediaQuery.startsWith("http") ? "" : " for: " + mediaQuery);
+                out.add(mediaIdx + 1, gs);
+            }
+        }
+
         for (int i = 0; i < out.size(); i++) {
             Step st = out.get(i);
             boolean more = i < out.size() - 1;
@@ -18134,10 +19414,10 @@ class Brain {
             long min = 0;
             switch (st.action == null ? "" : st.action) {
                 case "openurl":
-                    min = more ? (tl.contains("chatgpt") || tl.contains("gemini") || tl.contains("claude") ? 6500 : 5000) : 2500;
+                    min = more ? (tl.contains("chatgpt") || tl.contains("gemini") || tl.contains("claude") ? 6500 : 3000) : 2500;
                     break;
-                case "search": case "youtube": min = more ? 4000 : 2500; break;
-                case "openapp": min = more ? 3500 : 2000; break;
+                case "search": case "youtube": min = more ? 3000 : 2500; break;
+                case "openapp": min = more ? 3000 : 2000; break;
                 case "focus":   min = more ? 500 : 0; break;
                 case "closeapp": min = 1200; break;
                 case "type": case "press": case "hotkey": case "click": min = more ? 300 : 0; break;
@@ -18512,10 +19792,14 @@ class Brain {
         if (cands.isEmpty()) throw new Exception("vision: no models available on this key");
 
         boolean toastWas = MemoryToast.suspend();
+        boolean pillWas = ActionPillOverlay.suspendForCapture();
         Rectangle vb = virtualBounds();
         BufferedImage full;
         try { full = new Robot().createScreenCapture(vb); }
-        finally { if (toastWas) MemoryToast.resume(); }
+        finally {
+            if (pillWas) ActionPillOverlay.resumeForCapture();
+            if (toastWas) MemoryToast.resume();
+        }
         lastShot = full; lastShotVb = vb; lastRecalled = false;
 
         // 0) The app's own accessibility tree: exact names and rectangles (Office, browsers, Settings, desktop icons ...).
@@ -18800,6 +20084,52 @@ class Brain {
         return visionCall(vm, ProtonMemory.fit(img, 1400), prompt, maxTokens, 0.2);
     }
 
+    static double[] parseVisionCoords(Map<String, Object> d) {
+        if (d == null) return null;
+        Object raw = d.get("coords");
+        if (!(raw instanceof List)) raw = d.get("xy");
+        if (!(raw instanceof List)) return null;
+        List<?> ls = (List<?>) raw;
+        if (ls.size() < 2) return null;
+        try {
+            double x = num(ls.get(0));
+            double y = num(ls.get(1));
+            if (x < 0 || y < 0 || x > 1000 || y > 1000) return null;
+            return new double[]{x, y};
+        } catch (Exception e) { return null; }
+    }
+
+    static int[] resolveNormalizedVisionPoint(double nx, double ny, Rectangle vb, BufferedImage full) {
+        Rectangle r = vb != null ? vb : virtualBounds();
+        double cx = Math.max(0.0, Math.min(1000.0, nx)) / 1000.0;
+        double cy = Math.max(0.0, Math.min(1000.0, ny)) / 1000.0;
+        int px = r.x + (int) Math.round(cx * Math.max(1, r.width - 1));
+        int py = r.y + (int) Math.round(cy * Math.max(1, r.height - 1));
+        try {
+            GraphicsDevice[] devs = GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices();
+            if (devs != null) {
+                for (GraphicsDevice gd : devs) {
+                    GraphicsConfiguration gc = gd.getDefaultConfiguration();
+                    Rectangle db = gc.getBounds();
+                    if (db.contains(px, py) && full != null && full.getWidth() > 0 && full.getHeight() > 0) {
+                        java.awt.geom.AffineTransform tx = gc.getDefaultTransform();
+                        double sx = tx.getScaleX(), sy = tx.getScaleY();
+                        if (sx > 1.01 && Math.abs((double) full.getWidth() / Math.max(1, r.width) - sx) < 0.15) {
+                            int physX = (int) Math.round(cx * Math.max(1, full.getWidth() - 1));
+                            int physY = (int) Math.round(cy * Math.max(1, full.getHeight() - 1));
+                            px = r.x + (int) Math.round(physX / sx);
+                            py = r.y + (int) Math.round(physY / sy);
+                        }
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        px = Math.max(r.x, Math.min(r.x + Math.max(1, r.width) - 1, px));
+        py = Math.max(r.y, Math.min(r.y + Math.max(1, r.height) - 1, py));
+        return new int[]{px, py};
+    }
+
     @SuppressWarnings("unchecked")
     Map<String, Object> decideNext(String goal, List<String> hist, UiaScanner.Scan sc, BufferedImage full) throws Exception {
         List<Target> cands = visionCandidates();
@@ -18814,12 +20144,11 @@ class Brain {
         }
         String els = listElements(sc);
         if (!els.isEmpty()) p.append("Clickable elements of this window: [number] Type \"name\" (x%,y% inside the window)\n").append(els);
-        else p.append("No element list is available: describe targets instead of giving an index.\n");
+        else p.append("No element list is available: provide target description AND normalized coords.\n");
         p.append("\nChoose exactly ONE next action. Reply with ONLY this JSON:\n");
         p.append("{\"action\":\"click|doubleclick|rightclick|type|hotkey|press|scroll|wait|done|fail\",");
-        p.append("\"index\":-1,\"target\":\"\",\"text\":\"\",\"keys\":\"\",\"amount\":0,\"why\":\"\",\"say\":\"\"}\n");
-        p.append("- click / doubleclick / rightclick: put the element's [number] in index when it is listed (best, it is exact). ");
-        p.append("If it is not listed, leave index -1 and describe it in target (e.g. \"the Blank Presentation tile\").\n");
+        p.append("\"index\":-1,\"target\":\"\",\"coords\":[-1,-1],\"text\":\"\",\"keys\":\"\",\"amount\":0,\"why\":\"\",\"say\":\"\"}\n");
+        p.append("- click / doubleclick / rightclick: put the element's [number] in index when listed, AND ALWAYS ALSO set \"target\" (short UI description) plus \"coords\":[x,y] on a normalized 0-1000 scale across the entire screenshot ([0,0]=top-left, [1000,1000]=bottom-right) as dual grounding.\n");
         p.append("- type: text = exactly what to enter at the current keyboard focus. Write real, complete content yourself. ");
         p.append("Click the right field first when focus is unclear.\n");
         p.append("- hotkey: keys like ctrl+n, ctrl+s, alt+f4.   press: one key like enter, tab, esc.\n");
@@ -18866,10 +20195,14 @@ class Brain {
                 continue;
             }
             boolean tw = MemoryToast.suspend();
+            boolean pw = ActionPillOverlay.suspendForCapture();
             Rectangle vb = virtualBounds();
             BufferedImage full;
             try { full = new Robot().createScreenCapture(vb); }
-            finally { if (tw) MemoryToast.resume(); }
+            finally {
+                if (pw) ActionPillOverlay.resumeForCapture();
+                if (tw) MemoryToast.resume();
+            }
             int[] before = thumb(full, vb, 480, 270);
 
             curFg = sc != null ? sc.toFg() : null;
@@ -18881,20 +20214,31 @@ class Brain {
             int idx = iv(d.get("index"), -1);
             String target = sv(d.get("target")), text = d.get("text") == null ? "" : d.get("text").toString();
             String keys = sv(d.get("keys")).replace(" ", ""), why = sv(d.get("why")), say = sv(d.get("say"));
+            double[] visionCoords = parseVisionCoords(d);
             log("gui step " + step + ": " + act + (idx >= 0 ? " [" + idx + "]" : "") + (target.isEmpty() ? "" : " \"" + target + "\"")
+                + (visionCoords != null ? " coords=[" + Math.round(visionCoords[0]) + "," + Math.round(visionCoords[1]) + "]" : "")
                 + (text.isEmpty() ? "" : " text(" + text.length() + ")") + (keys.isEmpty() ? "" : " " + keys)
                 + (why.isEmpty() ? "" : "  // " + why));
 
             if (act.equals("done")) return "done: " + (say.isEmpty() ? "All done." : say);
             if (act.equals("fail")) return "failed: " + (why.isEmpty() ? "I could not do that." : why);
 
-            String sig = act + "|" + idx + "|" + target + "|" + keys + "|" + (text.length() > 40 ? text.substring(0, 40) : text);
+            String sig = act + "|" + idx + "|" + target + "|"
+                    + (visionCoords != null ? (Math.round(visionCoords[0]) + "," + Math.round(visionCoords[1])) : "")
+                    + "|" + keys + "|" + (text.length() > 40 ? text.substring(0, 40) : text);
             same = sig.equals(prevSig) ? same + 1 : 0;
             prevSig = sig;
             if (same >= 2) return "failed: I kept repeating the same action without progress";
 
             String label;
             UiaScanner.El el = (sc != null && idx >= 0 && idx < sc.els.size()) ? sc.els.get(idx) : null;
+            if (el == null && sc != null && !target.isEmpty()) {
+                try {
+                    List<UiaScanner.Cand> cs = UiaScanner.rank(sc, target, avoidPts);
+                    UiaScanner.Cand conf = UiaScanner.confident(cs);
+                    if (conf != null) el = conf.e;
+                } catch (Throwable ignored) {}
+            }
             try {
                 switch (act) {
                     case "click": case "doubleclick": case "rightclick": {
@@ -18904,11 +20248,21 @@ class Brain {
                             humanMove(el.cx(), el.cy());
                             Thread.sleep(150 + humanRnd.nextInt(120));
                             mouseClick(kind);
+                            log("  -> clicked (" + el.cx() + ", " + el.cy() + ") via uia");
                             learnFromLocate(act, "the '" + el.name + "' " + el.type.toLowerCase(Locale.ROOT),
                                             new int[]{el.cx(), el.cy()});
+                        } else if (visionCoords != null) {
+                            int[] pt = resolveNormalizedVisionPoint(visionCoords[0], visionCoords[1], vb, full);
+                            label = act + " \"" + (target.isEmpty() ? "vision" : target) + "\"";
+                            humanMove(pt[0], pt[1]);
+                            Thread.sleep(150 + humanRnd.nextInt(120));
+                            mouseClick(kind);
+                            log("  -> clicked (" + pt[0] + ", " + pt[1] + ") via vision");
+                            if (!target.isEmpty()) learnFromLocate(act, target, pt);
                         } else if (!target.isEmpty()) {
                             label = act + " \"" + target + "\"";
                             String r = kind == 2 ? actFindDoubleClick(target) : kind == 3 ? actFindRightClick(target) : actFindClick(target);
+                            log("  -> " + (r == null ? "no result" : r));
                             if (r != null && r.startsWith("failed")) label += " (" + r + ")";
                         } else { hist.add((hist.size() + 1) + ". " + act + " without a target -> ignored"); continue; }
                         break;

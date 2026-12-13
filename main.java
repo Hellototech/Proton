@@ -10,6 +10,7 @@
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
+import javax.swing.text.DefaultStyledDocument;
 import javax.swing.text.SimpleAttributeSet;
 import javax.swing.text.StyleConstants;
 import javax.swing.text.StyledDocument;
@@ -24,21 +25,40 @@ import java.awt.geom.*;
 import java.awt.font.FontRenderContext;
 import java.awt.font.TextLayout;
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
 
 import java.io.*;
+import java.lang.management.ManagementFactory;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.net.URI;
 import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
 import java.util.*;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
+import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
+import javax.imageio.ImageWriteParam;
+import javax.imageio.ImageWriter;
+import javax.imageio.plugins.jpeg.JPEGImageWriteParam;
+import javax.imageio.stream.MemoryCacheImageOutputStream;
 import javax.sound.sampled.*;
 import javax.tools.JavaCompiler;
 import javax.tools.ToolProvider;
@@ -49,7 +69,7 @@ public class main {
      *  VERSIONING & BRAND IDENTITY (Single Source of Truth)
      * ============================================================ */
     static final String APP_NAME            = "PROTON AI";
-    static final String APP_VERSION         = "v1.1.3"; // <-- Change version here
+    static final String APP_VERSION         = "v1.4.2"; // <-- Change version here
     static final String APP_COMPANY         = "Dev365";
     static final String APP_COPYRIGHT_SHORT = "\u00A9 2026 " + APP_COMPANY;
     static final String APP_COPYRIGHT       = APP_COPYRIGHT_SHORT + ". All rights reserved.";
@@ -89,14 +109,18 @@ public class main {
                     loading.pushStage("Loading local configuration");
                     loadSavedConfig();
                     UserFacts.name();
+                    LocalAiKit.detectAsync(null);
 
                     loading.pushStage("Initializing audio & noise suppressor");
                     int nl = Prefs.getInt("noise", 1);
                     if (nl >= 0 && nl <= 2) NoiseSuppressor.level = nl;
 
                     loading.pushStage("Syncing memory & skills");
+                    SkillStore.seedStarterRoutinesIfNeeded();
                     SkillStore.list();
                     Brain.refreshContextAsync();
+                    UiaBridge.warmUpAsync();
+                    try { ProtonMemory.purgeTaskbarEntries(); } catch (Throwable ignored) {}
 
                     loading.pushStage("Ready");
                 } catch (Throwable ignored) {}
@@ -129,10 +153,11 @@ public class main {
     static void loadSavedConfig() {
         googleKey = cleanKey(Prefs.getString("googleKey", ""));
         openrouterKey = cleanKey(Prefs.getString("openrouterKey", ""));
+        LocalAiKit.loadPrefs();
     }
 
     static boolean hasSavedConfig() {
-        return !googleKey.isEmpty() || !openrouterKey.isEmpty();
+        return !googleKey.isEmpty() || !openrouterKey.isEmpty() || LocalAiKit.isLocalOnly();
     }
 
     static void launchMain() {
@@ -1149,14 +1174,28 @@ class SetupWindow extends JFrame {
         error.setForeground(Theme.ERR);
         error.setAlignmentX(Component.LEFT_ALIGNMENT);
 
-        JPanel actions = new JPanel(new BorderLayout());
+        JPanel actions = new JPanel(new BorderLayout(8, 0));
         actions.setOpaque(false);
         actions.setAlignmentX(Component.LEFT_ALIGNMENT);
         actions.setMaximumSize(new Dimension(520, 42));
+        SetupButton offlineBtn = new SetupButton("Use Offline Local AI", false);
+        offlineBtn.addActionListener(e -> {
+            LocalAiKit.setAiMode(LocalAiKit.MODE_LOCAL);
+            LocalAiKit.detectAsync(null);
+            dispose();
+            if (changing) main.restartApp();
+            else main.launchMain();
+        });
         if (changing) {
+            JPanel leftBtns = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+            leftBtns.setOpaque(false);
             SetupButton cancel = new SetupButton("Cancel", false);
             cancel.addActionListener(e -> dispose());
-            actions.add(cancel, BorderLayout.WEST);
+            leftBtns.add(cancel);
+            leftBtns.add(offlineBtn);
+            actions.add(leftBtns, BorderLayout.WEST);
+        } else {
+            actions.add(offlineBtn, BorderLayout.WEST);
         }
         actions.add(launchBtn, BorderLayout.EAST);
 
@@ -1692,7 +1731,9 @@ final class S {
     volatile int     companionStep  = 0;     // 1-based active step
     volatile int     companionTotal = 0;
     volatile String  companionLabel = "";    // active action name
+    volatile boolean companionPaused = false; // user-yield / sensitive-action pause
     volatile boolean abortTask       = false; // set by Stop button / Escape
+    volatile boolean localActive     = LocalAiKit.isLocalBadgeActive();
 }
 
 /* =============================================================== */
@@ -2016,6 +2057,10 @@ class ProtonFrame extends JFrame {
     // Settings card + "Hey Proton" wake word + system tray.
     private SettingsPanel settingsPanel;
     final SkillsCardPanel skillsCard;
+    final DiagnosticsPopover diagnosticsPopover;
+    final LiquidGlassSheet liquidGlass;
+    final AgentTerminalPanel agentTerminal;
+    private QuickSummonBar quickSummonBar;
     private java.awt.event.AWTEventListener outsideClickListener;
     private WakeListener wake;
     private WHotkey wHotkey;
@@ -2045,7 +2090,7 @@ class ProtonFrame extends JFrame {
         ambient  = new AmbientPanel();
         titleBar = new TitleBar(this);
         rail     = new RailPanel(s, glass);
-        topBar   = new TopBar(s);
+        topBar   = new TopBar(s, this::openSettingsAtLocalAi);
         stage    = new StagePanel(s);
         dock     = new DockPanel(s);
         orb      = stage.orb;
@@ -2054,6 +2099,17 @@ class ProtonFrame extends JFrame {
 
         skillsCard = new SkillsCardPanel();
         getLayeredPane().add(skillsCard, JLayeredPane.POPUP_LAYER);
+
+        diagnosticsPopover = new DiagnosticsPopover();
+        getLayeredPane().add(diagnosticsPopover, JLayeredPane.POPUP_LAYER);
+
+        liquidGlass = new LiquidGlassSheet(ambient);
+        getLayeredPane().add(liquidGlass, JLayeredPane.PALETTE_LAYER);
+
+        agentTerminal = new AgentTerminalPanel(false);
+        agentTerminal.setVisible(false);
+        agentTerminal.setOnClose(this::dismissAgentTerminal);
+        getLayeredPane().add(agentTerminal, JLayeredPane.PALETTE_LAYER);
 
         ambient.setLayout(new BorderLayout());
         ambient.add(titleBar, BorderLayout.NORTH);
@@ -2076,9 +2132,53 @@ class ProtonFrame extends JFrame {
                 this::openIdeWindow,
                 this::startRegionSnip,
                 this::toggleClipboardQuickActions,
-                this::showSkillsCard);
+                this::showSkillsCard,
+                this::toggleAgentTerminal);
         dock.setIdleChipsVisible(true);
         brain.debugThinking = on -> SwingUtilities.invokeLater(() -> setThinking(on));
+        brain.diagnosticsPresenter = data -> SwingUtilities.invokeLater(() -> showDiagnosticsCard(data));
+        brain.terminalHost = new Brain.TerminalHost() {
+            @Override public void ensureVisible() {
+                Runnable r = () -> {
+                    restoreFromCompanion();
+                    showAgentTerminal();
+                };
+                if (SwingUtilities.isEventDispatchThread()) r.run();
+                else try { SwingUtilities.invokeAndWait(r); } catch (Throwable ignored) {}
+            }
+            @Override public TerminalRunner.ExecResult execute(String cmd, boolean requireApproval, BooleanSupplier abortCheck) {
+                ensureVisible();
+                return agentTerminal.executeAgentShell(cmd, requireApproval, abortCheck);
+            }
+            @Override public boolean isVisible() {
+                return isTerminalVisible();
+            }
+        };
+        brain.abortChecker = () -> s.abortTask || Thread.currentThread().isInterrupted();
+        brain.onLocalBadgeChanged = active -> SwingUtilities.invokeLater(() -> {
+            s.localActive = active;
+            if (topBar != null) topBar.repaint();
+            if (settingsPanel != null && settingsPanel.isVisible()) settingsPanel.repaint();
+        });
+        LocalAiKit.setStateListener(() -> SwingUtilities.invokeLater(() -> {
+            s.localActive = LocalAiKit.isLocalBadgeActive();
+            if (topBar != null) topBar.repaint();
+            if (settingsPanel != null) settingsPanel.refreshLocalAiState();
+        }));
+        brain.onSkillsChanged = () -> SwingUtilities.invokeLater(() -> {
+            if (isSkillsVisible()) {
+                skillsCard.refreshSkills(SkillStore.list());
+                positionSkillsCard();
+            }
+        });
+        if (!GraphicsEnvironment.isHeadless() && !"true".equalsIgnoreCase(System.getProperty("proton.disableGlobalHooks"))) {
+            GlobalHotkeyHook.start(
+                    ctx -> SwingUtilities.invokeLater(() -> toggleQuickSummon(ctx)),
+                    () -> SwingUtilities.invokeLater(() -> {
+                        if (settingsPanel != null) settingsPanel.refreshQuickSummonState();
+                    }));
+            TriggerMonitor.start(this::handleProactiveTriggerAction);
+        }
 
         addWindowListener(new WindowAdapter() {
             public void windowClosing(WindowEvent e) { closeRequest(); }
@@ -2087,9 +2187,27 @@ class ProtonFrame extends JFrame {
             @Override public void componentResized(ComponentEvent e) {
                 updateWindowShape();
                 positionSkillsCard();
+                positionDiagnosticsCard();
+                positionLiquidGlassSheet();
+                positionAgentTerminal();
             }
         });
-        addWindowStateListener(e -> { updateWindowShape(); positionSkillsCard(); });
+        addWindowStateListener(e -> {
+            updateWindowShape();
+            positionSkillsCard();
+            positionDiagnosticsCard();
+            positionLiquidGlassSheet();
+            positionAgentTerminal();
+            boolean minimized = (e.getNewState() & Frame.ICONIFIED) != 0;
+            if (minimized || inTray) {
+                if (ticker.isRunning()) ticker.stop();
+                if (orb != null) orb.pauseLoop();
+            } else {
+                lastNanos = System.nanoTime();
+                if (!ticker.isRunning()) ticker.start();
+                if (orb != null) orb.resumeLoop();
+            }
+        });
         updateWindowShape();
 
         outsideClickListener = ev -> {
@@ -2107,6 +2225,23 @@ class ProtonFrame extends JFrame {
                     if (!SwingUtilities.isDescendingFrom(src, skillsCard)
                             && (skBtn == null || !SwingUtilities.isDescendingFrom(src, skBtn))) {
                         dismissSkillsCard();
+                    }
+                }
+                if (isDiagnosticsVisible()) {
+                    if (!SwingUtilities.isDescendingFrom(src, diagnosticsPopover)) {
+                        dismissDiagnostics();
+                    }
+                }
+                if (isLiquidGlassVisible()) {
+                    if (!SwingUtilities.isDescendingFrom(src, liquidGlass)) {
+                        dismissLiquidGlass(false);
+                    }
+                }
+                if (isTerminalVisible()) {
+                    JButton tmBtn = dock.getTermChip();
+                    if (!SwingUtilities.isDescendingFrom(src, agentTerminal)
+                            && (tmBtn == null || !SwingUtilities.isDescendingFrom(src, tmBtn))) {
+                        dismissAgentTerminal();
                     }
                 }
                 if (composer.isQuickActionsVisible()) {
@@ -2127,8 +2262,8 @@ class ProtonFrame extends JFrame {
         ticker.setCoalesce(true);
         ticker.start();
 
-        if (!brain.hasKey()) {
-            showCaption("add your API keys in Settings to get started", 30f, false);
+        if (!brain.hasAnyAi()) {
+            showCaption("add API keys or enable Local AI in Settings", 30f, false);
         }
 
         if (Prefs.getBool("wake", false)) SwingUtilities.invokeLater(this::startWake);
@@ -2150,6 +2285,7 @@ class ProtonFrame extends JFrame {
 
     void refreshThemeColors() {
         try {
+            if (ambient != null) ambient.invalidateCache();
             if (composer != null && composer.input != null) composer.input.setCaretColor(Theme.ACCENT);
             if (skillsCard != null && skillsCard.isVisible()) {
                 skillsCard.refreshSkills(SkillStore.list());
@@ -2157,7 +2293,16 @@ class ProtonFrame extends JFrame {
             } else if (skillsCard != null) {
                 skillsCard.repaint();
             }
+            if (diagnosticsPopover != null && diagnosticsPopover.isVisible()) {
+                diagnosticsPopover.repaint();
+            }
+            if (liquidGlass != null && liquidGlass.isVisible()) {
+                liquidGlass.refreshLiveBlur();
+                liquidGlass.repaint();
+            }
             if (settingsPanel != null) settingsPanel.refreshThemeColors();
+            if (agentTerminal != null) agentTerminal.repaint();
+            if (quickSummonBar != null && quickSummonBar.isVisible()) quickSummonBar.repaint();
             if (orb != null) orb.invalidatePaints();
             if (siri != null) siri.repaint();
             if (actionPill != null) actionPill.repaint();
@@ -2207,24 +2352,173 @@ class ProtonFrame extends JFrame {
         return skillsCard != null && skillsCard.isVisible();
     }
 
+    boolean isDiagnosticsVisible() {
+        return diagnosticsPopover != null && diagnosticsPopover.isVisible();
+    }
+
+    boolean isLiquidGlassVisible() {
+        return liquidGlass != null && liquidGlass.isVisible() && !liquidGlass.isDismissing();
+    }
+
+    boolean isTerminalVisible() {
+        return agentTerminal != null && agentTerminal.isVisible();
+    }
+
     void dismissPopovers() {
         dismissSkillsCard();
+        dismissDiagnostics();
+        dismissLiquidGlass(true);
+        dismissAgentTerminal();
         if (composer != null) composer.hideQuickActions();
     }
 
-    void positionSkillsCard() {
-        if (skillsCard == null || !skillsCard.isVisible()) return;
+    void positionAgentTerminal() {
+        if (agentTerminal == null || !agentTerminal.isVisible()) return;
+        JLayeredPane lp = getLayeredPane();
+        if (lp == null || lp.getWidth() <= 0 || lp.getHeight() <= 0) return;
+        Point sp = SwingUtilities.convertPoint(stage, 0, 0, lp);
+        Point dp = SwingUtilities.convertPoint(dock, 0, 0, lp);
+        int stageW = Math.max(360, stage.getWidth());
+        int termW = Math.max(340, Math.min(680, stageW - 80));
+        int topY  = Math.max(46, sp.y + 8);
+        int botY  = Math.max(topY + 220, dp.y - 8);
+        int termH = Math.max(220, Math.min(380, botY - topY));
+        int termX = sp.x + (stageW - termW) / 2;
+        termX = Math.max(14, Math.min(lp.getWidth() - termW - 14, termX));
+        int termY = Math.max(topY, botY - termH);
+        agentTerminal.setBounds(termX, termY, termW, termH);
+        agentTerminal.revalidate();
+        lp.repaint();
+    }
+
+    void showAgentTerminal() {
+        if (agentTerminal == null) return;
+        dismissSkillsCard();
+        dismissDiagnostics();
+        dismissLiquidGlass(true);
+        dismissAgentTerminal();
+        if (composer != null) composer.hideQuickActions();
+        closeSettings();
+        if (s.mode == AppMode.VOICE) setAssistantMode();
+        agentTerminal.setVisible(true);
+        positionAgentTerminal();
+    }
+
+    void toggleAgentTerminal() {
+        if (isTerminalVisible()) {
+            dismissAgentTerminal();
+        } else {
+            showAgentTerminal();
+            agentTerminal.focusInput();
+        }
+    }
+
+    void dismissAgentTerminal() {
+        if (agentTerminal != null && agentTerminal.isVisible()) {
+            agentTerminal.setVisible(false);
+            if (getLayeredPane() != null) getLayeredPane().repaint();
+        }
+    }
+
+    void positionLiquidGlassSheet() {
+        if (liquidGlass == null || !liquidGlass.isVisible()) return;
+        JLayeredPane lp = getLayeredPane();
+        if (lp == null || lp.getWidth() <= 0 || lp.getHeight() <= 0) return;
+        Point sp = SwingUtilities.convertPoint(stage, 0, 0, lp);
+        Point dp = SwingUtilities.convertPoint(dock, 0, 0, lp);
+        int stageW = Math.max(320, stage.getWidth());
+        int sheetW = Math.max(300, Math.min(640, stageW - 80));
+        int topY   = Math.max(46, sp.y + 8);
+        int botY   = Math.max(topY + 180, dp.y - 10);
+        int sheetH = Math.max(180, botY - topY);
+        int sheetX = sp.x + (stageW - sheetW) / 2;
+        sheetX = Math.max(16, Math.min(lp.getWidth() - sheetW - 16, sheetX));
+        liquidGlass.setBounds(sheetX, topY, sheetW, sheetH);
+        liquidGlass.refreshLiveBlur();
+        lp.repaint();
+    }
+
+    void showLiquidGlassSheet(String userPrompt, String replyText) {
+        if (liquidGlass == null || replyText == null || replyText.trim().isEmpty()) return;
+        dismissSkillsCard();
+        dismissDiagnostics();
+        dismissAgentTerminal();
+        if (composer != null) composer.hideQuickActions();
+        closeSettings();
+        if (s.mode == AppMode.VOICE) setAssistantMode();
+        liquidGlass.openWith(
+                userPrompt,
+                replyText,
+                () -> dismissLiquidGlass(false),
+                txt -> new Thread(() -> brain.openClipboardResultInIde(txt), "proton-glass-ide").start());
+        positionLiquidGlassSheet();
+    }
+
+    void dismissLiquidGlass(boolean immediate) {
+        if (liquidGlass != null && liquidGlass.isVisible()) {
+            liquidGlass.dismiss(immediate);
+            if (getLayeredPane() != null) getLayeredPane().repaint();
+        }
+    }
+
+    private void positionLayeredPopover(JComponent card, int shadowBottom) {
+        if (card == null || !card.isVisible()) return;
         JLayeredPane lp = getLayeredPane();
         if (lp == null || lp.getWidth() <= 0 || lp.getHeight() <= 0) return;
         Point dp = SwingUtilities.convertPoint(dock, 0, 0, lp);
-        Dimension sz = skillsCard.getPreferredSize();
+        Dimension sz = card.getPreferredSize();
         int x = dp.x + (dock.getWidth() - sz.width) / 2;
         x = Math.max(8, Math.min(lp.getWidth() - sz.width - 8, x));
         int visBottom = dp.y - 8;
-        int y = visBottom - (sz.height - SkillsCardPanel.SH_BOT);
+        int y = visBottom - (sz.height - shadowBottom);
         y = Math.max(12, y);
-        skillsCard.setBounds(x, y, sz.width, sz.height);
+        card.setBounds(x, y, sz.width, sz.height);
         lp.repaint();
+    }
+
+    void positionSkillsCard() {
+        positionLayeredPopover(skillsCard, SkillsCardPanel.SH_BOT);
+    }
+
+    void positionDiagnosticsCard() {
+        positionLayeredPopover(diagnosticsPopover, DiagnosticsPopover.SH_BOT);
+    }
+
+    void showDiagnosticsCard(DiagnosticsData data) {
+        if (data == null) return;
+        dismissSkillsCard();
+        dismissLiquidGlass(true);
+        dismissAgentTerminal();
+        if (composer != null) composer.hideQuickActions();
+        closeSettings();
+        if (s.mode == AppMode.VOICE) setAssistantMode();
+        diagnosticsPopover.showData(
+                data,
+                this::dismissDiagnostics,
+                (proc, cur) -> new Thread(() -> {
+                    SystemKit.KillResult kr = SystemKit.killProcess(String.valueOf(proc.pid));
+                    SystemKit.HealthSnapshot fresh = SystemKit.getFastHealth(true, cur != null && cur.sortByCpu);
+                    SwingUtilities.invokeLater(() -> {
+                        if (kr.message != null && !kr.message.isEmpty()) showCaption(kr.message, 4.5f, true);
+                        showDiagnosticsCard(DiagnosticsData.health(fresh, cur != null && cur.sortByCpu, kr.message));
+                    });
+                }, "proton-diag-kill").start(),
+                cur -> new Thread(() -> {
+                    FileOrganizer.UndoResult ur = FileOrganizer.undoLast();
+                    SwingUtilities.invokeLater(() -> {
+                        dismissDiagnostics();
+                        showCaption(ur.message, 5.5f, true);
+                        MemoryToast.show("File Organizer", ur.message, 2);
+                    });
+                }, "proton-diag-undo").start());
+        positionDiagnosticsCard();
+    }
+
+    void dismissDiagnostics() {
+        if (diagnosticsPopover != null && diagnosticsPopover.isVisible()) {
+            diagnosticsPopover.hidePopover();
+            if (getLayeredPane() != null) getLayeredPane().repaint();
+        }
     }
 
     void showSkillsCard() {
@@ -2232,6 +2526,9 @@ class ProtonFrame extends JFrame {
             dismissSkillsCard();
             return;
         }
+        dismissDiagnostics();
+        dismissLiquidGlass(true);
+        dismissAgentTerminal();
         if (composer != null) composer.hideQuickActions();
         closeSettings();
         if (s.mode == AppMode.VOICE) setAssistantMode();
@@ -2249,8 +2546,61 @@ class ProtonFrame extends JFrame {
                     brain.deleteSkill(name);
                     skillsCard.refreshSkills(SkillStore.list());
                     positionSkillsCard();
+                },
+                sp -> {
+                    dismissSkillsCard();
+                    new Thread(() -> {
+                        String msg = RoutineEngine.run(sp, brain, p -> SwingUtilities.invokeLater(() -> showCaption(p, 3.5f, true)));
+                        SwingUtilities.invokeLater(() -> {
+                            showCaption(msg, 5.5f, true);
+                            if (isSkillsVisible()) {
+                                skillsCard.refreshSkills(SkillStore.list());
+                                positionSkillsCard();
+                            }
+                        });
+                    }, "proton-routine-run").start();
                 });
         positionSkillsCard();
+    }
+
+    QuickSummonBar ensureQuickSummonBar() {
+        if (quickSummonBar == null) quickSummonBar = new QuickSummonBar(this, brain);
+        return quickSummonBar;
+    }
+
+    void toggleQuickSummon(GlobalHotkeyHook.WindowContext ctx) {
+        ensureQuickSummonBar().summon(ctx);
+    }
+
+    private void handleProactiveTriggerAction(String actionId) {
+        if ("dim_40".equals(actionId)) {
+            new Thread(() -> {
+                String msg = SystemKit.setBrightness(40);
+                SwingUtilities.invokeLater(() -> showCaption(msg, 4.5f, true));
+            }, "proton-toast-dim").start();
+        } else if ("organize_downloads".equals(actionId)) {
+            new Thread(() -> {
+                FileOrganizer.OrganizeResult res = FileOrganizer.organize("Downloads");
+                SwingUtilities.invokeLater(() -> {
+                    restoreFromCompanion();
+                    showDiagnosticsCard(DiagnosticsData.organize(res));
+                    showCaption(res.summaryText, 5.0f, true);
+                });
+            }, "proton-toast-organize").start();
+        } else if ("inspect_ram".equals(actionId) || "inspect_cpu".equals(actionId)) {
+            final boolean byCpu = "inspect_cpu".equals(actionId);
+            final SystemKit.HealthSnapshot fast = SystemKit.getFastHealth(false, byCpu);
+            SwingUtilities.invokeLater(() -> {
+                restoreFromCompanion();
+                showDiagnosticsCard(DiagnosticsData.health(fast, byCpu, ""));
+            });
+            new Thread(() -> {
+                SystemKit.HealthSnapshot full = SystemKit.getFastHealth(true, byCpu);
+                SwingUtilities.invokeLater(() -> {
+                    if (isDiagnosticsVisible()) showDiagnosticsCard(DiagnosticsData.health(full, byCpu, ""));
+                });
+            }, "proton-toast-inspect").start();
+        }
     }
 
     void dismissSkillsCard() {
@@ -2323,7 +2673,14 @@ class ProtonFrame extends JFrame {
                 // Voice Mode exit: cancel listening, restore dock, back to Assistant.
                 if (s.mode == AppMode.VOICE) { setAssistantMode(); return; }
                 if (composer.isQuickActionsVisible()) { composer.hideQuickActions(); return; }
+                if (isTerminalVisible()) {
+                    if (agentTerminal.isInputFocused()) { rp.requestFocusInWindow(); return; }
+                    dismissAgentTerminal();
+                    return;
+                }
+                if (isDiagnosticsVisible()) { dismissDiagnostics(); return; }
                 if (isSkillsVisible()) { dismissSkillsCard(); return; }
+                if (isLiquidGlassVisible()) { dismissLiquidGlass(false); return; }
                 if (s.composerExpanded) collapseComposer();
                 else closeRequest();
             }
@@ -2347,6 +2704,21 @@ class ProtonFrame extends JFrame {
           .put(KeyStroke.getKeyStroke(KeyEvent.VK_C, cmdMask | InputEvent.SHIFT_DOWN_MASK), "quickClip");
         rp.getActionMap().put("quickClip", new AbstractAction() {
             public void actionPerformed(ActionEvent e) { toggleClipboardQuickActions(); }
+        });
+        rp.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+          .put(KeyStroke.getKeyStroke(KeyEvent.VK_T, cmdMask | InputEvent.SHIFT_DOWN_MASK), "toggleTermShiftT");
+        rp.getActionMap().put("toggleTermShiftT", new AbstractAction() {
+            public void actionPerformed(ActionEvent e) { toggleAgentTerminal(); }
+        });
+        rp.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+          .put(KeyStroke.getKeyStroke(KeyEvent.VK_BACK_QUOTE, cmdMask), "toggleTermTilde");
+        rp.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+          .put(KeyStroke.getKeyStroke(KeyEvent.VK_BACK_QUOTE, cmdMask | InputEvent.SHIFT_DOWN_MASK), "toggleTermShiftTilde");
+        rp.getActionMap().put("toggleTermTilde", new AbstractAction() {
+            public void actionPerformed(ActionEvent e) { toggleAgentTerminal(); }
+        });
+        rp.getActionMap().put("toggleTermShiftTilde", new AbstractAction() {
+            public void actionPerformed(ActionEvent e) { toggleAgentTerminal(); }
         });
         rp.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
           .put(KeyStroke.getKeyStroke(KeyEvent.VK_V, cmdMask), "windowPaste");
@@ -2447,6 +2819,13 @@ class ProtonFrame extends JFrame {
                 ActionPillOverlay p = actionPill;
                 if (p != null) SwingUtilities.invokeLater(p::repaint);
             }
+            public void onPause(boolean paused, String reason) {
+                s.companionPaused = paused;
+                if (reason != null && !reason.trim().isEmpty()) s.companionLabel = reason.trim();
+                ActionPillOverlay p = actionPill;
+                if (p != null) SwingUtilities.invokeLater(p::repaint);
+            }
+            public boolean isPaused() { return s.companionPaused; }
             public void onDone() {
                 s.companionDone = true;
                 s.companionDoneTime = System.currentTimeMillis();
@@ -2460,9 +2839,17 @@ class ProtonFrame extends JFrame {
 
     private ActionPillOverlay ensureActionPill() {
         if (actionPill == null) {
-            actionPill = new ActionPillOverlay(s, this::abortCompanion, this::restoreFromCompanion);
+            actionPill = new ActionPillOverlay(s, this::abortCompanion, this::restoreFromCompanion, this::resumeCompanion);
         }
         return actionPill;
+    }
+
+    void resumeCompanion() {
+        HumanCursor.syncLastPointerFromScreen();
+        s.companionPaused = false;
+        s.companionLabel = "Resuming...";
+        ActionPillOverlay p = actionPill;
+        if (p != null) SwingUtilities.invokeLater(p::repaint);
     }
 
     void restoreFromCompanion() {
@@ -2486,6 +2873,7 @@ class ProtonFrame extends JFrame {
     /** Called (any thread) after plan parse, before first Step: hide frame & show Action Pill. */
     void enterCompanionMode(int totalSteps) {
         s.abortTask = false;
+        s.companionPaused = false;
         s.companionDone = false;
         s.companionMode = true;
         s.companionStep = 0;
@@ -2505,6 +2893,7 @@ class ProtonFrame extends JFrame {
     /** Called when steps finish: flash emerald Done dot (~900ms) and hide without popping ProtonFrame. */
     void exitCompanionMode(boolean completed) {
         s.companionMode = false;
+        s.companionPaused = false;
         s.abortTask = false;
         SwingUtilities.invokeLater(() -> {
             setThinking(false);
@@ -2524,6 +2913,7 @@ class ProtonFrame extends JFrame {
     /** Stop button / Escape: abort background execution and restore ProtonFrame now. */
     void abortCompanion() {
         s.abortTask = true;
+        s.companionPaused = false;
         queryGen++;
         try { brain.stopSpeaking(); } catch (Throwable ignored) {}
         s.companionMode = false;
@@ -2552,15 +2942,27 @@ class ProtonFrame extends JFrame {
         }
         settingsPanel.setWake(Prefs.getBool("wake", false));
         settingsPanel.setNoise(NoiseSuppressor.level);
+        settingsPanel.refreshLocalAiState();
         IconButton gear = rail.btns[3];
         Point p = SwingUtilities.convertPoint(gear, gear.getWidth() + 14, 0, getLayeredPane());
         Dimension d = settingsPanel.getPreferredSize();
         int maxH = Math.max(300, getLayeredPane().getHeight() - 16);
-        int h = Math.min(d.height, maxH);
+        int h = Math.min(Math.min(556, d.height), maxH);
         int y = Math.max(8, Math.min(p.y, getLayeredPane().getHeight() - h - 8));
         settingsPanel.setBounds(p.x, y, d.width, h);
         settingsPanel.setVisible(true);
+        settingsPanel.doLayout();
         getLayeredPane().repaint();
+    }
+
+    void openSettingsAtLocalAi() {
+        if (settingsPanel == null || !settingsPanel.isVisible()) {
+            toggleSettings();
+        }
+        if (settingsPanel != null) {
+            settingsPanel.scrollToLocalAi();
+            LocalAiKit.detectAsync(null);
+        }
     }
 
     /** 0 = off, 1 = normal, 2 = strong; applies instantly to every microphone path and is remembered. */
@@ -2756,6 +3158,7 @@ class ProtonFrame extends JFrame {
         }
         stopWake();
         removeTray();
+        if (liquidGlass != null) liquidGlass.stopTimers();
         if (ticker != null) ticker.stop();
         if (micThread != null) micThread.stopCapture();
         brain.stopSpeaking();
@@ -2763,6 +3166,11 @@ class ProtonFrame extends JFrame {
         try { brain.disposeIde(); } catch (Throwable ignored) {}
         try { if (actionPill != null) actionPill.disposeOverlay(); } catch (Throwable ignored) {}
         try { if (siri != null) siri.disposeOverlay(); } catch (Throwable ignored) {}
+        try { if (quickSummonBar != null) quickSummonBar.disposeBar(); } catch (Throwable ignored) {}
+        GlobalHotkeyHook.stop();
+        UiaBridge.stop();
+        TriggerMonitor.stop();
+        try { ProactiveToast.disposeToast(); } catch (Throwable ignored) {}
         try { ClipboardResultCard.dismiss(); } catch (Throwable ignored) {}
         dispose();
         System.exit(0);
@@ -2780,6 +3188,7 @@ class ProtonFrame extends JFrame {
             try { Toolkit.getDefaultToolkit().removeAWTEventListener(outsideClickListener); } catch (Throwable ignored) {}
             outsideClickListener = null;
         }
+        if (liquidGlass != null) liquidGlass.stopTimers();
         if (ticker != null) ticker.stop();
         if (micThread != null) micThread.stopCapture();
         try { brain.stopSpeaking(); } catch (Throwable ignored) {}
@@ -2787,6 +3196,11 @@ class ProtonFrame extends JFrame {
         try { brain.disposeIde(); } catch (Throwable ignored) {}
         try { if (actionPill != null) actionPill.disposeOverlay(); } catch (Throwable ignored) {}
         try { if (siri != null) siri.disposeOverlay(); } catch (Throwable ignored) {}
+        try { if (quickSummonBar != null) quickSummonBar.disposeBar(); } catch (Throwable ignored) {}
+        GlobalHotkeyHook.stop();
+        UiaBridge.stop();
+        TriggerMonitor.stop();
+        try { ProactiveToast.disposeToast(); } catch (Throwable ignored) {}
         try { ClipboardResultCard.dismiss(); } catch (Throwable ignored) {}
         dispose();
     }
@@ -2803,6 +3217,7 @@ class ProtonFrame extends JFrame {
 
     void toggleClipboardQuickActions() {
         dismissSkillsCard();
+        dismissDiagnostics();
         if (s.mode == AppMode.VOICE) setAssistantMode();
         if (composer.isQuickActionsVisible()) {
             composer.hideQuickActions();
@@ -2995,7 +3410,7 @@ class ProtonFrame extends JFrame {
         lastNanos = now;
         if (dt > 0.05) dt = 0.05;
         if (dt < 0)    dt = 0.016;
-        if (inTray) return; // window hidden in the tray: skip all animation work
+        if (inTray || !isShowing() || (getExtendedState() & Frame.ICONIFIED) != 0) return; // hidden/minimized: zero CPU work
 
         if (s.micActive) {
             float sim = simLevel(dt);
@@ -3250,6 +3665,7 @@ class ProtonFrame extends JFrame {
                         ? "Analyze, explain, or solve what is shown in this image concisely."
                         : "Summarize and explain the attached file(s).");
         final int gen = ++queryGen;
+        s.abortTask = false;
         if (atts.isEmpty()) {
             showCaption(u, 4.6f, false);
         } else {
@@ -3289,11 +3705,24 @@ class ProtonFrame extends JFrame {
                 if (gen != queryGen) return;
                 // SPEAKING phase: orb/status reflect s.speaking via tick().
                 // (If Proton already acknowledged out loud while working, only the follow-up is spoken here.)
+                final boolean openGlass = !brain.lastReplyWasActionOrLocal
+                        && !isTerminalVisible()
+                        && !isDiagnosticsVisible()
+                        && !ClipboardResultCard.isShowingAny()
+                        && LiquidGlassSheet.shouldOpenForReply(r);
                 String toSay = brain.remainingSpeech(r);
+                if (openGlass && toSay != null && !toSay.trim().isEmpty()) {
+                    toSay = Brain.spokenSummaryForSheet(toSay);
+                }
                 if (toSay == null || toSay.trim().isEmpty()) {
                     SwingUtilities.invokeLater(() -> {
                         if (gen != queryGen) return;
-                        showCaption(r, 7.0f, true);
+                        if (openGlass) {
+                            showCaption("", 0f, false);
+                            showLiquidGlassSheet(u, r);
+                        } else {
+                            showCaption(r, 7.0f, true);
+                        }
                         setThinking(false);
                     });
                 } else {
@@ -3304,7 +3733,12 @@ class ProtonFrame extends JFrame {
                             SwingUtilities.invokeLater(() -> {
                                 if (gen != queryGen) return;
                                 if (!speechDone.get()) s.speaking = true;
-                                showCaption(r, 7.0f, true);
+                                if (openGlass) {
+                                    showCaption("", 0f, false);
+                                    showLiquidGlassSheet(u, r);
+                                } else {
+                                    showCaption(r, 7.0f, true);
+                                }
                                 setThinking(false);
                             });
                         });
@@ -3395,6 +3829,459 @@ final class Prefs {
         if (v == null) P.remove(k); else P.setProperty(k, v);
         try (OutputStream o = new FileOutputStream(F)) { P.store(o, "PROTON AI settings"); }
         catch (Throwable ignored) {}
+    }
+}
+
+/* =============================================================== */
+/*  OFFLINE LOCAL AI -- auto-discovery + inference for Ollama &    */
+/*  LM Studio (OpenAI-compatible /v1/chat/completions endpoint).   */
+/* =============================================================== */
+
+final class LocalAiKit {
+    static final String MODE_CLOUD  = "cloud";
+    static final String MODE_HYBRID = "hybrid";
+    static final String MODE_LOCAL  = "local";
+
+    static final String PROV_AUTO     = "auto";
+    static final String PROV_OLLAMA   = "ollama";
+    static final String PROV_LMSTUDIO = "lmstudio";
+    static final String PROV_CUSTOM   = "custom";
+
+    static final String[] MODE_KEYS   = {MODE_CLOUD, MODE_HYBRID, MODE_LOCAL};
+    static final String[] MODE_LABELS = {"Cloud Only", "Hybrid (Auto-Fallback)", "Local Offline"};
+
+    static final String[] PROV_KEYS   = {PROV_AUTO, PROV_OLLAMA, PROV_LMSTUDIO, PROV_CUSTOM};
+    static final String[] PROV_LABELS = {"Auto-Detect", "Ollama (11434)", "LM Studio (1234)", "Custom URL"};
+
+    static volatile String ollamaUrl   = "http://localhost:11434";
+    static volatile String lmStudioUrl = "http://localhost:1234";
+
+    static volatile String aiMode        = MODE_HYBRID;
+    static volatile String localProvider = PROV_AUTO;
+    static volatile String localModel    = "";
+    static volatile String localBaseUrl  = "";
+
+    static volatile boolean fallbackActive = false;
+    static volatile boolean scanning       = false;
+    static volatile String  lastProbeError = "";
+
+    private static final HttpClient PROBE_CLIENT = HttpClient.newBuilder()
+            .proxy(HttpClient.Builder.NO_PROXY)
+            .connectTimeout(Duration.ofMillis(700))
+            .build();
+    private static final HttpClient CHAT_CLIENT = HttpClient.newBuilder()
+            .proxy(HttpClient.Builder.NO_PROXY)
+            .connectTimeout(Duration.ofSeconds(10))
+            .build();
+
+    private static final Object STATE_LOCK = new Object();
+    private static volatile Runnable stateListener;
+
+    static final class DetectResult {
+        final boolean connected;
+        final String activeProvider; // "ollama", "lmstudio", "custom", or ""
+        final String activeEndpoint;
+        final List<String> models;
+        final String error;
+
+        DetectResult(boolean connected, String activeProvider, String activeEndpoint,
+                     List<String> models, String error) {
+            this.connected = connected;
+            this.activeProvider = activeProvider == null ? "" : activeProvider;
+            this.activeEndpoint = activeEndpoint == null ? "" : activeEndpoint;
+            this.models = models == null ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(models));
+            this.error = error == null ? "" : error;
+        }
+    }
+
+    static volatile DetectResult lastDetect =
+            new DetectResult(false, "", "", Collections.emptyList(), "Not checked");
+
+    static final class LocalChatException extends Exception {
+        private static final long serialVersionUID = 1L;
+        final int status;
+        final boolean visionUnsupported;
+
+        LocalChatException(int status, boolean visionUnsupported, String msg) {
+            super(msg);
+            this.status = status;
+            this.visionUnsupported = visionUnsupported;
+        }
+    }
+
+    private LocalAiKit() {}
+
+    static void setStateListener(Runnable r) { stateListener = r; }
+
+    private static void notifyStateChanged() {
+        Runnable r = stateListener;
+        if (r != null) {
+            try { r.run(); } catch (Throwable ignored) {}
+        }
+    }
+
+    static void loadPrefs() {
+        String m = Prefs.getString("ai.mode", MODE_HYBRID).trim().toLowerCase(Locale.ROOT);
+        aiMode = (MODE_CLOUD.equals(m) || MODE_HYBRID.equals(m) || MODE_LOCAL.equals(m)) ? m : MODE_HYBRID;
+        String p = Prefs.getString("ai.local.provider", PROV_AUTO).trim().toLowerCase(Locale.ROOT);
+        localProvider = (PROV_AUTO.equals(p) || PROV_OLLAMA.equals(p)
+                || PROV_LMSTUDIO.equals(p) || PROV_CUSTOM.equals(p)) ? p : PROV_AUTO;
+        localModel = Prefs.getString("ai.local.model", "").trim();
+        localBaseUrl = Prefs.getString("ai.local.url", "").trim();
+        if (!MODE_HYBRID.equals(aiMode)) fallbackActive = false;
+    }
+
+    static void setAiMode(String mode) {
+        String m = mode == null ? MODE_HYBRID : mode.trim().toLowerCase(Locale.ROOT);
+        if (!MODE_CLOUD.equals(m) && !MODE_HYBRID.equals(m) && !MODE_LOCAL.equals(m)) m = MODE_HYBRID;
+        aiMode = m;
+        if (!MODE_HYBRID.equals(m)) fallbackActive = false;
+        Prefs.setString("ai.mode", m);
+        notifyStateChanged();
+    }
+
+    static void setLocalProvider(String provider) {
+        String p = provider == null ? PROV_AUTO : provider.trim().toLowerCase(Locale.ROOT);
+        if (!PROV_AUTO.equals(p) && !PROV_OLLAMA.equals(p)
+                && !PROV_LMSTUDIO.equals(p) && !PROV_CUSTOM.equals(p)) p = PROV_AUTO;
+        localProvider = p;
+        Prefs.setString("ai.local.provider", p);
+        notifyStateChanged();
+    }
+
+    static void setLocalModel(String model) {
+        localModel = model == null ? "" : model.trim();
+        Prefs.setString("ai.local.model", localModel);
+        notifyStateChanged();
+    }
+
+    static void setLocalBaseUrl(String url) {
+        localBaseUrl = url == null ? "" : url.trim();
+        Prefs.setString("ai.local.url", localBaseUrl);
+        notifyStateChanged();
+    }
+
+    static void setFallbackActive(boolean active) {
+        boolean next = active && MODE_HYBRID.equals(aiMode);
+        if (fallbackActive != next) {
+            fallbackActive = next;
+            notifyStateChanged();
+        }
+    }
+
+    static boolean isCloudOnly() { return MODE_CLOUD.equals(aiMode); }
+    static boolean isHybrid()    { return MODE_HYBRID.equals(aiMode); }
+    static boolean isLocalOnly() { return MODE_LOCAL.equals(aiMode); }
+    static boolean isLocalBadgeActive() { return isLocalOnly() || fallbackActive; }
+
+    static int modeIndex() {
+        for (int i = 0; i < MODE_KEYS.length; i++) if (MODE_KEYS[i].equals(aiMode)) return i;
+        return 1;
+    }
+
+    static int providerIndex() {
+        for (int i = 0; i < PROV_KEYS.length; i++) if (PROV_KEYS[i].equals(localProvider)) return i;
+        return 0;
+    }
+
+    static String modeLabel() { return MODE_LABELS[modeIndex()]; }
+
+    static String providerDisplayName(String prov) {
+        if (PROV_OLLAMA.equals(prov)) return "Ollama";
+        if (PROV_LMSTUDIO.equals(prov)) return "LM Studio";
+        if (PROV_CUSTOM.equals(prov)) return "Custom AI";
+        return "Local AI";
+    }
+
+    static String cleanBaseUrl(String raw) {
+        if (raw == null) return "";
+        String u = raw.trim();
+        while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+        if (u.endsWith("/v1")) u = u.substring(0, u.length() - 3);
+        while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+        if (!u.isEmpty() && !u.startsWith("http://") && !u.startsWith("https://")) {
+            u = "http://" + u;
+        }
+        return u;
+    }
+
+    static String effectiveModel(DetectResult dr) {
+        List<String> ms = dr == null ? Collections.emptyList() : dr.models;
+        String sel = localModel == null ? "" : localModel.trim();
+        if (!sel.isEmpty()) {
+            if (ms.isEmpty() || ms.contains(sel)) return sel;
+        }
+        return ms.isEmpty() ? "" : ms.get(0);
+    }
+
+    static boolean hasUsableServer() {
+        DetectResult dr = lastDetect;
+        if (dr != null && dr.connected && !dr.models.isEmpty()) return true;
+        dr = detect();
+        return dr.connected && !dr.models.isEmpty();
+    }
+
+    static DetectResult detect() {
+        synchronized (STATE_LOCK) {
+            scanning = true;
+            try {
+                String pref = localProvider;
+                DetectResult res = null;
+                if (PROV_OLLAMA.equals(pref)) {
+                    res = probeOllama(cleanBaseUrl(ollamaUrl));
+                } else if (PROV_LMSTUDIO.equals(pref)) {
+                    res = probeOpenAi(PROV_LMSTUDIO, cleanBaseUrl(lmStudioUrl));
+                } else if (PROV_CUSTOM.equals(pref)) {
+                    String cu = cleanBaseUrl(localBaseUrl);
+                    res = cu.isEmpty()
+                            ? new DetectResult(false, PROV_CUSTOM, "", Collections.emptyList(), "Enter custom URL")
+                            : probeOpenAi(PROV_CUSTOM, cu);
+                } else {
+                    DetectResult ol = probeOllama(cleanBaseUrl(ollamaUrl));
+                    if (ol.connected && !ol.models.isEmpty()) {
+                        res = ol;
+                    } else {
+                        DetectResult lm = probeOpenAi(PROV_LMSTUDIO, cleanBaseUrl(lmStudioUrl));
+                        if (lm.connected && !lm.models.isEmpty()) {
+                            res = lm;
+                        } else {
+                            String cu = cleanBaseUrl(localBaseUrl);
+                            DetectResult cs = cu.isEmpty() ? null : probeOpenAi(PROV_CUSTOM, cu);
+                            if (cs != null && cs.connected && !cs.models.isEmpty()) {
+                                res = cs;
+                            } else if (ol.connected) {
+                                res = ol;
+                            } else if (lm.connected) {
+                                res = lm;
+                            } else if (cs != null && cs.connected) {
+                                res = cs;
+                            } else {
+                                res = new DetectResult(false, "", "", Collections.emptyList(), "Not running");
+                            }
+                        }
+                    }
+                }
+                lastDetect = res;
+                if (res.connected && !res.models.isEmpty()) {
+                    String cur = localModel == null ? "" : localModel.trim();
+                    if (cur.isEmpty() || !res.models.contains(cur)) {
+                        localModel = res.models.get(0);
+                        Prefs.setString("ai.local.model", localModel);
+                    }
+                }
+                return res;
+            } finally {
+                scanning = false;
+                notifyStateChanged();
+            }
+        }
+    }
+
+    static void detectAsync(Runnable onDone) {
+        Thread t = new Thread(() -> {
+            detect();
+            if (onDone != null) {
+                try { onDone.run(); } catch (Throwable ignored) {}
+            }
+        }, "proton-localai-detect");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static String probeGet(String url) throws Exception {
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(Duration.ofMillis(700))
+                .header("Accept", "application/json")
+                .GET()
+                .build();
+        HttpResponse<String> resp = PROBE_CLIENT.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new IOException("HTTP " + resp.statusCode());
+        }
+        return resp.body();
+    }
+
+    private static DetectResult probeOllama(String baseUrl) {
+        if (baseUrl == null || baseUrl.isEmpty()) {
+            return new DetectResult(false, PROV_OLLAMA, "", Collections.emptyList(), "Invalid URL");
+        }
+        try {
+            String body = probeGet(baseUrl + "/api/tags");
+            List<String> models = extractModelNames(body, "models", "name");
+            lastProbeError = "";
+            return new DetectResult(true, PROV_OLLAMA, baseUrl, models, "");
+        } catch (Throwable t) {
+            lastProbeError = t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage());
+            return new DetectResult(false, PROV_OLLAMA, baseUrl, Collections.emptyList(), "Not running");
+        }
+    }
+
+    private static DetectResult probeOpenAi(String providerKey, String baseUrl) {
+        if (baseUrl == null || baseUrl.isEmpty()) {
+            return new DetectResult(false, providerKey, "", Collections.emptyList(), "Invalid URL");
+        }
+        try {
+            String body = probeGet(baseUrl + "/v1/models");
+            List<String> models = extractModelNames(body, "data", "id");
+            if (models.isEmpty()) {
+                models = extractModelNames(body, "models", "name");
+            }
+            lastProbeError = "";
+            return new DetectResult(true, providerKey, baseUrl, models, "");
+        } catch (Throwable t) {
+            lastProbeError = t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage());
+            return new DetectResult(false, providerKey, baseUrl, Collections.emptyList(), "Not running");
+        }
+    }
+
+    private static List<String> extractModelNames(String json, String arrayKey, String itemKey) {
+        List<String> out = new ArrayList<>();
+        if (json == null || json.trim().isEmpty()) return out;
+        try {
+            Object root = Brain.jparse(json);
+            Object arr = Brain.dig(root, arrayKey);
+            if (arr instanceof List) {
+                for (Object item : (List<?>) arr) {
+                    if (item instanceof Map) {
+                        Object val = ((Map<?, ?>) item).get(itemKey);
+                        if (val == null && !"name".equals(itemKey)) val = ((Map<?, ?>) item).get("name");
+                        if (val == null && !"id".equals(itemKey)) val = ((Map<?, ?>) item).get("id");
+                        if (val != null) {
+                            String name = val.toString().trim();
+                            if (!name.isEmpty() && !out.contains(name)) out.add(name);
+                        }
+                    } else if (item instanceof String) {
+                        String name = ((String) item).trim();
+                        if (!name.isEmpty() && !out.contains(name)) out.add(name);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    static String chat(String msgsJson, int maxTokens, double temp, BooleanSupplier abortCheck) throws Exception {
+        return sendChat(msgsJson, maxTokens, temp, false, abortCheck);
+    }
+
+    static String chatWithImages(String prompt, List<String> mimeTypes, List<String> base64Images,
+                                 int maxTokens, double temp, BooleanSupplier abortCheck) throws Exception {
+        StringBuilder items = new StringBuilder();
+        items.append("{\"type\":\"text\",\"text\":").append(Brain.js(prompt == null ? "" : prompt)).append("}");
+        int count = Math.min(mimeTypes == null ? 0 : mimeTypes.size(), base64Images == null ? 0 : base64Images.size());
+        for (int i = 0; i < count; i++) {
+            String mime = (mimeTypes.get(i) == null || mimeTypes.get(i).isEmpty()) ? "image/png" : mimeTypes.get(i);
+            String uri = "data:" + mime + ";base64," + base64Images.get(i);
+            items.append(",{\"type\":\"image_url\",\"image_url\":{\"url\":").append(Brain.js(uri)).append("}}");
+        }
+        String msgsJson = "{\"role\":\"user\",\"content\":[" + items + "]}";
+        return sendChat(msgsJson, maxTokens, temp, true, abortCheck);
+    }
+
+    private static String sendChat(String msgsJson, int maxTokens, double temp,
+                                   boolean hasImages, BooleanSupplier abortCheck) throws Exception {
+        if (abortCheck != null && abortCheck.getAsBoolean()) {
+            throw new CancellationException("Cancelled by user");
+        }
+        DetectResult dr = lastDetect;
+        if (dr == null || !dr.connected || dr.models.isEmpty()) {
+            dr = detect();
+        }
+        if (!dr.connected || dr.activeEndpoint.isEmpty()) {
+            throw new IOException("No local AI server detected. Start Ollama (port 11434) or LM Studio (port 1234).");
+        }
+        String model = effectiveModel(dr);
+        if (model.isEmpty()) {
+            throw new IOException(providerDisplayName(dr.activeProvider)
+                    + " is connected, but no models are installed. Try: ollama pull qwen2.5:1.5b");
+        }
+
+        String url = dr.activeEndpoint + "/v1/chat/completions";
+        int toks = maxTokens > 0 ? Math.min(maxTokens, 8192) : 2048;
+        String payload = "{\"model\":" + Brain.js(model)
+                + ",\"messages\":[" + msgsJson + "]"
+                + ",\"temperature\":" + temp
+                + ",\"max_tokens\":" + toks
+                + ",\"stream\":false}";
+
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(Duration.ofSeconds(120))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8))
+                .build();
+
+        CompletableFuture<HttpResponse<String>> fut =
+                CHAT_CLIENT.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        HttpResponse<String> resp = null;
+        while (true) {
+            if ((abortCheck != null && abortCheck.getAsBoolean()) || Thread.currentThread().isInterrupted()) {
+                fut.cancel(true);
+                throw new CancellationException("Cancelled by user");
+            }
+            try {
+                resp = fut.get(150, TimeUnit.MILLISECONDS);
+                break;
+            } catch (TimeoutException te) {
+                // Keep polling abortCheck every 150ms until the 120s HttpClient timeout finishes or cancels.
+            } catch (ExecutionException ee) {
+                Throwable cause = ee.getCause();
+                if (cause instanceof Exception) throw (Exception) cause;
+                throw new IOException(String.valueOf(cause));
+            } catch (InterruptedException ie) {
+                fut.cancel(true);
+                Thread.currentThread().interrupt();
+                throw new CancellationException("Interrupted");
+            }
+        }
+
+        int code = resp.statusCode();
+        String body = resp.body() == null ? "" : resp.body();
+        if (code >= 400) {
+            String low = body.toLowerCase(Locale.ROOT);
+            boolean visionReject = hasImages && (code == 400 || code == 415 || code == 422
+                    || low.contains("vision") || low.contains("image")
+                    || low.contains("multimodal") || low.contains("mmproj")
+                    || low.contains("not support"));
+            if (visionReject) {
+                throw new LocalChatException(code, true,
+                        "The selected local model (" + model + ") appears to be text-only and rejected image input. "
+                        + "Switch to a vision-capable local model such as llava or qwen2.5vl in Settings.");
+            }
+            throw new LocalChatException(code, false,
+                    providerDisplayName(dr.activeProvider) + " error HTTP " + code + ": " + Brain.shortStr(body));
+        }
+
+        String text = extractChatText(body);
+        if (text.trim().isEmpty()) {
+            throw new IOException(providerDisplayName(dr.activeProvider) + " returned an empty reply.");
+        }
+        System.out.println("[proton] local ai (" + providerDisplayName(dr.activeProvider)
+                + " / " + model + "): " + Brain.shortStr(text));
+        return text;
+    }
+
+    private static String extractChatText(String body) {
+        if (body == null || body.trim().isEmpty()) return "";
+        try {
+            Object root = Brain.jparse(body);
+            Object content = Brain.dig(root, "choices", 0, "message", "content");
+            if (content != null && !content.toString().trim().isEmpty()) {
+                return content.toString();
+            }
+            Object msgText = Brain.dig(root, "message", "content");
+            if (msgText != null && !msgText.toString().trim().isEmpty()) {
+                return msgText.toString();
+            }
+            Object ollamaResp = Brain.dig(root, "response");
+            if (ollamaResp != null && !ollamaResp.toString().trim().isEmpty()) {
+                return ollamaResp.toString();
+            }
+        } catch (Throwable ignored) {}
+        return "";
     }
 }
 
@@ -4366,6 +5253,341 @@ final class WHotkey extends Thread {
     }
 }
 
+final class GlobalHotkeyHook {
+    static final String[] HOTKEY_KEYS   = {"alt_space", "ctrl_shift_space", "alt_p"};
+    static final String[] HOTKEY_LABELS = {"Alt+Space", "Ctrl+Shift+Space", "Alt+P"};
+
+    static volatile boolean enabled = Prefs.getBool("quickSummon.enabled", true);
+    static volatile String configuredHotkey = loadConfiguredHotkey();
+    static volatile String activeBindingLabel = labelForKey(configuredHotkey);
+    static volatile boolean fallbackActive = false;
+
+    private static volatile Process helperProc;
+    private static volatile Thread readerThread;
+    private static volatile boolean running = false;
+    private static volatile boolean shutdownHookAdded = false;
+    private static volatile java.util.function.Consumer<WindowContext> triggerCb;
+    private static volatile Runnable statusCb;
+    private static final Object LOCK = new Object();
+
+    private static volatile WindowContext fgCache = new WindowContext("", "", 0L);
+    private static final long FG_TTL_MS = 1200L;
+
+    static final class WindowContext {
+        final String processName;
+        final String windowTitle;
+        final long capturedAtMs;
+
+        WindowContext(String processName, String windowTitle, long capturedAtMs) {
+            this.processName = processName == null ? "" : processName.trim();
+            this.windowTitle = windowTitle == null ? "" : windowTitle.trim();
+            this.capturedAtMs = capturedAtMs;
+        }
+
+        boolean isEmpty() {
+            return processName.isEmpty() && windowTitle.isEmpty();
+        }
+
+        String displayLabel() {
+            String proc = prettyProcessName(processName);
+            if (!proc.isEmpty() && !windowTitle.isEmpty()) {
+                String tLow = windowTitle.toLowerCase(Locale.ROOT);
+                String pLow = proc.toLowerCase(Locale.ROOT);
+                if (tLow.contains(pLow)) return windowTitle;
+                return proc + " \u2014 " + windowTitle;
+            }
+            return !windowTitle.isEmpty() ? windowTitle : (!proc.isEmpty() ? proc : "Desktop");
+        }
+
+        String promptBlock() {
+            if (isEmpty()) return "";
+            String lbl = !processName.isEmpty() && !windowTitle.isEmpty()
+                    ? (processName + " \u2014 " + windowTitle)
+                    : (!windowTitle.isEmpty() ? windowTitle : processName);
+            return "[Active Window: " + lbl + "]";
+        }
+    }
+
+    static String prettyProcessName(String proc) {
+        if (proc == null) return "";
+        String p = proc.trim();
+        if (p.isEmpty()) return "";
+        String low = p.toLowerCase(Locale.ROOT);
+        if ("code".equals(low)) return "Visual Studio Code";
+        if ("msedge".equals(low)) return "Microsoft Edge";
+        if ("chrome".equals(low)) return "Google Chrome";
+        if ("brave".equals(low)) return "Brave";
+        if ("firefox".equals(low)) return "Firefox";
+        if ("explorer".equals(low)) return "File Explorer";
+        if ("windowsterminal".equals(low)) return "Windows Terminal";
+        if ("powershell".equals(low) || "pwsh".equals(low)) return "PowerShell";
+        if ("cmd".equals(low)) return "Command Prompt";
+        if ("notepad".equals(low)) return "Notepad";
+        if ("idea64".equals(low)) return "IntelliJ IDEA";
+        if ("discord".equals(low)) return "Discord";
+        return Character.toUpperCase(p.charAt(0)) + p.substring(1);
+    }
+
+    private static String loadConfiguredHotkey() {
+        String raw = Prefs.getString("quickSummon.hotkey", "alt_space");
+        for (String k : HOTKEY_KEYS) if (k.equals(raw)) return k;
+        return "alt_space";
+    }
+
+    static int hotkeyIndex() {
+        for (int i = 0; i < HOTKEY_KEYS.length; i++) {
+            if (HOTKEY_KEYS[i].equals(configuredHotkey)) return i;
+        }
+        return 0;
+    }
+
+    static String labelForKey(String k) {
+        for (int i = 0; i < HOTKEY_KEYS.length; i++) {
+            if (HOTKEY_KEYS[i].equals(k)) return HOTKEY_LABELS[i];
+        }
+        return HOTKEY_LABELS[0];
+    }
+
+    static void setEnabled(boolean on) {
+        enabled = on;
+        Prefs.setBool("quickSummon.enabled", on);
+        if (on) restart();
+        else stop();
+        notifyStatus();
+    }
+
+    static void setHotkeyKey(String key) {
+        String next = "alt_space";
+        for (String k : HOTKEY_KEYS) if (k.equals(key)) next = k;
+        configuredHotkey = next;
+        Prefs.setString("quickSummon.hotkey", next);
+        activeBindingLabel = labelForKey(next);
+        fallbackActive = false;
+        if (enabled) restart();
+        notifyStatus();
+    }
+
+    private static void notifyStatus() {
+        Runnable r = statusCb;
+        if (r != null) r.run();
+    }
+
+    static void start(java.util.function.Consumer<WindowContext> onTriggered, Runnable onStatusChanged) {
+        triggerCb = onTriggered;
+        statusCb = onStatusChanged;
+        if (!shutdownHookAdded) {
+            shutdownHookAdded = true;
+            try { Runtime.getRuntime().addShutdownHook(new Thread(GlobalHotkeyHook::stop, "proton-hotkey-shutdown")); }
+            catch (Throwable ignored) {}
+        }
+        if (!enabled) {
+            stop();
+            return;
+        }
+        restart();
+    }
+
+    static void restart() {
+        stop();
+        if (!enabled || !Brain.isWin()) return;
+        synchronized (LOCK) {
+            running = true;
+            try {
+                String script = buildHookScript(configuredHotkey);
+                String enc = Base64.getEncoder().encodeToString(script.getBytes(StandardCharsets.UTF_16LE));
+                ProcessBuilder pb = new ProcessBuilder("powershell", "-NoProfile",
+                        "-NonInteractive", "-WindowStyle", "Hidden",
+                        "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc);
+                pb.redirectErrorStream(true);
+                final Process p = pb.start();
+                helperProc = p;
+                Thread t = new Thread(() -> readLoop(p), "proton-global-hotkey");
+                t.setDaemon(true);
+                readerThread = t;
+                t.start();
+            } catch (Throwable ex) {
+                activeBindingLabel = "Unavailable";
+                fallbackActive = false;
+                running = false;
+                notifyStatus();
+            }
+        }
+    }
+
+    static void stop() {
+        synchronized (LOCK) {
+            running = false;
+            Process p = helperProc;
+            helperProc = null;
+            if (p != null) {
+                try { p.descendants().forEach(ProcessHandle::destroyForcibly); } catch (Throwable ignored) {}
+                try { p.destroyForcibly(); } catch (Throwable ignored) {}
+            }
+            Thread t = readerThread;
+            readerThread = null;
+            if (t != null && t != Thread.currentThread()) {
+                try { t.join(250); } catch (InterruptedException ignored) {}
+            }
+        }
+    }
+
+    static boolean isHelperAlive() {
+        Process p = helperProc;
+        return p != null && p.isAlive();
+    }
+
+    private static void readLoop(Process p) {
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while (running && helperProc == p && (line = br.readLine()) != null) {
+                String trim = line.trim();
+                if (trim.startsWith("REGISTERED|")) {
+                    activeBindingLabel = trim.substring("REGISTERED|".length()).trim();
+                    fallbackActive = false;
+                    System.out.println("[proton] global quick-summon active: " + activeBindingLabel);
+                    notifyStatus();
+                } else if (trim.startsWith("FALLBACK|")) {
+                    activeBindingLabel = trim.substring("FALLBACK|".length()).trim();
+                    fallbackActive = true;
+                    System.out.println("[proton] global quick-summon fallback active: " + activeBindingLabel);
+                    notifyStatus();
+                } else if (trim.startsWith("FAILED|")) {
+                    activeBindingLabel = "Unavailable";
+                    fallbackActive = false;
+                    running = false;
+                    System.out.println("[proton] global quick-summon unavailable (hotkey claimed by another app)");
+                    notifyStatus();
+                    break;
+                } else if (trim.startsWith("HOTKEY|")) {
+                    String[] parts = trim.split("\\|", 3);
+                    String proc = parts.length > 1 ? parts[1].trim() : "";
+                    String title = parts.length > 2 ? parts[2].trim() : "";
+                    WindowContext wc = new WindowContext(proc, title, System.currentTimeMillis());
+                    fgCache = wc;
+                    java.util.function.Consumer<WindowContext> cb = triggerCb;
+                    if (cb != null && enabled) cb.accept(wc);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    static WindowContext getActiveWindowContext() {
+        long now = System.currentTimeMillis();
+        WindowContext cached = fgCache;
+        if (now - cached.capturedAtMs < FG_TTL_MS && !cached.isEmpty()) return cached;
+        if (!Brain.isWin()) return new WindowContext("", "", now);
+        try {
+            String cs =
+                "$ErrorActionPreference='SilentlyContinue'\n" +
+                "Add-Type -TypeDefinition @\"\n" +
+                "using System; using System.Text; using System.Diagnostics; using System.Runtime.InteropServices;\n" +
+                "public class ProtonFgOnce {\n" +
+                "  [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow();\n" +
+                "  [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);\n" +
+                "  [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);\n" +
+                "  public static string Read() {\n" +
+                "    IntPtr h = GetForegroundWindow();\n" +
+                "    if (h == IntPtr.Zero) return \"|\";\n" +
+                "    StringBuilder sb = new StringBuilder(512); GetWindowText(h, sb, 512);\n" +
+                "    uint pid = 0; GetWindowThreadProcessId(h, out pid);\n" +
+                "    string pn = \"\"; try { pn = Process.GetProcessById((int)pid).ProcessName; } catch {}\n" +
+                "    return pn.Replace('\\r',' ').Replace('\\n',' ') + \"|\" + sb.ToString().Replace('\\r',' ').Replace('\\n',' ');\n" +
+                "  }\n" +
+                "}\n\"@\n" +
+                "[ProtonFgOnce]::Read()";
+            String enc = Base64.getEncoder().encodeToString(cs.getBytes(StandardCharsets.UTF_16LE));
+            ProcessBuilder pb = new ProcessBuilder("powershell", "-NoProfile", "-NonInteractive",
+                    "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc);
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            boolean ok = p.waitFor(2, TimeUnit.SECONDS);
+            String out = "";
+            if (ok) {
+                try (InputStream in = p.getInputStream()) {
+                    out = new String(in.readAllBytes(), StandardCharsets.UTF_8).trim();
+                }
+            } else {
+                p.destroyForcibly();
+            }
+            String[] lines = out.split("\\r?\\n");
+            for (int i = lines.length - 1; i >= 0; i--) {
+                String l = lines[i].trim();
+                int bar = l.indexOf('|');
+                if (bar >= 0) {
+                    WindowContext res = new WindowContext(l.substring(0, bar), l.substring(bar + 1), System.currentTimeMillis());
+                    fgCache = res;
+                    return res;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return fgCache;
+    }
+
+    private static String buildHookScript(String key) {
+        int pMod = 0x0001 | 0x4000, pVk = 0x20; String pLbl = "Alt+Space";
+        int fMod = 0x0002 | 0x0004 | 0x4000, fVk = 0x20; String fLbl = "Ctrl+Shift+Space";
+        if ("ctrl_shift_space".equals(key)) {
+            pMod = 0x0002 | 0x0004 | 0x4000; pVk = 0x20; pLbl = "Ctrl+Shift+Space";
+            fMod = 0x0001 | 0x4000; fVk = 0x50; fLbl = "Alt+P";
+        } else if ("alt_p".equals(key)) {
+            pMod = 0x0001 | 0x4000; pVk = 0x50; pLbl = "Alt+P";
+            fMod = 0x0002 | 0x0004 | 0x4000; fVk = 0x20; fLbl = "Ctrl+Shift+Space";
+        }
+        long parentPid = ProcessHandle.current().pid();
+        return "$ErrorActionPreference='SilentlyContinue'\n"
+            + "Add-Type -TypeDefinition @\"\n"
+            + "using System;\n"
+            + "using System.Text;\n"
+            + "using System.Diagnostics;\n"
+            + "using System.Runtime.InteropServices;\n"
+            + "public class ProtonGlobalHK {\n"
+            + "  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }\n"
+            + "  [StructLayout(LayoutKind.Sequential)] public struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public POINT pt; }\n"
+            + "  [DllImport(\"user32.dll\", SetLastError=true)] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);\n"
+            + "  [DllImport(\"user32.dll\")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);\n"
+            + "  [DllImport(\"user32.dll\")] public static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint min, uint max);\n"
+            + "  [DllImport(\"user32.dll\")] public static extern IntPtr SetTimer(IntPtr hWnd, IntPtr nIDEvent, uint uElapse, IntPtr lpTimerFunc);\n"
+            + "  [DllImport(\"user32.dll\")] public static extern bool KillTimer(IntPtr hWnd, IntPtr uIDEvent);\n"
+            + "  [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow();\n"
+            + "  [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);\n"
+            + "  [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);\n"
+            + "  public static void RunLoop(int parentPid, uint pMod, uint pVk, string pLbl, uint fMod, uint fVk, string fLbl) {\n"
+            + "    bool ok = RegisterHotKey(IntPtr.Zero, 1, pMod, pVk);\n"
+            + "    if (ok) { Console.Out.WriteLine(\"REGISTERED|\" + pLbl); Console.Out.Flush(); }\n"
+            + "    else {\n"
+            + "      ok = RegisterHotKey(IntPtr.Zero, 1, fMod, fVk);\n"
+            + "      if (ok) { Console.Out.WriteLine(\"FALLBACK|\" + fLbl); Console.Out.Flush(); }\n"
+            + "      else { Console.Out.WriteLine(\"FAILED|Unavailable\"); Console.Out.Flush(); return; }\n"
+            + "    }\n"
+            + "    IntPtr timer = SetTimer(IntPtr.Zero, new IntPtr(1), 1500, IntPtr.Zero);\n"
+            + "    try {\n"
+            + "      MSG msg;\n"
+            + "      while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) {\n"
+            + "        if (msg.message == 0x0312) {\n"
+            + "          IntPtr fg = GetForegroundWindow();\n"
+            + "          StringBuilder sb = new StringBuilder(512);\n"
+            + "          if (fg != IntPtr.Zero) GetWindowText(fg, sb, 512);\n"
+            + "          uint pid = 0; if (fg != IntPtr.Zero) GetWindowThreadProcessId(fg, out pid);\n"
+            + "          string proc = \"\"; try { if (pid > 0) proc = Process.GetProcessById((int)pid).ProcessName; } catch {}\n"
+            + "          string title = sb.ToString().Replace('\\r', ' ').Replace('\\n', ' ');\n"
+            + "          Console.Out.WriteLine(\"HOTKEY|\" + proc.Replace('\\r', ' ').Replace('\\n', ' ') + \"|\" + title);\n"
+            + "          Console.Out.Flush();\n"
+            + "        } else if (msg.message == 0x0113) {\n"
+            + "          try { Process.GetProcessById(parentPid); } catch { break; }\n"
+            + "        }\n"
+            + "      }\n"
+            + "    } finally {\n"
+            + "      if (timer != IntPtr.Zero) KillTimer(IntPtr.Zero, new IntPtr(1));\n"
+            + "      UnregisterHotKey(IntPtr.Zero, 1);\n"
+            + "    }\n"
+            + "  }\n"
+            + "}\n"
+            + "\"@\n"
+            + "[ProtonGlobalHK]::RunLoop(" + parentPid + ", " + pMod + ", " + pVk + ", '" + pLbl + "', " + fMod + ", " + fVk + ", '" + fLbl + "')";
+    }
+}
+
 /**
  * Warm persistent Windows SAPI TTS worker (hidden PowerShell + System.Speech).
  * Eliminates cold powershell.exe startup latency on local TTS fallback and
@@ -4613,7 +5835,7 @@ final class WarmWinTts {
 @SuppressWarnings("serial")
 class SettingsPanel extends JComponent {
     private static final int PANEL_W = 396;
-    private static final int CONTENT_H = 564;
+    private static final int CONTENT_H = 886;
 
     private final Runnable onClose;
     private final java.util.function.Consumer<Boolean> onWake;
@@ -4623,24 +5845,36 @@ class SettingsPanel extends JComponent {
     private int noiseLevel;
     private float wakeAnim;
     private float autoAnim;
+    private float summonAnim;
     private javax.swing.Timer toggleTimer;
     private int scrollY = 0;
 
-    private boolean hoverClose = false, hoverChange = false, hoverUpdate = false;
-    private boolean hoverWake = false, hoverAuto = false;
+    private boolean hoverClose = false, hoverChange = false, hoverRefreshLocal = false, hoverUpdate = false;
+    private boolean hoverWake = false, hoverAuto = false, hoverSummon = false;
     private int hoverSeg = -1;
 
     private final Rectangle toggleR = new Rectangle();
     private final Rectangle wakeRowR = new Rectangle();
+    private final Rectangle summonToggleR = new Rectangle();
+    private final Rectangle summonRowR = new Rectangle();
     private final Rectangle closeR = new Rectangle();
     private final Rectangle keysR = new Rectangle();
+    private final Rectangle localRefreshR = new Rectangle();
     private final Rectangle updateR = new Rectangle();
     private final Rectangle updateCardR = new Rectangle();
     private final Rectangle autoR = new Rectangle();
     private final Rectangle autoRowR = new Rectangle();
     private final Rectangle[] segR = {new Rectangle(), new Rectangle(), new Rectangle()};
     final JComboBox<Theme.AccentPreset> themeCombo;
+    final JComboBox<String> summonHotkeyCombo;
+    final JComboBox<String> aiModeCombo;
+    final JComboBox<String> localProvCombo;
+    final JComboBox<String> localModelCombo;
+    final JTextField localUrlField;
     private boolean syncingTheme = false;
+    private boolean syncingLocalAi = false;
+    private boolean syncingSummon = false;
+    private static final String NO_MODELS_LABEL = "No models detected";
 
     SettingsPanel(boolean wakeOn, java.util.function.Consumer<Boolean> onWake, Runnable onClose,
                   int noiseLevel, java.util.function.Consumer<Integer> onNoise,
@@ -4653,6 +5887,7 @@ class SettingsPanel extends JComponent {
         this.onChangeKeys = onChangeKeys;
         this.wakeAnim = wakeOn ? 1f : 0f;
         this.autoAnim = UpdateKit.auto ? 1f : 0f;
+        this.summonAnim = GlobalHotkeyHook.enabled ? 1f : 0f;
         setOpaque(false);
         setLayout(null);
         setPreferredSize(new Dimension(PANEL_W, CONTENT_H));
@@ -4670,17 +5905,78 @@ class SettingsPanel extends JComponent {
         });
         add(themeCombo);
 
+        summonHotkeyCombo = createStringCombo(GlobalHotkeyHook.HOTKEY_LABELS);
+        summonHotkeyCombo.setSelectedIndex(GlobalHotkeyHook.hotkeyIndex());
+        summonHotkeyCombo.addActionListener(e -> {
+            if (syncingSummon) return;
+            int idx = summonHotkeyCombo.getSelectedIndex();
+            if (idx >= 0 && idx < GlobalHotkeyHook.HOTKEY_KEYS.length) {
+                GlobalHotkeyHook.setHotkeyKey(GlobalHotkeyHook.HOTKEY_KEYS[idx]);
+                repaint();
+            }
+        });
+        add(summonHotkeyCombo);
+
+        aiModeCombo = createStringCombo(LocalAiKit.MODE_LABELS);
+        aiModeCombo.setSelectedIndex(LocalAiKit.modeIndex());
+        aiModeCombo.addActionListener(e -> {
+            if (syncingLocalAi) return;
+            int idx = aiModeCombo.getSelectedIndex();
+            if (idx >= 0 && idx < LocalAiKit.MODE_KEYS.length) {
+                LocalAiKit.setAiMode(LocalAiKit.MODE_KEYS[idx]);
+                if (LocalAiKit.isLocalOnly() && !LocalAiKit.lastDetect.connected) {
+                    LocalAiKit.detectAsync(null);
+                }
+                repaint();
+            }
+        });
+        add(aiModeCombo);
+
+        localProvCombo = createStringCombo(LocalAiKit.PROV_LABELS);
+        localProvCombo.setSelectedIndex(LocalAiKit.providerIndex());
+        localProvCombo.addActionListener(e -> {
+            if (syncingLocalAi) return;
+            int idx = localProvCombo.getSelectedIndex();
+            if (idx >= 0 && idx < LocalAiKit.PROV_KEYS.length) {
+                LocalAiKit.setLocalProvider(LocalAiKit.PROV_KEYS[idx]);
+                LocalAiKit.detectAsync(null);
+                repaint();
+            }
+        });
+        add(localProvCombo);
+
+        localModelCombo = createStringCombo(new String[]{NO_MODELS_LABEL});
+        localModelCombo.addActionListener(e -> {
+            if (syncingLocalAi) return;
+            Object sel = localModelCombo.getSelectedItem();
+            if (sel instanceof String) {
+                String m = ((String) sel).trim();
+                if (!m.isEmpty() && !NO_MODELS_LABEL.equals(m)) {
+                    LocalAiKit.setLocalModel(m);
+                }
+            }
+        });
+        add(localModelCombo);
+
+        localUrlField = createUrlField();
+        add(localUrlField);
+        refreshLocalAiState();
+
         toggleTimer = new javax.swing.Timer(16, e -> {
             float wt = SettingsPanel.this.wakeOn ? 1f : 0f;
             float at = UpdateKit.auto ? 1f : 0f;
+            float st = GlobalHotkeyHook.enabled ? 1f : 0f;
             wakeAnim += (wt - wakeAnim) * 0.28f;
             autoAnim += (at - autoAnim) * 0.28f;
+            summonAnim += (st - summonAnim) * 0.28f;
             boolean doneW = Math.abs(wt - wakeAnim) < 0.01f;
             boolean doneA = Math.abs(at - autoAnim) < 0.01f;
+            boolean doneS = Math.abs(st - summonAnim) < 0.01f;
             if (doneW) wakeAnim = wt;
             if (doneA) autoAnim = at;
+            if (doneS) summonAnim = st;
             repaint();
-            if (doneW && doneA) toggleTimer.stop();
+            if (doneW && doneA && doneS) toggleTimer.stop();
         });
         toggleTimer.setCoalesce(true);
 
@@ -4690,7 +5986,14 @@ class SettingsPanel extends JComponent {
                 if (closeR.contains(p)) { SettingsPanel.this.onClose.run(); return; }
                 if (p.y < 58) return;
                 if (keysR.contains(p)) { SettingsPanel.this.onChangeKeys.run(); return; }
+                if (localRefreshR.contains(p)) { LocalAiKit.detectAsync(null); repaint(); return; }
                 if (updateR.contains(p)) { UpdateKit.pressUpdate(); repaint(); return; }
+                if (summonToggleR.contains(p) || summonRowR.contains(p)) {
+                    GlobalHotkeyHook.setEnabled(!GlobalHotkeyHook.enabled);
+                    toggleTimer.start();
+                    repaint();
+                    return;
+                }
                 if (autoR.contains(p) || autoRowR.contains(p)) {
                     UpdateKit.setAuto(!UpdateKit.auto);
                     toggleTimer.start();
@@ -4713,8 +6016,8 @@ class SettingsPanel extends JComponent {
                 }
             }
             public void mouseExited(MouseEvent e) {
-                if (hoverClose || hoverChange || hoverUpdate || hoverWake || hoverAuto || hoverSeg != -1) {
-                    hoverClose = hoverChange = hoverUpdate = hoverWake = hoverAuto = false;
+                if (hoverClose || hoverChange || hoverRefreshLocal || hoverUpdate || hoverWake || hoverAuto || hoverSummon || hoverSeg != -1) {
+                    hoverClose = hoverChange = hoverRefreshLocal = hoverUpdate = hoverWake = hoverAuto = hoverSummon = false;
                     hoverSeg = -1;
                     repaint();
                 }
@@ -4726,8 +6029,10 @@ class SettingsPanel extends JComponent {
                 Point p = e.getPoint();
                 boolean hc = closeR.contains(p);
                 boolean hch = p.y >= 58 && keysR.contains(p);
+                boolean hrl = p.y >= 58 && localRefreshR.contains(p);
                 boolean hu = p.y >= 58 && updateR.contains(p);
                 boolean hw = p.y >= 58 && (toggleR.contains(p) || wakeRowR.contains(p));
+                boolean hsm = p.y >= 58 && (summonToggleR.contains(p) || summonRowR.contains(p));
                 boolean ha = p.y >= 58 && (autoR.contains(p) || autoRowR.contains(p));
                 int hs = -1;
                 if (p.y >= 58) {
@@ -4735,10 +6040,10 @@ class SettingsPanel extends JComponent {
                         if (segR[i].contains(p)) { hs = i; break; }
                     }
                 }
-                if (hc != hoverClose || hch != hoverChange || hu != hoverUpdate
-                        || hw != hoverWake || ha != hoverAuto || hs != hoverSeg) {
-                    hoverClose = hc; hoverChange = hch; hoverUpdate = hu;
-                    hoverWake = hw; hoverAuto = ha; hoverSeg = hs;
+                if (hc != hoverClose || hch != hoverChange || hrl != hoverRefreshLocal || hu != hoverUpdate
+                        || hw != hoverWake || hsm != hoverSummon || ha != hoverAuto || hs != hoverSeg) {
+                    hoverClose = hc; hoverChange = hch; hoverRefreshLocal = hrl; hoverUpdate = hu;
+                    hoverWake = hw; hoverSummon = hsm; hoverAuto = ha; hoverSeg = hs;
                     repaint();
                 }
                 String tip = null;
@@ -4752,23 +6057,169 @@ class SettingsPanel extends JComponent {
 
         addMouseWheelListener(e -> {
             int maxScroll = Math.max(0, CONTENT_H - getHeight());
-            if (maxScroll <= 0) { scrollY = 0; syncThemeComboBounds(); return; }
-            scrollY = Math.max(0, Math.min(maxScroll, scrollY + e.getUnitsToScroll() * 14));
-            syncThemeComboBounds();
+            if (maxScroll <= 0) { scrollY = 0; syncChildBounds(); return; }
+            scrollY = Math.max(0, Math.min(maxScroll, scrollY + e.getUnitsToScroll() * 16));
+            syncChildBounds();
             repaint();
         });
     }
 
-    private JComboBox<Theme.AccentPreset> createThemeCombo() {
-        JComboBox<Theme.AccentPreset> cb = new JComboBox<>(Theme.PRESETS);
+    private <T> void installDarkComboUI(JComboBox<T> cb) {
         cb.setOpaque(false);
         cb.setFocusable(false);
-        cb.setMaximumRowCount(Theme.PRESETS.length);
         cb.setFont(Fnt.get(Font.BOLD, 11.5f));
         cb.setForeground(Theme.TEXT);
         cb.setBackground(Theme.ELEVATED);
         cb.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
         cb.setBorder(BorderFactory.createEmptyBorder(2, 6, 2, 4));
+        cb.setUI(new javax.swing.plaf.basic.BasicComboBoxUI() {
+            @Override
+            protected JButton createArrowButton() {
+                JButton b = new JButton() {
+                    @Override protected void paintComponent(Graphics g) {
+                        Graphics2D g2 = UiKit.aa(g);
+                        int w = getWidth(), h = getHeight();
+                        double cx = w / 2.0, cy = h / 2.0 + 0.5;
+                        Path2D.Double p = new Path2D.Double();
+                        p.moveTo(cx - 4, cy - 2);
+                        p.lineTo(cx, cy + 2.5);
+                        p.lineTo(cx + 4, cy - 2);
+                        g2.setColor(Theme.TEXT2);
+                        g2.setStroke(new BasicStroke(1.6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                        g2.draw(p);
+                        g2.dispose();
+                    }
+                };
+                b.setOpaque(false);
+                b.setContentAreaFilled(false);
+                b.setBorderPainted(false);
+                b.setFocusPainted(false);
+                b.setPreferredSize(new Dimension(22, 24));
+                return b;
+            }
+            @Override
+            protected javax.swing.plaf.basic.ComboPopup createPopup() {
+                return new javax.swing.plaf.basic.BasicComboPopup(comboBox) {
+                    @Override protected void configurePopup() {
+                        super.configurePopup();
+                        setBorder(BorderFactory.createLineBorder(Theme.BORDER, 1));
+                        setBackground(Theme.SURFACE);
+                    }
+                    @Override protected void configureList() {
+                        super.configureList();
+                        list.setBackground(Theme.SURFACE);
+                        list.setForeground(Theme.TEXT);
+                        list.setSelectionBackground(Theme.ELEVATED);
+                        list.setSelectionForeground(Theme.TEXT);
+                    }
+                };
+            }
+            @Override
+            public void paintCurrentValueBackground(Graphics g, Rectangle bounds, boolean hasFocus) {}
+            @Override
+            public void paint(Graphics g, JComponent c) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = c.getWidth(), h = c.getHeight();
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 8f, 8f);
+                g2.setColor(Theme.ELEVATED);
+                g2.fill(rr);
+                g2.setColor(comboBox.isPopupVisible() ? Theme.BORDER_FOCUS : Theme.BORDER);
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(rr);
+                g2.dispose();
+                super.paint(g, c);
+            }
+        });
+    }
+
+    private JComboBox<String> createStringCombo(String[] items) {
+        JComboBox<String> cb = new JComboBox<>(items);
+        installDarkComboUI(cb);
+        cb.setMaximumRowCount(8);
+        cb.setRenderer(new ListCellRenderer<String>() {
+            private final JLabel lbl = new JLabel();
+            {
+                lbl.setFont(Fnt.get(Font.BOLD, 11f));
+            }
+            @Override
+            public Component getListCellRendererComponent(JList<? extends String> list, String value,
+                    int index, boolean isSelected, boolean cellHasFocus) {
+                String txt = value == null ? "" : value;
+                lbl.setText(txt);
+                boolean emptyHint = NO_MODELS_LABEL.equals(txt);
+                if (index < 0) {
+                    lbl.setOpaque(false);
+                    lbl.setForeground(emptyHint ? Theme.TEXT3 : Theme.TEXT);
+                    lbl.setBorder(new EmptyBorder(0, 6, 0, 2));
+                } else {
+                    lbl.setOpaque(true);
+                    lbl.setBackground(isSelected ? Theme.ELEVATED : Theme.SURFACE);
+                    lbl.setForeground(emptyHint ? Theme.TEXT3 : (isSelected ? Theme.TEXT : Theme.TEXT2));
+                    lbl.setBorder(new EmptyBorder(6, 10, 6, 10));
+                }
+                return lbl;
+            }
+        });
+        return cb;
+    }
+
+    private JTextField createUrlField() {
+        JTextField tf = new JTextField(LocalAiKit.localBaseUrl) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 8f, 8f);
+                g2.setColor(Theme.SURFACE);
+                g2.fill(rr);
+                g2.setColor(isFocusOwner() ? Theme.BORDER_FOCUS : Theme.BORDER);
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(rr);
+                g2.dispose();
+                super.paintComponent(g);
+                if (getText().isEmpty()) {
+                    Graphics2D gp = UiKit.aa(g);
+                    gp.setFont(getFont());
+                    gp.setColor(Theme.TEXT3);
+                    FontMetrics fm = gp.getFontMetrics();
+                    gp.drawString("http://localhost:8080", 9, (h + fm.getAscent() - fm.getDescent()) / 2);
+                    gp.dispose();
+                }
+            }
+        };
+        tf.setOpaque(false);
+        tf.setFont(Fnt.get(Font.PLAIN, 11f));
+        tf.setForeground(Theme.TEXT);
+        tf.setCaretColor(Theme.ACCENT);
+        tf.setBorder(new EmptyBorder(3, 9, 3, 9));
+        tf.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
+            private void sync() {
+                if (syncingLocalAi) return;
+                String val = tf.getText().trim();
+                LocalAiKit.localBaseUrl = val;
+                Prefs.setString("ai.local.url", val);
+            }
+            public void insertUpdate(javax.swing.event.DocumentEvent e) { sync(); }
+            public void removeUpdate(javax.swing.event.DocumentEvent e) { sync(); }
+            public void changedUpdate(javax.swing.event.DocumentEvent e) { sync(); }
+        });
+        tf.addActionListener(e -> {
+            LocalAiKit.setLocalBaseUrl(tf.getText());
+            LocalAiKit.detectAsync(null);
+        });
+        tf.addFocusListener(new FocusAdapter() {
+            @Override public void focusLost(FocusEvent e) {
+                LocalAiKit.localBaseUrl = tf.getText().trim();
+                Prefs.setString("ai.local.url", LocalAiKit.localBaseUrl);
+                repaint();
+            }
+        });
+        return tf;
+    }
+
+    private JComboBox<Theme.AccentPreset> createThemeCombo() {
+        JComboBox<Theme.AccentPreset> cb = new JComboBox<>(Theme.PRESETS);
+        installDarkComboUI(cb);
+        cb.setMaximumRowCount(Theme.PRESETS.length);
         cb.setRenderer(new ListCellRenderer<Theme.AccentPreset>() {
             private Theme.AccentPreset curPreset = Theme.currentPreset;
             private final Icon swatch = new Icon() {
@@ -4810,90 +6261,98 @@ class SettingsPanel extends JComponent {
                 return lbl;
             }
         });
-        cb.setUI(new javax.swing.plaf.basic.BasicComboBoxUI() {
-            @Override
-            protected JButton createArrowButton() {
-                JButton b = new JButton() {
-                    @Override protected void paintComponent(Graphics g) {
-                        Graphics2D g2 = UiKit.aa(g);
-                        int w = getWidth(), h = getHeight();
-                        double cx = w / 2.0, cy = h / 2.0 + 0.5;
-                        Path2D.Double p = new Path2D.Double();
-                        p.moveTo(cx - 4, cy - 2);
-                        p.lineTo(cx, cy + 2.5);
-                        p.lineTo(cx + 4, cy - 2);
-                        g2.setColor(Theme.TEXT2);
-                        g2.setStroke(new BasicStroke(1.6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
-                        g2.draw(p);
-                        g2.dispose();
-                    }
-                };
-                b.setOpaque(false);
-                b.setContentAreaFilled(false);
-                b.setBorderPainted(false);
-                b.setFocusPainted(false);
-                b.setPreferredSize(new Dimension(22, 24));
-                return b;
-            }
-            @Override
-            protected javax.swing.plaf.basic.ComboPopup createPopup() {
-                javax.swing.plaf.basic.BasicComboPopup pop = new javax.swing.plaf.basic.BasicComboPopup(comboBox) {
-                    @Override protected void configurePopup() {
-                        super.configurePopup();
-                        setBorder(BorderFactory.createLineBorder(Theme.BORDER, 1));
-                        setBackground(Theme.SURFACE);
-                    }
-                    @Override protected void configureList() {
-                        super.configureList();
-                        list.setBackground(Theme.SURFACE);
-                        list.setForeground(Theme.TEXT);
-                        list.setSelectionBackground(Theme.ELEVATED);
-                        list.setSelectionForeground(Theme.TEXT);
-                    }
-                };
-                return pop;
-            }
-            @Override
-            public void paintCurrentValueBackground(Graphics g, Rectangle bounds, boolean hasFocus) {}
-            @Override
-            public void paint(Graphics g, JComponent c) {
-                Graphics2D g2 = UiKit.aa(g);
-                int w = c.getWidth(), h = c.getHeight();
-                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 8f, 8f);
-                g2.setColor(Theme.ELEVATED);
-                g2.fill(rr);
-                g2.setColor(comboBox.isPopupVisible() ? Theme.BORDER_FOCUS : Theme.BORDER);
-                g2.setStroke(new BasicStroke(1f));
-                g2.draw(rr);
-                g2.dispose();
-                super.paint(g, c);
-            }
-        });
         return cb;
     }
 
-    private void syncThemeComboBounds() {
-        if (themeCombo == null) return;
-        int w = getWidth() > 0 ? getWidth() : PANEL_W;
-        int h = getHeight() > 0 ? getHeight() : CONTENT_H;
-        int cardX = 20, cardW = w - 40;
-        int c2y = 56 + 162 + 8 - scrollY;
-        int cbW = 176, cbH = 30;
-        int cbX = cardX + cardW - 14 - cbW;
-        int cbY = c2y + 24;
-        boolean vis = cbY >= 56 && (cbY + cbH) <= h - 4;
-        if (themeCombo.isVisible() != vis) themeCombo.setVisible(vis);
+    private void syncFloatingComp(JComponent comp, int x, int y, int cw, int ch, int panelH) {
+        if (comp == null) return;
+        boolean vis = y >= 56 && (y + ch) <= panelH - 4;
+        if (comp.isVisible() != vis) comp.setVisible(vis);
         if (vis) {
-            Rectangle cur = themeCombo.getBounds();
-            if (cur.x != cbX || cur.y != cbY || cur.width != cbW || cur.height != cbH) {
-                themeCombo.setBounds(cbX, cbY, cbW, cbH);
+            Rectangle cur = comp.getBounds();
+            if (cur.x != x || cur.y != y || cur.width != cw || cur.height != ch) {
+                comp.setBounds(x, y, cw, ch);
             }
         }
     }
 
+    private void syncChildBounds() {
+        int w = getWidth() > 0 ? getWidth() : PANEL_W;
+        int h = getHeight() > 0 ? getHeight() : CONTENT_H;
+        int cardX = 20, cardW = w - 40;
+        int cQsY = 56 + 162 + 8 - scrollY;
+        int qsW = 168, qsH = 28;
+        syncFloatingComp(summonHotkeyCombo, cardX + cardW - 14 - qsW, cQsY + 64, qsW, qsH, h);
+
+        int c2y = cQsY + 100 + 8;
+        int cbW = 176, cbH = 30;
+        int cbX = cardX + cardW - 14 - cbW;
+        syncFloatingComp(themeCombo, cbX, c2y + 24, cbW, cbH, h);
+
+        int c3y = c2y + 66 + 8;
+        int cLocalY = c3y + 72 + 8;
+        int lcbW = 186, lcbH = 28;
+        int lcbX = cardX + cardW - 14 - lcbW;
+        syncFloatingComp(aiModeCombo, lcbX, cLocalY + 52, lcbW, lcbH, h);
+        syncFloatingComp(localProvCombo, lcbX, cLocalY + 86, lcbW, lcbH, h);
+        syncFloatingComp(localModelCombo, lcbX, cLocalY + 120, lcbW, lcbH, h);
+        syncFloatingComp(localUrlField, lcbX, cLocalY + 166, lcbW, 26, h);
+    }
+
     @Override
     public void doLayout() {
-        syncThemeComboBounds();
+        syncChildBounds();
+    }
+
+    void scrollToLocalAi() {
+        int rawLocalY = 56 + 162 + 8 + 100 + 8 + 66 + 8 + 72 + 8;
+        int h = getHeight() > 0 ? getHeight() : 556;
+        int maxScroll = Math.max(0, CONTENT_H - h);
+        scrollY = Math.max(0, Math.min(maxScroll, rawLocalY - 64));
+        syncChildBounds();
+        repaint();
+    }
+
+    void refreshQuickSummonState() {
+        syncingSummon = true;
+        try {
+            summonAnim = GlobalHotkeyHook.enabled ? 1f : 0f;
+            if (summonHotkeyCombo != null) {
+                summonHotkeyCombo.setSelectedIndex(GlobalHotkeyHook.hotkeyIndex());
+            }
+        } finally {
+            syncingSummon = false;
+        }
+        repaint();
+    }
+
+    void refreshLocalAiState() {
+        syncingLocalAi = true;
+        try {
+            if (aiModeCombo != null) aiModeCombo.setSelectedIndex(LocalAiKit.modeIndex());
+            if (localProvCombo != null) localProvCombo.setSelectedIndex(LocalAiKit.providerIndex());
+            if (localModelCombo != null) {
+                LocalAiKit.DetectResult dr = LocalAiKit.lastDetect;
+                DefaultComboBoxModel<String> model = new DefaultComboBoxModel<>();
+                if (dr != null && !dr.models.isEmpty()) {
+                    for (String m : dr.models) model.addElement(m);
+                    localModelCombo.setModel(model);
+                    String eff = LocalAiKit.effectiveModel(dr);
+                    if (!eff.isEmpty()) localModelCombo.setSelectedItem(eff);
+                } else {
+                    model.addElement(NO_MODELS_LABEL);
+                    localModelCombo.setModel(model);
+                    localModelCombo.setSelectedIndex(0);
+                }
+            }
+            if (localUrlField != null && !localUrlField.isFocusOwner()
+                    && !localUrlField.getText().equals(LocalAiKit.localBaseUrl)) {
+                localUrlField.setText(LocalAiKit.localBaseUrl);
+            }
+        } finally {
+            syncingLocalAi = false;
+        }
+        repaint();
     }
 
     void refreshThemeColors() {
@@ -5027,7 +6486,7 @@ class SettingsPanel extends JComponent {
                 hoverClose ? Theme.TEXT : Theme.TEXT2, 1.5f);
 
         // ---- Scrollable Sub-Cards Area ----
-        syncThemeComboBounds();
+        syncChildBounds();
         Shape prevClip = g2.getClip();
         g2.setClip(new RoundRectangle2D.Float(1, 56, w - 2, h - 57, 16, 16));
         int yOff = -scrollY;
@@ -5092,8 +6551,38 @@ class SettingsPanel extends JComponent {
                     r.y + (r.height + fm.getAscent() - fm.getDescent()) / 2);
         }
 
+        // ---- Card 1b: GLOBAL QUICK-SUMMON ----
+        int cQsY = c1y + c1h + 8, cQsH = 100;
+        drawSubCard(g2, cardX, cQsY, cardW, cQsH);
+        g2.setFont(Fnt.get(Font.BOLD, 9.5f));
+        g2.setColor(Theme.TEXT3);
+        g2.drawString("GLOBAL QUICK-SUMMON", cardX + 16, cQsY + 18);
+
+        summonRowR.setBounds(cardX + 8, cQsY + 21, cardW - 16, 36);
+        g2.setFont(Fnt.get(Font.BOLD, 12.5f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Quick-Summon", cardX + 16, cQsY + 38);
+        int qsTitleEnd = cardX + 16 + g2.getFontMetrics().stringWidth("Quick-Summon") + 8;
+        String qsChipTxt = !GlobalHotkeyHook.enabled
+                ? "Off"
+                : ((GlobalHotkeyHook.fallbackActive ? "Fallback: " : "") + GlobalHotkeyHook.activeBindingLabel);
+        drawStatusChip(g2, qsTitleEnd, cQsY + 24, qsChipTxt,
+                GlobalHotkeyHook.enabled && !"Unavailable".equals(GlobalHotkeyHook.activeBindingLabel),
+                GlobalHotkeyHook.fallbackActive ? new Color(0xF59E0B) : Theme.ACCENT);
+
+        int stx = cardX + cardW - 16 - 44, sty = cQsY + 26;
+        summonToggleR.setBounds(stx, sty, 44, 24);
+        drawPillToggle(g2, stx, sty, summonAnim, hoverSummon);
+
+        g2.setColor(Theme.BORDER);
+        g2.drawLine(cardX + 16, cQsY + 56, cardX + cardW - 16, cQsY + 56);
+
+        g2.setFont(Fnt.get(Font.BOLD, 11.5f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Shortcut", cardX + 16, cQsY + 80);
+
         // ---- Card 2: APPEARANCE ----
-        int c2y = c1y + c1h + 8, c2h = 66;
+        int c2y = cQsY + cQsH + 8, c2h = 66;
         drawSubCard(g2, cardX, c2y, cardW, c2h);
         g2.setFont(Fnt.get(Font.BOLD, 9.5f));
         g2.setColor(Theme.TEXT3);
@@ -5145,8 +6634,61 @@ class SettingsPanel extends JComponent {
         g2.drawString("Change", px + (pw - fm2.stringWidth("Change")) / 2,
                 py + (ph + fm2.getAscent() - fm2.getDescent()) / 2);
 
+        // ---- Card 3b: LOCAL AI (OFFLINE) ----
+        int cLocalY = c3y + c3h + 8, cLocalH = 204;
+        drawSubCard(g2, cardX, cLocalY, cardW, cLocalH);
+        g2.setFont(Fnt.get(Font.BOLD, 9.5f));
+        g2.setColor(Theme.TEXT3);
+        g2.drawString("LOCAL AI (OFFLINE)", cardX + 16, cLocalY + 18);
+
+        int rbw = 68, rbh = 22, rbx = cardX + cardW - 14 - rbw, rby = cLocalY + 7;
+        localRefreshR.setBounds(rbx, rby, rbw, rbh);
+        RoundRectangle2D refBtn = new RoundRectangle2D.Float(rbx, rby, rbw, rbh, rbh, rbh);
+        g2.setColor(hoverRefreshLocal ? Theme.BORDER : Theme.SURFACE);
+        g2.fill(refBtn);
+        g2.setColor(hoverRefreshLocal ? Theme.BORDER_HOVER : Theme.BORDER);
+        g2.setStroke(new BasicStroke(1f));
+        g2.draw(refBtn);
+        g2.setFont(Fnt.get(Font.BOLD, 10f));
+        g2.setColor(Theme.BTN_SEC_TEXT);
+        FontMetrics rfm = g2.getFontMetrics();
+        String rLbl = LocalAiKit.scanning ? "Scanning" : "Refresh";
+        g2.drawString(rLbl, rbx + (rbw - rfm.stringWidth(rLbl)) / 2,
+                rby + (rbh + rfm.getAscent() - rfm.getDescent()) / 2);
+
+        LocalAiKit.DetectResult ldr = LocalAiKit.lastDetect;
+        boolean lConn = ldr != null && ldr.connected;
+        int mCount = ldr == null ? 0 : ldr.models.size();
+        Color dotColor = lConn ? Theme.OK : Theme.TEXT3;
+        g2.setColor(dotColor);
+        g2.fill(new Ellipse2D.Double(cardX + 16, cLocalY + 31.5, 6, 6));
+        String lStatus = LocalAiKit.scanning ? "Scanning localhost\u2026"
+                : (lConn
+                        ? ("Connected \u00B7 " + mCount + (mCount == 1 ? " model" : " models"))
+                        : ((ldr != null && !ldr.error.isEmpty()) ? ldr.error : "Not running"));
+        g2.setFont(Fnt.get(Font.PLAIN, 10.5f));
+        g2.setColor(lConn ? Theme.OK : Theme.TEXT3);
+        g2.drawString(lStatus, cardX + 27, cLocalY + 38);
+
+        g2.setFont(Fnt.get(Font.BOLD, 11.5f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Routing mode", cardX + 16, cLocalY + 70);
+        g2.drawString("Engine", cardX + 16, cLocalY + 104);
+        g2.drawString("Local model", cardX + 16, cLocalY + 138);
+
+        g2.setFont(Fnt.get(Font.PLAIN, 9.8f));
+        g2.setColor(Theme.TEXT3);
+        String hint = mCount == 0
+                ? "Try: ollama pull qwen2.5:1.5b or llama3.2:3b"
+                : ("Active: " + LocalAiKit.providerDisplayName(ldr.activeProvider) + " \u00B7 " + ldr.activeEndpoint);
+        g2.drawString(hint, cardX + 16, cLocalY + 158);
+
+        g2.setFont(Fnt.get(Font.BOLD, 11.5f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Custom URL", cardX + 16, cLocalY + 183);
+
         // ---- Card 4: SYSTEM & UPDATES ----
-        int c4y = c3y + c3h + 8, c4h = 154;
+        int c4y = cLocalY + cLocalH + 8, c4h = 154;
         updateCardR.setBounds(cardX, c4y, cardW, 98);
         drawSubCard(g2, cardX, c4y, cardW, c4h);
         g2.setFont(Fnt.get(Font.BOLD, 10f));
@@ -5232,6 +6774,15 @@ class SettingsPanel extends JComponent {
         g2.drawString(footer, (w - bfm.stringWidth(footer)) / 2, c4y + c4h + 18);
 
         g2.setClip(prevClip);
+
+        if (maxScroll > 0) {
+            int trackH = Math.max(40, h - 72);
+            int thumbH = Math.max(28, (int) ((double) h / CONTENT_H * trackH));
+            int thumbY = 60 + (int) ((double) scrollY / maxScroll * (trackH - thumbH));
+            g2.setColor(Theme.alpha(Theme.TEXT3, 0.35));
+            g2.fill(new RoundRectangle2D.Float(w - 7, thumbY, 3, thumbH, 3, 3));
+        }
+
         g2.dispose();
     }
 }
@@ -5421,42 +6972,60 @@ class MicCapture extends Thread {
 
 @SuppressWarnings("serial")
 class AmbientPanel extends JPanel {
-    // Phase 2 Module A: static background is pre-rendered once into backBuffer.
-    // Rebuilt only when width/height changes; paint is a single drawImage (zero-GC).
+    // Static background pre-rendered into backBuffer; rebuilt only on size or Theme change.
     private BufferedImage backBuffer;
     private int bufW = -1, bufH = -1;
+    private int cacheAccentRgb = 0;
 
-    AmbientPanel() { setOpaque(true); setBackground(Theme.BG); }
+    AmbientPanel() { setOpaque(true); setBackground(new Color(0x04060C)); }
+
+    void invalidateCache() {
+        cacheAccentRgb = 0;
+        backBuffer = null;
+        repaint();
+    }
 
     protected void paintComponent(Graphics g) {
         super.paintComponent(g);
         int w = getWidth(), h = getHeight();
         if (w <= 0 || h <= 0) return;
-        if (backBuffer == null || w != bufW || h != bufH) rebuildBackBuffer(w, h);
-        // Single blit -- no per-frame allocation.
+        int accRgb = Theme.ACCENT.getRGB();
+        if (backBuffer == null || w != bufW || h != bufH || accRgb != cacheAccentRgb) {
+            rebuildBackBuffer(w, h, accRgb);
+        }
         g.drawImage(backBuffer, 0, 0, null);
     }
 
-    private void rebuildBackBuffer(int w, int h) {
+    private void rebuildBackBuffer(int w, int h, int accRgb) {
         if (backBuffer == null || bufW != w || bufH != h) {
             backBuffer = new BufferedImage(Math.max(1, w), Math.max(1, h),
                     BufferedImage.TYPE_INT_ARGB);
             bufW = w; bufH = h;
         }
+        cacheAccentRgb = accRgb;
         Graphics2D g2 = backBuffer.createGraphics();
         try {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
 
-            g2.setColor(Theme.BG);
+            Color voidBg = new Color(0x04060C);
+            g2.setColor(voidBg);
             g2.fillRect(0, 0, w, h);
 
-            double mx = w / 2.0, my = h * 0.44;
-            double rad = Math.max(w, h) * 0.56;
+            // Subtle bottom-up horizon glow anchored cleanly behind composer, fading smoothly to #04060C mid-screen
+            Color glowPri = Theme.mix(Theme.ACCENT_BLUE, Theme.ACCENT, 0.45f);
+            Color glowSec = Theme.mix(Theme.ACCENT_INDIGO, Theme.ACCENT_BLUE, 0.35f);
+            float cx = w * 0.50f;
+            float cy = h * 1.06f;
+            float rad = Math.max(w * 0.72f, h * 0.64f);
             g2.setPaint(new RadialGradientPaint(
-                new Point2D.Double(mx, my), (float) rad,
-                new float[]{0f, 0.55f, 1f},
-                new Color[]{new Color(0x101426), new Color(0x0B0D18), Theme.BG}));
+                    new Point2D.Float(cx, cy), rad,
+                    new float[]{0f, 0.30f, 0.62f, 1f},
+                    new Color[]{
+                        Theme.alpha(glowPri, 0.38),
+                        Theme.alpha(glowSec, 0.18),
+                        Theme.alpha(glowSec, 0.04),
+                        new Color(4, 6, 12, 0)}));
             g2.fillRect(0, 0, w, h);
         } finally {
             g2.dispose();
@@ -5590,6 +7159,87 @@ final class Icons {
         g2.draw(new Line2D.Double(8.6, 15.0, 13.2, 15.0));
         g2.setTransform(old);
     }
+    static void assistantBot(Graphics2D g2, double cx, double cy, double size, Color c, float sw) {
+        AffineTransform old = g2.getTransform();
+        g2.transform(unit(cx, cy, size));
+        g2.setColor(c);
+        g2.setStroke(new BasicStroke(sw, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g2.draw(new Line2D.Double(12, 3.2, 12, 6.0));
+        g2.fill(new Ellipse2D.Double(10.8, 2.2, 2.4, 2.4));
+        g2.draw(new RoundRectangle2D.Double(4.2, 6.2, 15.6, 11.2, 4.4, 4.4));
+        // Subtle pointer tail on bottom-left
+        Path2D tail = new Path2D.Double();
+        tail.moveTo(7.4, 17.4); tail.lineTo(5.6, 20.6); tail.lineTo(10.6, 17.4);
+        g2.draw(tail);
+        // Side ears & eyes
+        g2.draw(new Line2D.Double(2.6, 10.2, 4.2, 10.2));
+        g2.draw(new Line2D.Double(19.8, 10.2, 21.4, 10.2));
+        g2.fill(new Ellipse2D.Double(8.2, 10.5, 2.0, 2.2));
+        g2.fill(new Ellipse2D.Double(13.8, 10.5, 2.0, 2.2));
+        g2.setTransform(old);
+    }
+    static void waveform(Graphics2D g2, double cx, double cy, double size, Color c, float sw) {
+        AffineTransform old = g2.getTransform();
+        g2.transform(unit(cx, cy, size));
+        g2.setColor(c);
+        g2.setStroke(new BasicStroke(sw, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        double[] xs = {4.4, 8.2, 12.0, 15.8, 19.6};
+        double[] hs = {4.6, 10.4, 15.6, 9.8, 4.6};
+        for (int i = 0; i < xs.length; i++) {
+            g2.draw(new Line2D.Double(xs[i], 12.0 - hs[i] * 0.5, xs[i], 12.0 + hs[i] * 0.5));
+        }
+        g2.setTransform(old);
+    }
+    static void codeBrackets(Graphics2D g2, double cx, double cy, double size, Color c, float sw) {
+        AffineTransform old = g2.getTransform();
+        g2.transform(unit(cx, cy, size));
+        g2.setColor(c);
+        g2.setStroke(new BasicStroke(sw, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        Path2D l = new Path2D.Double();
+        l.moveTo(8.5, 7.2); l.lineTo(3.6, 12.0); l.lineTo(8.5, 16.8);
+        g2.draw(l);
+        Path2D r = new Path2D.Double();
+        r.moveTo(15.5, 7.2); r.lineTo(20.4, 12.0); r.lineTo(15.5, 16.8);
+        g2.draw(r);
+        g2.draw(new Line2D.Double(13.5, 5.8, 10.5, 18.2));
+        g2.setTransform(old);
+    }
+    static void terminalBox(Graphics2D g2, double cx, double cy, double size, Color c, float sw) {
+        AffineTransform old = g2.getTransform();
+        g2.transform(unit(cx, cy, size));
+        g2.setColor(c);
+        g2.setStroke(new BasicStroke(sw, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g2.draw(new RoundRectangle2D.Double(3.0, 4.2, 18.0, 15.6, 4.0, 4.0));
+        Path2D prompt = new Path2D.Double();
+        prompt.moveTo(7.2, 9.2); prompt.lineTo(10.6, 12.0); prompt.lineTo(7.2, 14.8);
+        g2.draw(prompt);
+        g2.draw(new Line2D.Double(12.2, 14.8, 16.4, 14.8));
+        g2.setTransform(old);
+    }
+    static void scissors(Graphics2D g2, double cx, double cy, double size, Color c, float sw) {
+        AffineTransform old = g2.getTransform();
+        g2.transform(unit(cx, cy, size));
+        g2.setColor(c);
+        g2.setStroke(new BasicStroke(sw, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g2.draw(new Ellipse2D.Double(4.0, 14.0, 5.4, 5.4));
+        g2.draw(new Ellipse2D.Double(4.0, 4.6, 5.4, 5.4));
+        g2.draw(new Line2D.Double(8.6, 8.8, 19.6, 17.6));
+        g2.draw(new Line2D.Double(8.6, 15.2, 19.6, 6.4));
+        g2.setTransform(old);
+    }
+    static void skillBadge(Graphics2D g2, double cx, double cy, double size, Color c, float sw) {
+        AffineTransform old = g2.getTransform();
+        g2.transform(unit(cx, cy, size));
+        g2.setColor(c);
+        g2.setStroke(new BasicStroke(sw, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g2.draw(new Ellipse2D.Double(6.4, 3.6, 11.2, 11.2));
+        g2.fill(new Ellipse2D.Double(10.8, 8.0, 2.4, 2.4));
+        Path2D ribbon = new Path2D.Double();
+        ribbon.moveTo(8.6, 13.8); ribbon.lineTo(7.4, 20.4); ribbon.lineTo(12.0, 18.0);
+        ribbon.lineTo(16.6, 20.4); ribbon.lineTo(15.4, 13.8);
+        g2.draw(ribbon);
+        g2.setTransform(old);
+    }
 }
 
 @SuppressWarnings("serial")
@@ -5644,12 +7294,12 @@ class GlassOverlay extends JPanel {
         }
 
         if (showVersion && getWidth() > 260 && getHeight() > 200) {
-            g2.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 11));
+            g2.setFont(Fnt.get(Font.PLAIN, 11f));
             FontMetrics vfm = g2.getFontMetrics();
             String ver = main.APP_VERSION;
-            int vx = getWidth() - 14 - vfm.stringWidth(ver);
-            int vy = getHeight() - 10 - vfm.getDescent();
-            g2.setColor(Theme.alpha(Theme.TEXT3, 0.72));
+            int vx = getWidth() - 26 - vfm.stringWidth(ver);
+            int vy = getHeight() - 15 - vfm.getDescent();
+            g2.setColor(Theme.alpha(Theme.TEXT3, 0.78));
             g2.drawString(ver, vx, vy);
         }
 
@@ -5724,21 +7374,33 @@ class IconButton extends JComponent {
         if (hasBg) {
             RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1, h - 1, 10, 10);
             if (active) {
-                g2.setColor(Theme.alpha(Theme.ACCENT, a * 0.14));
+                g2.setColor(railStyle
+                        ? Theme.alpha(Theme.mix(new Color(0x141928), Theme.ACCENT, 0.10f), a)
+                        : Theme.alpha(Theme.ACCENT, a * 0.14));
                 g2.fill(rr);
-                g2.setColor(Theme.alpha(Theme.ACCENT, a * 0.50));
+                g2.setColor(railStyle
+                        ? Theme.alpha(new Color(0x252D42), a)
+                        : Theme.alpha(Theme.ACCENT, a * 0.50));
                 g2.setStroke(new BasicStroke(1f));
                 g2.draw(rr);
             } else if (hover) {
-                g2.setColor(Theme.alpha(Theme.ELEVATED, a * 0.90));
+                g2.setColor(railStyle
+                        ? Theme.alpha(new Color(0x141928), a * 0.65)
+                        : Theme.alpha(Theme.ELEVATED, a * 0.90));
                 g2.fill(rr);
             }
         }
 
         Color icon;
-        if (active)     icon = Theme.alpha(Theme.ACTIVE_TINT, a);
-        else if (hover) icon = Theme.alpha(Theme.TEXT, a);
-        else            icon = Theme.alpha(Theme.TEXT3, a);
+        if (railStyle) {
+            if (active)     icon = Theme.alpha(new Color(0xF8FAFC), a);
+            else if (hover) icon = Theme.alpha(new Color(0xCBD5E1), a);
+            else            icon = Theme.alpha(new Color(0x7C879E), a);
+        } else {
+            if (active)     icon = Theme.alpha(Theme.ACTIVE_TINT, a);
+            else if (hover) icon = Theme.alpha(Theme.TEXT, a);
+            else            icon = Theme.alpha(Theme.TEXT3, a);
+        }
         painter.paint(g2, w / 2.0, h / 2.0, iconSize, icon, strokeW);
         g2.dispose();
     }
@@ -5801,12 +7463,12 @@ class SendButton extends JComponent {
 class RailPanel extends JPanel {
     private final S s;
     private final GlassOverlay glass;
-    private static final int W = 74, BTN = 42, GAP = 6;
+    private static final int W = 74, BTN = 40, GAP = 8;
     final IconButton[] btns = new IconButton[5];
     private final String[] tips = {"Assistant", "Voice", "Clear memory", "Settings", "Collapse"};
     private int activeIndex = 0;
     private boolean brandHover = false;
-    private final Rectangle brandTileR = new Rectangle(17, 13, 40, 40);
+    private final Rectangle brandTileR = new Rectangle(18, 13, 38, 38);
 
     RailPanel(S s, GlassOverlay glass) {
         this.s = s;
@@ -5827,12 +7489,12 @@ class RailPanel extends JPanel {
         });
 
         IconButton.Painter[] painters = {
-            Icons::spark, Icons::mic, Icons::clock, Icons::gear, Icons::panel
+            Icons::assistantBot, Icons::waveform, Icons::clock, Icons::gear, Icons::panel
         };
 
         for (int i = 0; i < 5; i++) {
             final int idx = i;
-            final IconButton b = new IconButton(painters[i], 19, 1.6f, true, true);
+            final IconButton b = new IconButton(painters[i], 19, 1.5f, true, true);
             b.setActive(i == 0);
             b.setOnClick(() -> {
                 Window w = SwingUtilities.getWindowAncestor(RailPanel.this);
@@ -5907,26 +7569,26 @@ class RailPanel extends JPanel {
         g2.setColor(Theme.BORDER);
         g2.drawLine(w - 1, 0, w - 1, h);
 
-        int ls = 40;
+        int ls = 38;
         int lx = (w - ls) / 2;
         int ly = 13;
         brandTileR.setBounds(lx, ly, ls, ls);
         if (brandHover) {
             float gcx = lx + ls / 2f, gcy = ly + ls / 2f;
-            g2.setPaint(new RadialGradientPaint(new Point2D.Float(gcx, gcy), 26f,
+            g2.setPaint(new RadialGradientPaint(new Point2D.Float(gcx, gcy), 24f,
                     new float[]{0f, 0.6f, 1f},
-                    new Color[]{Theme.alpha(Theme.ACCENT, 0.24),
-                                Theme.alpha(Theme.ACCENT_INDIGO, 0.12),
+                    new Color[]{Theme.alpha(Theme.ACCENT, 0.16),
+                                Theme.alpha(Theme.ACCENT_INDIGO, 0.08),
                                 new Color(0, 0, 0, 0)}));
-            g2.fill(new Ellipse2D.Float(gcx - 26f, gcy - 26f, 52f, 52f));
+            g2.fill(new Ellipse2D.Float(gcx - 24f, gcy - 24f, 48f, 48f));
         }
-        RoundRectangle2D logoTile = new RoundRectangle2D.Float(lx + 0.5f, ly + 0.5f, ls - 1f, ls - 1f, 12, 12);
-        g2.setColor(brandHover ? Theme.BORDER : Theme.ELEVATED);
+        RoundRectangle2D logoTile = new RoundRectangle2D.Float(lx + 0.5f, ly + 0.5f, ls - 1f, ls - 1f, 11, 11);
+        g2.setColor(brandHover ? new Color(0x151B2C) : new Color(0x0C101B));
         g2.fill(logoTile);
-        g2.setColor(brandHover ? Theme.BORDER_FOCUS : Theme.BORDER);
+        g2.setColor(brandHover ? new Color(0x2D3752) : new Color(0x1E2538));
         g2.setStroke(new BasicStroke(1f));
         g2.draw(logoTile);
-        BrandLogo.drawSharp(g2, lx + (ls - 32) / 2, ly + (ls - 32) / 2, 32);
+        BrandLogo.drawSharp(g2, lx + (ls - 30) / 2, ly + (ls - 30) / 2, 30);
 
         if (activeIndex >= 0 && activeIndex < 4) {
             IconButton ab = btns[activeIndex];
@@ -5945,11 +7607,43 @@ class RailPanel extends JPanel {
 @SuppressWarnings("serial")
 class TopBar extends JPanel {
     private final S s;
+    private final Runnable onLocalClick;
+    private final Rectangle localPillR = new Rectangle();
+    private boolean hoverLocalPill = false;
 
     TopBar(S s) {
+        this(s, null);
+    }
+
+    TopBar(S s, Runnable onLocalClick) {
         this.s = s;
+        this.onLocalClick = onLocalClick;
         setOpaque(false);
         setPreferredSize(new Dimension(100, 38));
+        addMouseListener(new MouseAdapter() {
+            @Override public void mousePressed(MouseEvent e) {
+                if (TopBar.this.onLocalClick != null && localPillR.width > 0 && localPillR.contains(e.getPoint())) {
+                    TopBar.this.onLocalClick.run();
+                }
+            }
+            @Override public void mouseExited(MouseEvent e) {
+                if (hoverLocalPill) {
+                    hoverLocalPill = false;
+                    setCursor(Cursor.getDefaultCursor());
+                    repaint();
+                }
+            }
+        });
+        addMouseMotionListener(new MouseMotionAdapter() {
+            @Override public void mouseMoved(MouseEvent e) {
+                boolean h = TopBar.this.onLocalClick != null && localPillR.width > 0 && localPillR.contains(e.getPoint());
+                if (h != hoverLocalPill) {
+                    hoverLocalPill = h;
+                    setCursor(Cursor.getPredefinedCursor(h ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
+                    repaint();
+                }
+            }
+        });
     }
 
     protected void paintComponent(Graphics g) {
@@ -5994,6 +7688,28 @@ class TopBar extends JPanel {
         g2.setFont(Fnt.get(Font.PLAIN, 12f));
         g2.setColor(stCol);
         g2.drawString(st, tx, cy + fm.getAscent() / 2 - 1);
+
+        if (s.localActive || LocalAiKit.isLocalBadgeActive()) {
+            int stW = g2.getFontMetrics().stringWidth(st);
+            int px = tx + stW + 10;
+            int ph = 18, py = cy - ph / 2;
+            g2.setFont(Fnt.get(Font.BOLD, 10.5f));
+            FontMetrics lfm = g2.getFontMetrics();
+            int pw = 22 + lfm.stringWidth("LOCAL");
+            localPillR.setBounds(px, py, pw, ph);
+            RoundRectangle2D pill = new RoundRectangle2D.Float(px + 0.5f, py + 0.5f, pw - 1f, ph - 1f, ph, ph);
+            g2.setColor(hoverLocalPill ? Theme.ELEVATED : Theme.alpha(Theme.SURFACE, 0.90));
+            g2.fill(pill);
+            g2.setColor(hoverLocalPill ? Theme.BORDER_HOVER : Theme.BORDER);
+            g2.setStroke(new BasicStroke(1f));
+            g2.draw(pill);
+            g2.setColor(Theme.OK);
+            g2.fill(new Ellipse2D.Double(px + 7, cy - 2.5, 5, 5));
+            g2.setColor(hoverLocalPill ? Theme.TEXT : Theme.TEXT2);
+            g2.drawString("LOCAL", px + 15, py + (ph + lfm.getAscent() - lfm.getDescent()) / 2);
+        } else {
+            localPillR.setBounds(0, 0, 0, 0);
+        }
         g2.dispose();
     }
 }
@@ -6002,6 +7718,7 @@ class TopBar extends JPanel {
 class SkillsCardPanel extends JPanel {
     static final int CARD_W     = 380;
     static final int HEADER_H   = 38;
+    static final int FILTER_H   = 28;
     static final int ROW_H      = 48;
     static final int MIN_CARD_H = 118;
     static final int MAX_CARD_H = 290;
@@ -6012,12 +7729,16 @@ class SkillsCardPanel extends JPanel {
     private final JLabel titleLbl = new JLabel("S K I L L S");
     private final JLabel countBadge;
     private final JPanel bodyCard;
+    private final JPanel filterWrap;
     private final JPanel rowsPanel;
     private final JScrollPane rowsScroll;
     private final JComponent closeBtn;
+    private final JButton[] filterBtns = new JButton[3];
+    private String activeFilter = "all"; // "all" | "routine" | "trigger"
     private Runnable onDismiss;
     private java.util.function.BiConsumer<Map<String, Object>, Boolean> onToggle;
     private java.util.function.Consumer<Map<String, Object>> onDelete;
+    private java.util.function.Consumer<Map<String, Object>> onRun;
     private List<Map<String, Object>> currentSkills = Collections.emptyList();
     private int cardHeight = MIN_CARD_H;
 
@@ -6123,10 +7844,84 @@ class SkillsCardPanel extends JPanel {
         };
         divider.setOpaque(false);
 
+        JPanel filterRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4));
+        filterRow.setOpaque(false);
+        filterRow.setBorder(new EmptyBorder(0, 10, 0, 10));
+        final String[] fKeys = {"all", "routine", "trigger"};
+        final String[] fNames = {"All", "Routines", "Triggers"};
+        for (int fi = 0; fi < 3; fi++) {
+            final int idx = fi;
+            final String fk = fKeys[fi];
+            JButton fb = new JButton(fNames[fi]) {
+                private boolean hover = false;
+                {
+                    setName("skills-filter-" + fk);
+                    setFocusPainted(false);
+                    setContentAreaFilled(false);
+                    setBorderPainted(false);
+                    setOpaque(false);
+                    setFont(Fnt.get(Font.BOLD, 10f));
+                    setMargin(new Insets(2, 9, 2, 9));
+                    setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                    addMouseListener(new MouseAdapter() {
+                        @Override public void mouseEntered(MouseEvent e) { hover = true; repaint(); }
+                        @Override public void mouseExited(MouseEvent e)  { hover = false; repaint(); }
+                    });
+                    addActionListener(e -> {
+                        if (!activeFilter.equals(fk)) {
+                            activeFilter = fk;
+                            rebuildFilteredRows();
+                        }
+                    });
+                }
+                @Override protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = UiKit.aa(g);
+                    int w = getWidth(), h = getHeight();
+                    boolean sel = activeFilter.equals(fk);
+                    RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, h, h);
+                    g2.setColor(sel ? Theme.alpha(Theme.ACCENT, 0.18) : (hover ? Theme.ELEVATED : Theme.SURFACE));
+                    g2.fill(rr);
+                    g2.setColor(sel ? Theme.alpha(Theme.ACCENT, 0.50) : Theme.BORDER);
+                    g2.setStroke(new BasicStroke(1f));
+                    g2.draw(rr);
+                    g2.setFont(getFont());
+                    g2.setColor(sel ? Theme.ACTIVE_TINT : (hover ? Theme.TEXT : Theme.TEXT3));
+                    FontMetrics fm = g2.getFontMetrics();
+                    String txt = getText();
+                    g2.drawString(txt, (w - fm.stringWidth(txt)) / 2, (h + fm.getAscent() - fm.getDescent()) / 2);
+                    g2.dispose();
+                }
+            };
+            filterBtns[idx] = fb;
+            filterRow.add(fb);
+        }
+
+        JPanel filterDiv = new JPanel() {
+            @Override public Dimension getPreferredSize() { return new Dimension(CARD_W, 1); }
+            @Override protected void paintComponent(Graphics g) {
+                g.setColor(new Color(0x1E2233));
+                g.fillRect(0, 0, getWidth(), 1);
+            }
+        };
+        filterDiv.setOpaque(false);
+
+        filterWrap = new JPanel(new BorderLayout());
+        filterWrap.setOpaque(false);
+        filterWrap.setPreferredSize(new Dimension(CARD_W, FILTER_H + 1));
+        filterWrap.add(filterRow, BorderLayout.CENTER);
+        filterWrap.add(filterDiv, BorderLayout.SOUTH);
+        filterWrap.setVisible(false);
+
+        JPanel headAndFilter = new JPanel();
+        headAndFilter.setOpaque(false);
+        headAndFilter.setLayout(new BoxLayout(headAndFilter, BoxLayout.Y_AXIS));
+        headAndFilter.add(head);
+        headAndFilter.add(divider);
+        headAndFilter.add(filterWrap);
+
         JPanel topWrap = new JPanel(new BorderLayout());
         topWrap.setOpaque(false);
-        topWrap.add(head, BorderLayout.CENTER);
-        topWrap.add(divider, BorderLayout.SOUTH);
+        topWrap.add(headAndFilter, BorderLayout.CENTER);
 
         class ScrollableRowsPanel extends JPanel implements Scrollable {
             ScrollableRowsPanel() {
@@ -6193,6 +7988,17 @@ class SkillsCardPanel extends JPanel {
     @SuppressWarnings("unchecked")
     private static String buildSubtitle(Map<String, Object> sp, boolean approved, boolean enabled) {
         if (!approved) return "Pending approval";
+        String kind = SkillStore.kindOf(sp);
+        if ("routine".equals(kind)) {
+            int n = RoutineEngine.stepsOf(sp).size();
+            String desc = SkillStore.str(sp.get("description"));
+            String prefix = enabled ? "" : "Paused \u00B7 ";
+            return prefix + (desc.isEmpty() ? (n + " local steps") : desc);
+        }
+        if ("trigger".equals(kind)) {
+            String desc = SkillStore.str(sp.get("description"));
+            return (enabled ? "" : "Paused \u00B7 ") + (desc.isEmpty() ? "Event trigger" : desc);
+        }
         String mode = SkillStore.str(sp.get("mode"));
         if ("monitor".equals(mode)) {
             long iv = Math.max(10L, (long) ProtonMemory.n(sp.get("interval"), 30));
@@ -6214,6 +8020,8 @@ class SkillsCardPanel extends JPanel {
         private final Map<String, Object> spec;
         private final String displayTitle;
         private final String subtitle;
+        private final String kind;
+        private final String kindBadge;
         private final boolean approved;
         private final boolean enabled;
         private boolean rowHover = false;
@@ -6223,6 +8031,8 @@ class SkillsCardPanel extends JPanel {
             String rawName = SkillStore.str(sp.get("name"));
             String title = SkillStore.str(sp.get("title"));
             this.displayTitle = !title.isEmpty() ? title : (rawName.isEmpty() ? "skill" : rawName);
+            this.kind = SkillStore.kindOf(sp);
+            this.kindBadge = "routine".equals(kind) ? "ROUTINE" : ("trigger".equals(kind) ? "TRIGGER" : "SKILL");
             this.approved = SkillStore.truthy(sp.get("approved"));
             this.enabled = approved && (sp.get("enabled") == null || SkillStore.truthy(sp.get("enabled")));
             this.subtitle = buildSubtitle(sp, approved, enabled);
@@ -6242,6 +8052,50 @@ class SkillsCardPanel extends JPanel {
                 }
             };
             addMouseListener(hoverTrack);
+
+            // Optional custom 24x24 vector Run button (▶) for Routine rows
+            JComponent runBtn = null;
+            if ("routine".equals(kind)) {
+                runBtn = new JComponent() {
+                    private boolean hover = false;
+                    {
+                        String key = SkillStore.clean(rawName);
+                        setName("skill-run-" + key);
+                        setPreferredSize(new Dimension(24, 24));
+                        setMinimumSize(new Dimension(24, 24));
+                        setMaximumSize(new Dimension(24, 24));
+                        setOpaque(false);
+                        setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                        setToolTipText("Run routine now (0 tokens)");
+                        addMouseListener(new MouseAdapter() {
+                            @Override public void mouseEntered(MouseEvent e) { hover = true; rowHover = true; repaint(); SkillRowPanel.this.repaint(); }
+                            @Override public void mouseExited(MouseEvent e)  { hover = false; hoverTrack.mouseExited(e); repaint(); }
+                            @Override public void mouseClicked(MouseEvent e) {
+                                if (SwingUtilities.isLeftMouseButton(e) && onRun != null) {
+                                    onRun.accept(spec);
+                                }
+                            }
+                        });
+                    }
+                    @Override protected void paintComponent(Graphics g) {
+                        Graphics2D g2 = UiKit.aa(g);
+                        int w = getWidth(), h = getHeight();
+                        if (hover) {
+                            g2.setColor(Theme.alpha(Theme.ACCENT, 0.18));
+                            g2.fill(new RoundRectangle2D.Float(0f, 0f, w, h, 6f, 6f));
+                        }
+                        g2.setColor(hover ? Theme.ACCENT : Theme.TEXT2);
+                        float cx = w / 2f, cy = h / 2f;
+                        Path2D.Float tri = new Path2D.Float();
+                        tri.moveTo(cx - 3.2f, cy - 4.5f);
+                        tri.lineTo(cx + 4.4f, cy);
+                        tri.lineTo(cx - 3.2f, cy + 4.5f);
+                        tri.closePath();
+                        g2.fill(tri);
+                        g2.dispose();
+                    }
+                };
+            }
 
             // Custom compact 30x16 pill toggle switch
             JComponent toggle = new JComponent() {
@@ -6328,8 +8182,9 @@ class SkillsCardPanel extends JPanel {
                 }
             };
 
-            JPanel controls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 12));
+            JPanel controls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 5, 12));
             controls.setOpaque(false);
+            if (runBtn != null) controls.add(runBtn);
             controls.add(toggle);
             controls.add(deleteBtn);
             add(controls, BorderLayout.EAST);
@@ -6345,21 +8200,39 @@ class SkillsCardPanel extends JPanel {
             // Status dot (6px) on the left
             int dotX = 10;
             int dotY = h / 2 - 3;
-            Color dotCol = enabled ? Theme.ACCENT : (approved ? new Color(0x475569) : new Color(0xF59E0B));
+            Color dotCol = enabled
+                    ? ("trigger".equals(kind) ? new Color(0xF59E0B) : Theme.ACCENT)
+                    : (approved ? new Color(0x475569) : new Color(0xF59E0B));
             g2.setColor(dotCol);
             g2.fill(new Ellipse2D.Float(dotX, dotY, 6f, 6f));
 
-            // Title & quiet 1-line subtitle
             int textX = dotX + 14;
-            int rightReserve = 82; // toggle (30) + gap (6) + delete (24) + padding (22)
+            int rightReserve = "routine".equals(kind) ? 108 : 80;
             int maxTextW = Math.max(40, w - textX - rightReserve);
+
+            Font bf = Fnt.get(Font.BOLD, 8.5f);
+            g2.setFont(bf);
+            FontMetrics bfm = g2.getFontMetrics();
+            int bw = bfm.stringWidth(kindBadge) + 10;
+            int titleAvailW = Math.max(30, maxTextW - bw - 6);
 
             Font tf = Fnt.get(Font.BOLD, 12.5f);
             g2.setFont(tf);
             FontMetrics tfm = g2.getFontMetrics();
-            String fittedTitle = fitText(tfm, displayTitle, maxTextW);
+            String fittedTitle = fitText(tfm, displayTitle, titleAvailW);
             g2.setColor(enabled ? new Color(0xF1F5F9) : Theme.TEXT3);
             g2.drawString(fittedTitle, textX, 19);
+
+            // Micro-badge pill ("ROUTINE" / "TRIGGER" / "SKILL")
+            int bx = textX + tfm.stringWidth(fittedTitle) + 6;
+            int by = 8;
+            Color badgeCol = "routine".equals(kind) ? Theme.ACCENT : ("trigger".equals(kind) ? new Color(0xF59E0B) : Theme.TEXT3);
+            RoundRectangle2D pill = new RoundRectangle2D.Float(bx, by, bw, 14f, 14f, 14f);
+            g2.setColor(Theme.alpha(badgeCol, 0.14));
+            g2.fill(pill);
+            g2.setFont(bf);
+            g2.setColor(badgeCol);
+            g2.drawString(kindBadge, bx + 5, by + 10);
 
             Font sf = Fnt.get(Font.PLAIN, 10.5f);
             g2.setFont(sf);
@@ -6381,47 +8254,73 @@ class SkillsCardPanel extends JPanel {
     }
 
     void refreshSkills(List<Map<String, Object>> skills) {
-        showSkills(skills, onDismiss, onToggle, onDelete);
+        showSkills(skills, onDismiss, onToggle, onDelete, onRun);
     }
 
     void showSkills(List<Map<String, Object>> skills, Runnable onDismiss,
                     java.util.function.BiConsumer<Map<String, Object>, Boolean> onToggle,
                     java.util.function.Consumer<Map<String, Object>> onDelete) {
+        showSkills(skills, onDismiss, onToggle, onDelete, onRun);
+    }
+
+    void showSkills(List<Map<String, Object>> skills, Runnable onDismiss,
+                    java.util.function.BiConsumer<Map<String, Object>, Boolean> onToggle,
+                    java.util.function.Consumer<Map<String, Object>> onDelete,
+                    java.util.function.Consumer<Map<String, Object>> onRun) {
         this.onDismiss = onDismiss;
         this.onToggle = onToggle;
         this.onDelete = onDelete;
+        this.onRun = onRun;
         this.currentSkills = skills == null ? Collections.emptyList() : new ArrayList<>(skills);
+        rebuildFilteredRows();
+    }
+
+    private void rebuildFilteredRows() {
         rowsPanel.removeAll();
 
         int activeCount = 0;
+        List<Map<String, Object>> visibleList = new ArrayList<>();
         for (Map<String, Object> sp : currentSkills) {
             boolean app = SkillStore.truthy(sp.get("approved"));
             boolean en = app && (sp.get("enabled") == null || SkillStore.truthy(sp.get("enabled")));
             if (en) activeCount++;
+            if ("all".equals(activeFilter) || activeFilter.equals(SkillStore.kindOf(sp))) {
+                visibleList.add(sp);
+            }
         }
-        int total = currentSkills.size();
+        int totalAll = currentSkills.size();
+        filterWrap.setVisible(totalAll > 0);
         countBadge.setText(activeCount + " active");
         countBadge.setForeground(activeCount > 0 ? Theme.ACTIVE_TINT : Theme.TEXT3);
+        for (JButton fb : filterBtns) if (fb != null) fb.repaint();
 
-        if (total == 0) {
+        if (totalAll == 0) {
             rowsPanel.setBorder(new EmptyBorder(14, 14, 14, 14));
             JLabel empty = new JLabel(
                     "<html><body style='width:340px;line-height:1.4'>No skills saved yet.<br>"
-                    + "Ask PROTON to create a recurring workflow.</body></html>");
+                    + "Ask PROTON to create a routine, trigger, or skill.</body></html>");
             empty.setFont(Fnt.get(Font.PLAIN, 12f));
             empty.setForeground(Theme.TEXT3);
             empty.setAlignmentX(Component.LEFT_ALIGNMENT);
             rowsPanel.add(empty);
             cardHeight = MIN_CARD_H;
+        } else if (visibleList.isEmpty()) {
+            rowsPanel.setBorder(new EmptyBorder(12, 14, 12, 14));
+            JLabel empty = new JLabel("No " + ("routine".equals(activeFilter) ? "routines" : "triggers") + " in this tab yet.");
+            empty.setFont(Fnt.get(Font.PLAIN, 11.5f));
+            empty.setForeground(Theme.TEXT3);
+            empty.setAlignmentX(Component.LEFT_ALIGNMENT);
+            rowsPanel.add(empty);
+            cardHeight = Math.max(MIN_CARD_H, HEADER_H + 1 + FILTER_H + 1 + 48);
         } else {
             rowsPanel.setBorder(new EmptyBorder(6, 8, 6, 8));
-            for (int i = 0; i < total; i++) {
-                SkillRowPanel row = new SkillRowPanel(currentSkills.get(i));
+            for (int i = 0; i < visibleList.size(); i++) {
+                SkillRowPanel row = new SkillRowPanel(visibleList.get(i));
                 row.setAlignmentX(Component.LEFT_ALIGNMENT);
                 rowsPanel.add(row);
             }
-            int bodyH = 12 + total * ROW_H;
-            cardHeight = Math.min(MAX_CARD_H, Math.max(MIN_CARD_H, HEADER_H + 1 + bodyH));
+            int bodyH = 12 + visibleList.size() * ROW_H;
+            cardHeight = Math.min(MAX_CARD_H, Math.max(MIN_CARD_H, HEADER_H + 1 + FILTER_H + 1 + bodyH));
         }
 
         setPreferredSize(new Dimension(CARD_W + 2 * SH_X, cardHeight + SH_TOP + SH_BOT));
@@ -6442,6 +8341,1010 @@ class SkillsCardPanel extends JPanel {
 }
 
 @SuppressWarnings("serial")
+class DiagnosticsPopover extends JPanel {
+    static final int CARD_W     = 390;
+    static final int HEADER_H   = 38;
+    static final int MAX_CARD_H = 340;
+    static final int SH_X       = 10;
+    static final int SH_TOP     = 6;
+    static final int SH_BOT     = 14;
+
+    private final JLabel titleLbl = new JLabel("S Y S T E M   H E A L T H");
+    private final JLabel badgeLbl = new JLabel("0 tokens \u00B7 local");
+    private final JPanel bodyCard;
+    private final JPanel contentPanel;
+    private final JScrollPane contentScroll;
+    private Runnable onDismiss;
+    private java.util.function.BiConsumer<SystemKit.ProcInfo, DiagnosticsData> onKillProc;
+    private java.util.function.Consumer<DiagnosticsData> onUndoOrganize;
+    private int cardHeight = 148;
+
+    DiagnosticsPopover() {
+        setOpaque(false);
+        setLayout(new BorderLayout());
+        setVisible(false);
+        setBorder(new EmptyBorder(SH_TOP, SH_X, SH_BOT, SH_X));
+
+        bodyCard = new JPanel(new BorderLayout()) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 14f, 14f);
+                g2.setColor(Theme.SURFACE);
+                g2.fill(rr);
+                g2.setColor(Theme.BORDER);
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(rr);
+                g2.dispose();
+            }
+        };
+        bodyCard.setOpaque(false);
+
+        JPanel head = new JPanel(new BorderLayout(8, 0));
+        head.setOpaque(false);
+        head.setPreferredSize(new Dimension(CARD_W, HEADER_H));
+        head.setBorder(new EmptyBorder(0, 14, 0, 10));
+
+        titleLbl.setFont(Fnt.get(Font.BOLD, 10.5f));
+        titleLbl.setForeground(Theme.TEXT);
+
+        JPanel headLeft = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 11));
+        headLeft.setOpaque(false);
+        headLeft.add(titleLbl);
+
+        badgeLbl.setFont(Fnt.get(Font.BOLD, 9.5f));
+        badgeLbl.setForeground(Theme.ACTIVE_TINT);
+        badgeLbl.setHorizontalAlignment(SwingConstants.CENTER);
+        badgeLbl.setBorder(new EmptyBorder(2, 10, 2, 10));
+        JPanel badgePill = new JPanel(new BorderLayout()) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, h, h);
+                g2.setColor(Theme.alpha(Theme.ACCENT, 0.12));
+                g2.fill(rr);
+                g2.setColor(Theme.alpha(Theme.ACCENT, 0.32));
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(rr);
+                g2.dispose();
+            }
+        };
+        badgePill.setOpaque(false);
+        badgePill.add(badgeLbl, BorderLayout.CENTER);
+
+        JComponent closeBtn = new JComponent() {
+            private boolean hover = false;
+            {
+                setPreferredSize(new Dimension(24, 24));
+                setMinimumSize(new Dimension(24, 24));
+                setMaximumSize(new Dimension(24, 24));
+                setOpaque(false);
+                setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                setToolTipText("Close (Esc)");
+                addMouseListener(new MouseAdapter() {
+                    @Override public void mouseEntered(MouseEvent e) { hover = true; repaint(); }
+                    @Override public void mouseExited(MouseEvent e)  { hover = false; repaint(); }
+                    @Override public void mouseClicked(MouseEvent e) {
+                        if (SwingUtilities.isLeftMouseButton(e)) {
+                            if (onDismiss != null) onDismiss.run();
+                            else hidePopover();
+                        }
+                    }
+                });
+            }
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                if (hover) {
+                    g2.setColor(Theme.ELEVATED);
+                    g2.fill(new RoundRectangle2D.Float(1f, 1f, w - 2f, h - 2f, 7f, 7f));
+                }
+                UiKit.paintCloseX(g2, w / 2f, h / 2f, 4.0f, hover ? Theme.TEXT : Theme.TEXT2, 1.5f);
+                g2.dispose();
+            }
+        };
+
+        JPanel headRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 7));
+        headRight.setOpaque(false);
+        headRight.add(badgePill);
+        headRight.add(closeBtn);
+
+        head.add(headLeft, BorderLayout.WEST);
+        head.add(headRight, BorderLayout.EAST);
+
+        JPanel divider = new JPanel() {
+            @Override public Dimension getPreferredSize() { return new Dimension(CARD_W, 1); }
+            @Override protected void paintComponent(Graphics g) {
+                g.setColor(new Color(0x1E2233));
+                g.fillRect(0, 0, getWidth(), 1);
+            }
+        };
+        divider.setOpaque(false);
+
+        JPanel topWrap = new JPanel(new BorderLayout());
+        topWrap.setOpaque(false);
+        topWrap.add(head, BorderLayout.CENTER);
+        topWrap.add(divider, BorderLayout.SOUTH);
+
+        class ScrollBody extends JPanel implements Scrollable {
+            ScrollBody() {
+                setOpaque(false);
+                setLayout(new BoxLayout(this, BoxLayout.Y_AXIS));
+                setBorder(new EmptyBorder(10, 14, 12, 14));
+            }
+            @Override public Dimension getPreferredScrollableViewportSize() { return getPreferredSize(); }
+            @Override public int getScrollableUnitIncrement(Rectangle vr, int o, int d) { return 16; }
+            @Override public int getScrollableBlockIncrement(Rectangle vr, int o, int d) { return 48; }
+            @Override public boolean getScrollableTracksViewportWidth() { return true; }
+            @Override public boolean getScrollableTracksViewportHeight() { return false; }
+        }
+        contentPanel = new ScrollBody();
+
+        contentScroll = new JScrollPane(contentPanel,
+                ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+                ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+        contentScroll.setBorder(BorderFactory.createEmptyBorder());
+        contentScroll.setViewportBorder(BorderFactory.createEmptyBorder());
+        contentScroll.setOpaque(false);
+        contentScroll.getViewport().setOpaque(false);
+        contentScroll.getVerticalScrollBar().setUI(new ProtonIDE.DarkScrollBarUI(Theme.SURFACE));
+        contentScroll.getVerticalScrollBar().setUnitIncrement(16);
+
+        bodyCard.add(topWrap, BorderLayout.NORTH);
+        bodyCard.add(contentScroll, BorderLayout.CENTER);
+        add(bodyCard, BorderLayout.CENTER);
+    }
+
+    int getCardWidth() { return CARD_W; }
+    int getCardHeight() { return cardHeight; }
+
+    @Override protected void paintComponent(Graphics g) {
+        badgeLbl.setForeground(Theme.ACTIVE_TINT);
+        Graphics2D g2 = UiKit.aa(g);
+        int cw = getWidth() - 2 * SH_X;
+        int ch = getHeight() - SH_TOP - SH_BOT;
+        if (cw > 0 && ch > 0) {
+            int[] alphas = {42, 26, 14};
+            int[] spreads = {6, 4, 2};
+            for (int i = 0; i < spreads.length; i++) {
+                int sp = spreads[i];
+                g2.setColor(new Color(0, 0, 0, alphas[i]));
+                g2.fill(new RoundRectangle2D.Float(
+                        SH_X - sp / 2f, SH_TOP + sp * 0.5f,
+                        cw + sp, ch + sp, 16f, 16f));
+            }
+        }
+        g2.dispose();
+        super.paintComponent(g);
+    }
+
+    private static Color meterColorFor(double pct, boolean warnWhenLow) {
+        if (warnWhenLow) {
+            if (pct <= 10.0) return Theme.ERR;
+            if (pct <= 25.0) return new Color(0xFBBF24);
+            return Theme.ACCENT;
+        }
+        if (pct > 90.0) return Theme.ERR;
+        if (pct > 75.0) return new Color(0xFBBF24);
+        return Theme.ACCENT;
+    }
+
+    private static JComponent makeMeterRow(String leftLabel, String rightLabel, double pct, boolean warnWhenLow) {
+        JPanel p = new JPanel(new BorderLayout(0, 4)) {
+            @Override public Dimension getMaximumSize() { return new Dimension(2000, 32); }
+        };
+        p.setOpaque(false);
+        p.setAlignmentX(Component.LEFT_ALIGNMENT);
+        p.setBorder(new EmptyBorder(0, 0, 7, 0));
+
+        JPanel labels = new JPanel(new BorderLayout());
+        labels.setOpaque(false);
+        JLabel l = new JLabel(leftLabel);
+        l.setFont(Fnt.get(Font.BOLD, 11.5f));
+        l.setForeground(Theme.TEXT);
+        l.setBorder(new EmptyBorder(0, 0, 0, 6));
+        JLabel r = new JLabel(rightLabel);
+        r.setFont(Fnt.get(Font.PLAIN, 11f));
+        r.setForeground(Theme.TEXT2);
+        r.setBorder(new EmptyBorder(0, 6, 0, 2));
+        labels.add(l, BorderLayout.WEST);
+        labels.add(r, BorderLayout.EAST);
+
+        double clamped = Math.max(0.0, Math.min(100.0, pct));
+        JComponent bar = new JComponent() {
+            { setPreferredSize(new Dimension(100, 6)); setMinimumSize(new Dimension(40, 6)); }
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                g2.setColor(new Color(0x1B1F30));
+                g2.fill(new RoundRectangle2D.Float(0f, 0f, w, h, h, h));
+                int fw = (int) Math.round(w * (clamped / 100.0));
+                if (fw > 0) {
+                    fw = Math.max(h, Math.min(w, fw));
+                    g2.setColor(meterColorFor(clamped, warnWhenLow));
+                    g2.fill(new RoundRectangle2D.Float(0f, 0f, fw, h, h, h));
+                }
+                g2.dispose();
+            }
+        };
+
+        p.add(labels, BorderLayout.NORTH);
+        p.add(bar, BorderLayout.SOUTH);
+        return p;
+    }
+
+    private JPanel makeProcRow(SystemKit.ProcInfo proc, DiagnosticsData cur) {
+        JPanel row = new JPanel(new BorderLayout(8, 0)) {
+            private boolean h = false;
+            {
+                final JPanel self = this;
+                addMouseListener(new MouseAdapter() {
+                    @Override public void mouseEntered(MouseEvent e) { h = true; repaint(); }
+                    @Override public void mouseExited(MouseEvent e) {
+                        Point pt = SwingUtilities.convertPoint(e.getComponent(), e.getPoint(), self);
+                        if (!self.contains(pt)) { h = false; repaint(); }
+                    }
+                });
+            }
+            @Override protected void paintComponent(Graphics g) {
+                if (h) {
+                    Graphics2D g2 = UiKit.aa(g);
+                    g2.setColor(new Color(0x161926));
+                    g2.fill(new RoundRectangle2D.Float(0f, 1f, getWidth(), getHeight() - 2f, 6f, 6f));
+                    g2.dispose();
+                }
+            }
+            @Override public Dimension getPreferredSize() { return new Dimension(CARD_W - 28, 30); }
+            @Override public Dimension getMaximumSize() { return new Dimension(2000, 30); }
+        };
+        row.setOpaque(false);
+        row.setAlignmentX(Component.LEFT_ALIGNMENT);
+        row.setBorder(new EmptyBorder(0, 6, 0, 4));
+
+        String pname = proc.name.length() > 22 ? proc.name.substring(0, 21) + "\u2026" : proc.name;
+        JLabel nameLbl = new JLabel(pname);
+        nameLbl.setFont(Fnt.get(Font.BOLD, 11.5f));
+        nameLbl.setForeground(new Color(0xE2E8F0));
+        nameLbl.setBorder(new EmptyBorder(0, 0, 0, 4));
+
+        JLabel pidLbl = new JLabel("\u00B7 " + proc.pid);
+        pidLbl.setFont(Fnt.get(Font.PLAIN, 10.5f));
+        pidLbl.setForeground(Theme.TEXT3);
+        pidLbl.setBorder(new EmptyBorder(0, 0, 0, 4));
+
+        JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 7));
+        left.setOpaque(false);
+        left.add(nameLbl);
+        left.add(pidLbl);
+
+        JLabel mbLbl = new JLabel(Math.round(proc.ramMb) + " MB");
+        mbLbl.setFont(Fnt.get(Font.PLAIN, 11f));
+        mbLbl.setForeground(Theme.TEXT2);
+        mbLbl.setBorder(new EmptyBorder(0, 2, 0, 4));
+
+        JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 5));
+        right.setOpaque(false);
+        right.add(mbLbl);
+
+        if (proc.isProtected) {
+            JLabel prot = new JLabel("System");
+            prot.setFont(Fnt.get(Font.PLAIN, 10f));
+            prot.setForeground(Theme.TEXT3);
+            prot.setPreferredSize(new Dimension(40, 20));
+            prot.setHorizontalAlignment(SwingConstants.CENTER);
+            right.add(prot);
+        } else {
+            JComponent killPill = new JComponent() {
+                private boolean hover = false;
+                {
+                    setName("diag-kill-" + proc.pid);
+                    setPreferredSize(new Dimension(40, 20));
+                    setOpaque(false);
+                    setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                    setToolTipText("Terminate " + proc.name + " (PID " + proc.pid + ")");
+                    addMouseListener(new MouseAdapter() {
+                        @Override public void mouseEntered(MouseEvent e) { hover = true; repaint(); }
+                        @Override public void mouseExited(MouseEvent e)  { hover = false; repaint(); }
+                        @Override public void mouseClicked(MouseEvent e) {
+                            if (SwingUtilities.isLeftMouseButton(e) && onKillProc != null) {
+                                onKillProc.accept(proc, cur);
+                            }
+                        }
+                    });
+                }
+                @Override protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = UiKit.aa(g);
+                    int w = getWidth(), h = getHeight();
+                    RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, h, h);
+                    g2.setColor(hover ? Theme.ERR : Theme.ELEVATED);
+                    g2.fill(rr);
+                    g2.setColor(hover ? Theme.ERR : Theme.BORDER);
+                    g2.setStroke(new BasicStroke(1f));
+                    g2.draw(rr);
+                    g2.setFont(Fnt.get(Font.BOLD, 10f));
+                    g2.setColor(hover ? Color.WHITE : Theme.TEXT2);
+                    FontMetrics fm = g2.getFontMetrics();
+                    g2.drawString("Kill", (w - fm.stringWidth("Kill")) / 2, (h + fm.getAscent() - fm.getDescent()) / 2);
+                    g2.dispose();
+                }
+            };
+            right.add(killPill);
+        }
+
+        row.add(left, BorderLayout.CENTER);
+        row.add(right, BorderLayout.EAST);
+        return row;
+    }
+
+    void showData(DiagnosticsData data, Runnable onDismiss,
+                  java.util.function.BiConsumer<SystemKit.ProcInfo, DiagnosticsData> onKillProc,
+                  java.util.function.Consumer<DiagnosticsData> onUndoOrganize) {
+        this.onDismiss = onDismiss;
+        this.onKillProc = onKillProc;
+        this.onUndoOrganize = onUndoOrganize;
+        titleLbl.setText(data.title);
+        contentPanel.removeAll();
+
+        int estBodyH = 84;
+        if (data.kind == DiagnosticsData.KIND_HEALTH && data.health != null) {
+            SystemKit.HealthSnapshot h = data.health;
+            contentPanel.add(makeMeterRow("CPU Load",
+                    String.format(Locale.ENGLISH, "%.0f%%", h.cpuPct), h.cpuPct, false));
+            contentPanel.add(makeMeterRow("Memory",
+                    String.format(Locale.ENGLISH, "%.1f / %.1f GB \u00B7 %.0f%%", h.ramUsedGb, h.ramTotalGb, h.ramPct),
+                    h.ramPct, false));
+
+            JPanel subHead = new JPanel(new BorderLayout(8, 0)) {
+                @Override public Dimension getMaximumSize() { return new Dimension(2000, 24); }
+            };
+            subHead.setOpaque(false);
+            subHead.setAlignmentX(Component.LEFT_ALIGNMENT);
+            subHead.setBorder(new EmptyBorder(4, 2, 4, 4));
+            JLabel procTitle = new JLabel(data.sortByCpu ? "TOP PROCESSES (CPU)" : "TOP PROCESSES (RAM)");
+            procTitle.setFont(Fnt.get(Font.BOLD, 9.5f));
+            procTitle.setForeground(Theme.TEXT3);
+            procTitle.setBorder(new EmptyBorder(0, 0, 0, 8));
+            JLabel upLbl = new JLabel("Session " + h.uptime);
+            upLbl.setFont(Fnt.get(Font.PLAIN, 10f));
+            upLbl.setForeground(Theme.TEXT3);
+            upLbl.setBorder(new EmptyBorder(0, 4, 0, 2));
+            subHead.add(procTitle, BorderLayout.CENTER);
+            subHead.add(upLbl, BorderLayout.EAST);
+            contentPanel.add(subHead);
+
+            int rows = h.topProcs == null ? 0 : h.topProcs.size();
+            if (rows == 0) {
+                JLabel none = new JLabel("Process list unavailable.");
+                none.setFont(Fnt.get(Font.PLAIN, 11.5f));
+                none.setForeground(Theme.TEXT3);
+                none.setAlignmentX(Component.LEFT_ALIGNMENT);
+                contentPanel.add(none);
+                estBodyH = 114;
+            } else {
+                for (SystemKit.ProcInfo proc : h.topProcs) {
+                    contentPanel.add(makeProcRow(proc, data));
+                }
+                estBodyH = 108 + rows * 30;
+            }
+        } else if (data.kind == DiagnosticsData.KIND_STORAGE) {
+            int n = data.drives == null ? 0 : data.drives.size();
+            if (n == 0) {
+                JLabel none = new JLabel("No mounted drives found.");
+                none.setFont(Fnt.get(Font.PLAIN, 12f));
+                none.setForeground(Theme.TEXT3);
+                none.setAlignmentX(Component.LEFT_ALIGNMENT);
+                contentPanel.add(none);
+                estBodyH = 60;
+            } else {
+                for (SystemKit.DriveInfo d : data.drives) {
+                    contentPanel.add(makeMeterRow("Drive " + d.label,
+                            String.format(Locale.ENGLISH, "%.1f GB free / %.1f GB \u00B7 %.0f%%",
+                                    d.freeGb, d.totalGb, d.usedPct),
+                            d.usedPct, false));
+                }
+                estBodyH = 26 + n * 34;
+            }
+        } else if (data.kind == DiagnosticsData.KIND_BATTERY && data.battery != null) {
+            SystemKit.BatteryInfo b = data.battery;
+            if (b.hasBattery) {
+                contentPanel.add(makeMeterRow(b.statusLabel, b.pct + "%", b.pct, true));
+                if (!b.timeRemaining.isEmpty()) {
+                    JLabel rem = new JLabel(b.timeRemaining);
+                    rem.setFont(Fnt.get(Font.PLAIN, 11.5f));
+                    rem.setForeground(Theme.TEXT2);
+                    rem.setAlignmentX(Component.LEFT_ALIGNMENT);
+                    contentPanel.add(rem);
+                }
+                estBodyH = b.timeRemaining.isEmpty() ? 72 : 94;
+            } else {
+                JLabel ac = new JLabel(b.statusLabel);
+                ac.setFont(Fnt.get(Font.BOLD, 12.5f));
+                ac.setForeground(Theme.TEXT);
+                ac.setAlignmentX(Component.LEFT_ALIGNMENT);
+                JLabel sub = new JLabel("No internal battery detected.");
+                sub.setFont(Fnt.get(Font.PLAIN, 11.5f));
+                sub.setForeground(Theme.TEXT3);
+                sub.setBorder(new EmptyBorder(4, 0, 0, 0));
+                sub.setAlignmentX(Component.LEFT_ALIGNMENT);
+                contentPanel.add(ac);
+                contentPanel.add(sub);
+                estBodyH = 74;
+            }
+        } else if (data.kind == DiagnosticsData.KIND_NETWORK && data.network != null) {
+            SystemKit.NetworkInfo net = data.network;
+            JLabel top = new JLabel((net.connected ? "Connected \u00B7 " : "Offline \u00B7 ")
+                    + (net.ssid.isEmpty() ? "No active network" : net.ssid));
+            top.setFont(Fnt.get(Font.BOLD, 12.5f));
+            top.setForeground(net.connected ? Theme.TEXT : Theme.ERR);
+            top.setAlignmentX(Component.LEFT_ALIGNMENT);
+            contentPanel.add(top);
+
+            JLabel ip = new JLabel("IPv4: " + net.ipv4 + (net.ifaceName.isEmpty() ? "" : "   \u00B7   " + net.ifaceName));
+            ip.setFont(Fnt.get(Font.PLAIN, 11.5f));
+            ip.setForeground(Theme.TEXT2);
+            ip.setBorder(new EmptyBorder(6, 0, 0, 0));
+            ip.setAlignmentX(Component.LEFT_ALIGNMENT);
+            contentPanel.add(ip);
+            estBodyH = 78;
+        } else if (data.kind == DiagnosticsData.KIND_ORGANIZE && data.organize != null) {
+            FileOrganizer.OrganizeResult o = data.organize;
+            JLabel sum = new JLabel(o.summaryText);
+            sum.setFont(Fnt.get(Font.BOLD, 12f));
+            sum.setForeground(Theme.TEXT);
+            sum.setAlignmentX(Component.LEFT_ALIGNMENT);
+            contentPanel.add(sum);
+
+            if (o.counts != null && !o.counts.isEmpty()) {
+                JPanel chips = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4)) {
+                    @Override public Dimension getMaximumSize() { return new Dimension(CARD_W - 28, 72); }
+                };
+                chips.setOpaque(false);
+                chips.setAlignmentX(Component.LEFT_ALIGNMENT);
+                chips.setBorder(new EmptyBorder(6, 0, 6, 0));
+                for (Map.Entry<String, Integer> en : o.counts.entrySet()) {
+                    JLabel chip = new JLabel(en.getKey() + " \u00B7 " + en.getValue()) {
+                        @Override protected void paintComponent(Graphics g) {
+                            Graphics2D g2 = UiKit.aa(g);
+                            RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, getWidth() - 1f, getHeight() - 1f, 8f, 8f);
+                            g2.setColor(Theme.ELEVATED);
+                            g2.fill(rr);
+                            g2.setColor(Theme.BORDER);
+                            g2.draw(rr);
+                            g2.dispose();
+                            super.paintComponent(g);
+                        }
+                    };
+                    chip.setFont(Fnt.get(Font.BOLD, 10.5f));
+                    chip.setForeground(Theme.TEXT2);
+                    chip.setBorder(new EmptyBorder(3, 8, 3, 8));
+                    chips.add(chip);
+                }
+                contentPanel.add(chips);
+            }
+
+            if (o.hasUndo) {
+                JPanel foot = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 4)) {
+                    @Override public Dimension getMaximumSize() { return new Dimension(CARD_W - 28, 36); }
+                };
+                foot.setOpaque(false);
+                foot.setAlignmentX(Component.LEFT_ALIGNMENT);
+                JComponent undoBtn = new JComponent() {
+                    private boolean hover = false;
+                    {
+                        setName("diag-undo-organize");
+                        setPreferredSize(new Dimension(112, 26));
+                        setOpaque(false);
+                        setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                        setToolTipText("Restore moved files back to " + o.folderName);
+                        addMouseListener(new MouseAdapter() {
+                            @Override public void mouseEntered(MouseEvent e) { hover = true; repaint(); }
+                            @Override public void mouseExited(MouseEvent e)  { hover = false; repaint(); }
+                            @Override public void mouseClicked(MouseEvent e) {
+                                if (SwingUtilities.isLeftMouseButton(e) && onUndoOrganize != null) {
+                                    onUndoOrganize.accept(data);
+                                }
+                            }
+                        });
+                    }
+                    @Override protected void paintComponent(Graphics g) {
+                        Graphics2D g2 = UiKit.aa(g);
+                        int w = getWidth(), h = getHeight();
+                        RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 8f, 8f);
+                        g2.setColor(hover ? Theme.ACCENT : Theme.ELEVATED);
+                        g2.fill(rr);
+                        g2.setColor(hover ? Theme.ACCENT : Theme.BORDER);
+                        g2.draw(rr);
+                        g2.setFont(Fnt.get(Font.BOLD, 11f));
+                        g2.setColor(hover ? Theme.CTA_TEXT : Theme.TEXT);
+                        FontMetrics fm = g2.getFontMetrics();
+                        String lbl = "Undo Organize";
+                        g2.drawString(lbl, (w - fm.stringWidth(lbl)) / 2, (h + fm.getAscent() - fm.getDescent()) / 2);
+                        g2.dispose();
+                    }
+                };
+                foot.add(undoBtn);
+                contentPanel.add(foot);
+                estBodyH = (o.counts != null && o.counts.size() > 3) ? 168 : 140;
+            } else {
+                estBodyH = 68;
+            }
+        }
+
+        cardHeight = Math.min(MAX_CARD_H, Math.max(96, HEADER_H + 1 + estBodyH));
+        setPreferredSize(new Dimension(CARD_W + 2 * SH_X, cardHeight + SH_TOP + SH_BOT));
+        setSize(getPreferredSize());
+        setVisible(true);
+        contentPanel.revalidate();
+        contentScroll.revalidate();
+        revalidate();
+        repaint();
+    }
+
+    void hidePopover() {
+        if (!isVisible()) return;
+        setVisible(false);
+        revalidate();
+        repaint();
+    }
+}
+
+@SuppressWarnings("serial")
+class LiquidGlassSheet extends JPanel {
+    private static final int RADIUS = 24;
+    private static final int BLUR_RADIUS = 7;
+
+    private final Component backdropSource;
+    private final JLabel promptPillLbl = new JLabel("");
+    private final JPanel promptPillBox;
+    private final ProtonIDE.IdePill copyBtn = new ProtonIDE.IdePill("Copy", ProtonIDE.IdePill.GLASS);
+    private final ProtonIDE.IdePill openIdeBtn = new ProtonIDE.IdePill("Open in IDE", ProtonIDE.IdePill.CYAN);
+    private final JTextPane bodyPane = new JTextPane();
+    private final JScrollPane bodyScroll;
+    private final javax.swing.Timer blurTimer;
+    private final javax.swing.Timer animTimer;
+    private javax.swing.Timer copyResetTimer;
+
+    // 1/4-res separable box blur buffers (reused across frames, zero steady-state GC)
+    private BufferedImage downSrc, blurDst;
+    private int[] pxA, pxB;
+    private int blurW = -1, blurH = -1;
+
+    private String currentPrompt = "";
+    private String currentAnswer = "";
+    private Runnable onDismiss;
+    private java.util.function.Consumer<String> onOpenIde;
+
+    private float animProgress = 0f;
+    private boolean dismissing = false;
+    private long animLastNanos = 0L;
+
+    LiquidGlassSheet(Component backdropSource) {
+        this.backdropSource = backdropSource;
+        setOpaque(false);
+        setLayout(new BorderLayout());
+        setVisible(false);
+        setBorder(new EmptyBorder(12, 16, 14, 16));
+
+        JPanel header = new JPanel(new BorderLayout(10, 0));
+        header.setOpaque(false);
+        header.setPreferredSize(new Dimension(100, 38));
+        header.setBorder(new EmptyBorder(2, 4, 8, 2));
+
+        JPanel headLeft = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4));
+        headLeft.setOpaque(false);
+        copyBtn.setCustomIcon(ProtonIDE.CLIP_ICON);
+        copyBtn.addActionListener(e -> copyBody());
+        openIdeBtn.addActionListener(e -> {
+            if (onOpenIde != null && !currentAnswer.isEmpty()) onOpenIde.accept(currentAnswer);
+        });
+        openIdeBtn.setVisible(false);
+        headLeft.add(copyBtn);
+        headLeft.add(openIdeBtn);
+
+        promptPillLbl.setFont(Fnt.get(Font.PLAIN, 11.5f));
+        promptPillLbl.setForeground(new Color(0xCBD5E1));
+        promptPillLbl.setBorder(new EmptyBorder(4, 11, 4, 11));
+        promptPillBox = new JPanel(new BorderLayout()) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, h, h);
+                g2.setColor(new Color(14, 18, 32, 185));
+                g2.fill(rr);
+                g2.setColor(new Color(255, 255, 255, 36));
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(rr);
+                g2.dispose();
+            }
+        };
+        promptPillBox.setOpaque(false);
+        promptPillBox.add(promptPillLbl, BorderLayout.CENTER);
+
+        JComponent closeBtn = new JComponent() {
+            private boolean hover = false;
+            {
+                setName("glass-close-btn");
+                setPreferredSize(new Dimension(28, 28));
+                setMinimumSize(new Dimension(28, 28));
+                setMaximumSize(new Dimension(28, 28));
+                setOpaque(false);
+                setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                setToolTipText("Close (Esc)");
+                addMouseListener(new MouseAdapter() {
+                    @Override public void mouseEntered(MouseEvent e) { hover = true; repaint(); }
+                    @Override public void mouseExited(MouseEvent e)  { hover = false; repaint(); }
+                    @Override public void mouseClicked(MouseEvent e) {
+                        if (SwingUtilities.isLeftMouseButton(e)) {
+                            if (onDismiss != null) onDismiss.run();
+                            else dismiss(false);
+                        }
+                    }
+                });
+            }
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                Ellipse2D.Float orbBtn = new Ellipse2D.Float(0.5f, 0.5f, w - 1f, h - 1f);
+                g2.setColor(hover ? new Color(255, 255, 255, 42) : new Color(255, 255, 255, 20));
+                g2.fill(orbBtn);
+                g2.setColor(hover ? new Color(255, 255, 255, 110) : new Color(255, 255, 255, 44));
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(orbBtn);
+                UiKit.paintCloseX(g2, w / 2f, h / 2f, 4.3f,
+                        hover ? Color.WHITE : new Color(0xE2E8F0), 1.5f);
+                g2.dispose();
+            }
+        };
+
+        JPanel headRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 3));
+        headRight.setOpaque(false);
+        headRight.add(promptPillBox);
+        headRight.add(closeBtn);
+
+        header.add(headLeft, BorderLayout.WEST);
+        header.add(headRight, BorderLayout.EAST);
+
+        bodyPane.setEditable(false);
+        bodyPane.setOpaque(false);
+        bodyPane.setForeground(new Color(0xD8E0F0));
+        bodyPane.setFont(Fnt.get(Font.PLAIN, 14f));
+        bodyPane.setBorder(new EmptyBorder(4, 10, 18, 10));
+        bodyPane.setCaretColor(new Color(0, 0, 0, 0));
+
+        bodyScroll = new JScrollPane(bodyPane,
+                ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+                ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER) {
+            @Override public void paint(Graphics g) {
+                super.paint(g);
+                JScrollBar vsb = getVerticalScrollBar();
+                if (vsb != null && vsb.isVisible() && vsb.getValue() + vsb.getVisibleAmount() < vsb.getMaximum() - 4) {
+                    Graphics2D g2 = (Graphics2D) g.create();
+                    int w = getWidth(), h = getHeight();
+                    g2.setPaint(new GradientPaint(0, h - 24f, new Color(10, 14, 26, 0),
+                            0, h, new Color(10, 14, 26, 155)));
+                    g2.fillRect(0, h - 24, w, 24);
+                    g2.dispose();
+                }
+            }
+        };
+        bodyScroll.setBorder(BorderFactory.createEmptyBorder());
+        bodyScroll.setViewportBorder(BorderFactory.createEmptyBorder());
+        bodyScroll.setOpaque(false);
+        bodyScroll.getViewport().setOpaque(false);
+        bodyScroll.getVerticalScrollBar().setUI(new ProtonIDE.DarkScrollBarUI(new Color(0x111524)));
+        bodyScroll.getVerticalScrollBar().setUnitIncrement(16);
+
+        add(header, BorderLayout.NORTH);
+        add(bodyScroll, BorderLayout.CENTER);
+
+        blurTimer = new javax.swing.Timer(36, e -> {
+            if (!isVisible()) { stopTimers(); return; }
+            refreshLiveBlur();
+            repaint();
+        });
+        blurTimer.setCoalesce(true);
+
+        animTimer = new javax.swing.Timer(16, e -> stepAnim());
+        animTimer.setCoalesce(true);
+    }
+
+    static boolean shouldOpenForReply(String reply) {
+        if (reply == null) return false;
+        String t = reply.trim();
+        if (t.isEmpty()) return false;
+        String low = t.toLowerCase(Locale.ROOT);
+        if (low.equals("done.") || low.equals("aborted.")
+                || low.startsWith("sorry, i didn't quite get that")) return false;
+        if (t.length() > 260) return true;
+        int lineBreaks = 0;
+        for (int i = 0; i < t.length(); i++) {
+            if (t.charAt(i) == '\n') {
+                lineBreaks++;
+                if (lineBreaks > 2) return true;
+            }
+        }
+        if (t.contains("```")) return true;
+        for (String rawLine : t.split("\\r?\\n")) {
+            String ln = rawLine.trim();
+            if (ln.matches("^(?:#{1,6}\\s+|[-*+]\\s+|\\d+[.)]\\s+).*")) return true;
+        }
+        return false;
+    }
+
+    boolean isDismissing() { return dismissing; }
+
+    void stopTimers() {
+        if (blurTimer.isRunning()) blurTimer.stop();
+        if (animTimer.isRunning()) animTimer.stop();
+    }
+
+    void openWith(String prompt, String answer, Runnable onDismiss,
+                  java.util.function.Consumer<String> onOpenIde) {
+        this.currentPrompt = prompt == null ? "" : prompt.trim();
+        this.currentAnswer = answer == null ? "" : answer.trim();
+        this.onDismiss = onDismiss;
+        this.onOpenIde = onOpenIde;
+
+        String pShort = currentPrompt.replaceAll("\\s+", " ");
+        if (pShort.length() > 42) pShort = pShort.substring(0, 39) + "\u2026";
+        promptPillLbl.setText(pShort.isEmpty() ? "Answer" : pShort);
+        promptPillBox.setVisible(!pShort.isEmpty());
+
+        copyBtn.setText("Copy");
+        copyBtn.setCustomIcon(ProtonIDE.CLIP_ICON);
+        copyBtn.setVariant(ProtonIDE.IdePill.GLASS);
+        openIdeBtn.setVisible(onOpenIde != null && ClipboardResultCard.looksLikeCodeResult(currentAnswer));
+
+        renderFormattedMarkdown(bodyPane.getStyledDocument(), currentAnswer);
+        bodyPane.setCaretPosition(0);
+        SwingUtilities.invokeLater(() -> bodyScroll.getVerticalScrollBar().setValue(0));
+
+        dismissing = false;
+        if (!isVisible()) animProgress = 0f;
+        animLastNanos = System.nanoTime();
+        setVisible(true);
+        refreshLiveBlur();
+        if (!animTimer.isRunning()) animTimer.start();
+        if (!blurTimer.isRunning()) blurTimer.start();
+        repaint();
+    }
+
+    void dismiss(boolean immediate) {
+        if (!isVisible()) return;
+        if (immediate) {
+            stopTimers();
+            animProgress = 0f;
+            dismissing = false;
+            setVisible(false);
+            return;
+        }
+        dismissing = true;
+        animLastNanos = System.nanoTime();
+        if (!animTimer.isRunning()) animTimer.start();
+    }
+
+    private void copyBody() {
+        if (currentAnswer.isEmpty()) return;
+        try {
+            Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(currentAnswer), null);
+            copyBtn.setText("Copied \u2713");
+            copyBtn.setCustomIcon(ProtonIDE.CHECK_ICON);
+            copyBtn.setVariant(ProtonIDE.IdePill.SUCCESS);
+            if (copyResetTimer != null) copyResetTimer.stop();
+            copyResetTimer = new javax.swing.Timer(1800, e -> {
+                copyBtn.setText("Copy");
+                copyBtn.setCustomIcon(ProtonIDE.CLIP_ICON);
+                copyBtn.setVariant(ProtonIDE.IdePill.GLASS);
+            });
+            copyResetTimer.setRepeats(false);
+            copyResetTimer.start();
+        } catch (Throwable ignored) {}
+    }
+
+    private void stepAnim() {
+        long now = System.nanoTime();
+        double dt = animLastNanos == 0L ? 0.016 : Math.min(0.05, Math.max(0.001, (now - animLastNanos) / 1e9));
+        animLastNanos = now;
+        float speed = dismissing ? 4.5f : 3.85f; // ~260ms smooth entrance
+        animProgress += (dismissing ? -1f : 1f) * (float) (dt * speed);
+        if (!dismissing && animProgress >= 1f) {
+            animProgress = 1f;
+            animTimer.stop();
+        } else if (dismissing && animProgress <= 0f) {
+            animProgress = 0f;
+            dismissing = false;
+            stopTimers();
+            setVisible(false);
+        }
+        repaint();
+    }
+
+    private static float easeOutCubic(float u) {
+        float c = Math.max(0f, Math.min(1f, u));
+        float inv = 1f - c;
+        return 1f - inv * inv * inv;
+    }
+
+    void refreshLiveBlur() {
+        int w = getWidth(), h = getHeight();
+        if (w < 16 || h < 16 || backdropSource == null || !backdropSource.isShowing()) return;
+        int bw = Math.max(8, w / 4);
+        int bh = Math.max(8, h / 4);
+        if (downSrc == null || blurW != bw || blurH != bh) {
+            downSrc = new BufferedImage(bw, bh, BufferedImage.TYPE_INT_ARGB);
+            blurDst = new BufferedImage(bw, bh, BufferedImage.TYPE_INT_ARGB);
+            pxA = new int[bw * bh];
+            pxB = new int[bw * bh];
+            blurW = bw;
+            blurH = bh;
+        }
+        try {
+            Point rel = SwingUtilities.convertPoint(this, 0, 0, backdropSource);
+            Graphics2D bg = downSrc.createGraphics();
+            bg.setColor(new Color(0x04060C));
+            bg.fillRect(0, 0, bw, bh);
+            bg.scale(0.25, 0.25);
+            bg.translate(-rel.x, -rel.y);
+            backdropSource.paint(bg);
+            bg.dispose();
+
+            downSrc.getRGB(0, 0, bw, bh, pxA, 0, bw);
+            boxBlurH(pxA, pxB, bw, bh, BLUR_RADIUS);
+            boxBlurV(pxB, pxA, bw, bh, BLUR_RADIUS);
+            blurDst.setRGB(0, 0, bw, bh, pxA, 0, bw);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void boxBlurH(int[] src, int[] dst, int w, int h, int rad) {
+        int win = rad * 2 + 1;
+        for (int y = 0; y < h; y++) {
+            int row = y * w;
+            int sr = 0, sg = 0, sb = 0;
+            for (int k = -rad; k <= rad; k++) {
+                int c = src[row + Math.max(0, Math.min(w - 1, k))];
+                sr += (c >> 16) & 255; sg += (c >> 8) & 255; sb += c & 255;
+            }
+            for (int x = 0; x < w; x++) {
+                dst[row + x] = 0xFF000000 | ((sr / win) << 16) | ((sg / win) << 8) | (sb / win);
+                int outX = Math.max(0, x - rad);
+                int inX  = Math.min(w - 1, x + rad + 1);
+                int cOut = src[row + outX], cIn = src[row + inX];
+                sr += ((cIn >> 16) & 255) - ((cOut >> 16) & 255);
+                sg += ((cIn >> 8)  & 255) - ((cOut >> 8)  & 255);
+                sb += (cIn & 255) - (cOut & 255);
+            }
+        }
+    }
+
+    private static void boxBlurV(int[] src, int[] dst, int w, int h, int rad) {
+        int win = rad * 2 + 1;
+        for (int x = 0; x < w; x++) {
+            int sr = 0, sg = 0, sb = 0;
+            for (int k = -rad; k <= rad; k++) {
+                int c = src[Math.max(0, Math.min(h - 1, k)) * w + x];
+                sr += (c >> 16) & 255; sg += (c >> 8) & 255; sb += c & 255;
+            }
+            for (int y = 0; y < h; y++) {
+                dst[y * w + x] = 0xFF000000 | ((sr / win) << 16) | ((sg / win) << 8) | (sb / win);
+                int outY = Math.max(0, y - rad);
+                int inY  = Math.min(h - 1, y + rad + 1);
+                int cOut = src[outY * w + x], cIn = src[inY * w + x];
+                sr += ((cIn >> 16) & 255) - ((cOut >> 16) & 255);
+                sg += ((cIn >> 8)  & 255) - ((cOut >> 8)  & 255);
+                sb += (cIn & 255) - (cOut & 255);
+            }
+        }
+    }
+
+    private static void renderFormattedMarkdown(StyledDocument doc, String text) {
+        try {
+            doc.remove(0, doc.getLength());
+            SimpleAttributeSet base = new SimpleAttributeSet();
+            StyleConstants.setFontFamily(base, Fnt.FAM);
+            StyleConstants.setFontSize(base, 14);
+            StyleConstants.setForeground(base, new Color(0xD8E0F0));
+
+            SimpleAttributeSet bold = new SimpleAttributeSet(base);
+            StyleConstants.setBold(bold, true);
+            StyleConstants.setForeground(bold, new Color(0xF8FAFC));
+
+            SimpleAttributeSet heading = new SimpleAttributeSet(bold);
+            StyleConstants.setFontSize(heading, 16);
+
+            SimpleAttributeSet para = new SimpleAttributeSet();
+            StyleConstants.setLineSpacing(para, 0.20f);
+            StyleConstants.setSpaceBelow(para, 6f);
+
+            String[] lines = (text == null ? "" : text).replace("\r\n", "\n").split("\n", -1);
+            for (int i = 0; i < lines.length; i++) {
+                String raw = lines[i];
+                String trim = raw.trim();
+                int pStart = doc.getLength();
+                if (trim.isEmpty()) {
+                    doc.insertString(doc.getLength(), "\n", base);
+                    continue;
+                }
+                boolean isHead = trim.startsWith("#");
+                if (isHead) {
+                    String hTxt = trim.replaceFirst("^#+\\s*", "").replace("**", "");
+                    doc.insertString(doc.getLength(), hTxt + (i + 1 < lines.length ? "\n" : ""), heading);
+                } else {
+                    String work = trim;
+                    if (work.matches("^[-*]\\s+.*")) {
+                        work = "\u2022  " + work.substring(2).trim();
+                    }
+                    int pos = 0;
+                    while (pos < work.length()) {
+                        int st = work.indexOf("**", pos);
+                        if (st < 0) {
+                            doc.insertString(doc.getLength(), work.substring(pos), base);
+                            break;
+                        }
+                        if (st > pos) doc.insertString(doc.getLength(), work.substring(pos, st), base);
+                        int en = work.indexOf("**", st + 2);
+                        if (en < 0) {
+                            doc.insertString(doc.getLength(), work.substring(st), base);
+                            break;
+                        }
+                        doc.insertString(doc.getLength(), work.substring(st + 2, en), bold);
+                        pos = en + 2;
+                    }
+                    if (i + 1 < lines.length) doc.insertString(doc.getLength(), "\n", base);
+                }
+                doc.setParagraphAttributes(pStart, Math.max(1, doc.getLength() - pStart), para, false);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    @Override public void paint(Graphics g) {
+        float ease = easeOutCubic(animProgress);
+        if (ease <= 0.01f) return;
+        int w = getWidth(), h = getHeight();
+        if (w < 8 || h < 8) return;
+        int slideY = Math.round((1f - ease) * 22f);
+
+        Graphics2D g2 = UiKit.aa(g);
+        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, ease));
+        g2.translate(0, slideY);
+
+        RoundRectangle2D sheetShape = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, RADIUS, RADIUS);
+        Shape prevClip = g2.getClip();
+        g2.clip(sheetShape);
+
+        // Live 2-pass blurred backdrop orb & horizon glow
+        if (blurDst != null) {
+            g2.drawImage(blurDst, 0, 0, w, h, null);
+        } else {
+            g2.setColor(new Color(10, 14, 26, 215));
+            g2.fillRect(0, 0, w, h);
+        }
+
+        // Translucent dark liquid-glass tint rgba(10, 14, 26, 0.56)
+        g2.setColor(new Color(10, 14, 26, 143));
+        g2.fillRect(0, 0, w, h);
+
+        // Diagonal top-third glass sheen highlight (fills whole sheet smoothly to zero alpha, zero seam)
+        Color sheenTint = Theme.mix(Color.WHITE, Theme.ACTIVE_TINT, 0.25f);
+        g2.setPaint(new GradientPaint(0, 0, Theme.alpha(sheenTint, 0.12),
+                w * 0.42f, h * 0.38f, new Color(255, 255, 255, 0)));
+        g2.fillRect(0, 0, w, h);
+
+        g2.setClip(prevClip);
+
+        // Children (header pills, close button, scrollable body)
+        super.paintChildren(g2);
+
+        // Crisp 1.2px specular liquid-glass border
+        Color rimBot = Theme.alpha(Theme.mix(Theme.ACCENT, new Color(0x78B4FF), 0.45f), 0.22);
+        g2.setPaint(new GradientPaint(0, 0, new Color(255, 255, 255, 76), w, h, rimBot));
+        g2.setStroke(new BasicStroke(1.2f));
+        g2.draw(sheetShape);
+        g2.dispose();
+    }
+}
+
+@SuppressWarnings("serial")
 class StagePanel extends JPanel {
     final HeadlinePanel headline;
     final OrbPanel      orb;
@@ -6453,70 +9356,26 @@ class StagePanel extends JPanel {
         orb      = new OrbPanel(s);
         status   = new StatusPanel(s);
 
-        add(headline, BorderLayout.NORTH);
-        add(orb,      BorderLayout.CENTER);
-        add(status,   BorderLayout.SOUTH);
+        add(orb,    BorderLayout.CENTER);
+        add(status, BorderLayout.SOUTH);
     }
 }
 
 
 @SuppressWarnings("serial")
 class HeadlinePanel extends JPanel {
-    private final S s;
-    private static final String S1 = "AI Powered ";
-    private static final String S2 = "Voice Control";
-    private static final String S3 = " and Instant Assistance";
-
     HeadlinePanel(S s) {
-        this.s = s;
         setOpaque(false);
-        setPreferredSize(new Dimension(100, 32));
+        setPreferredSize(new Dimension(0, 0));
     }
-
-    protected void paintComponent(Graphics g) {
-        Graphics2D g2 = UiKit.aa(g);
-        FontRenderContext frc = g2.getFontRenderContext();
-
-        float base = 19.0f;
-        Font fDim = Fnt.get(Font.PLAIN, base);
-        Font fAcc = Fnt.get(Font.BOLD, base);
-        TextLayout l1 = new TextLayout(S1, fDim, frc);
-        TextLayout l2 = new TextLayout(S2, fAcc, frc);
-        TextLayout l3 = new TextLayout(S3, fDim, frc);
-        double total = l1.getAdvance() + l2.getAdvance() + l3.getAdvance();
-        double avail = getWidth() - 48;
-        if (total > avail && avail > 50) {
-            float scale = (float)(avail / total);
-            base *= scale;
-            fDim = Fnt.get(Font.PLAIN, base);
-            fAcc = Fnt.get(Font.BOLD, base);
-            l1 = new TextLayout(S1, fDim, frc);
-            l2 = new TextLayout(S2, fAcc, frc);
-            l3 = new TextLayout(S3, fDim, frc);
-            total = l1.getAdvance() + l2.getAdvance() + l3.getAdvance();
-        }
-        double x = (getWidth() - total) / 2.0;
-        double y = getHeight() / 2.0 + (l1.getAscent() - l1.getDescent()) / 2.0;
-
-        float tp = s.thinkPhase;
-        g2.setColor(Theme.mix(Theme.TEXT2, Theme.TEXT, tp * 0.35f));
-        g2.fill(l1.getOutline(AffineTransform.getTranslateInstance(x, y)));
-        g2.fill(l3.getOutline(AffineTransform.getTranslateInstance(
-            x + l1.getAdvance() + l2.getAdvance(), y)));
-
-        Shape accShape = l2.getOutline(AffineTransform.getTranslateInstance(
-            x + l1.getAdvance(), y));
-        g2.setColor(Theme.TEXT);
-        g2.fill(accShape);
-        g2.dispose();
-    }
+    @Override protected void paintComponent(Graphics g) {}
 }
 
 @SuppressWarnings("serial")
 class OrbPanel extends JPanel {
     private final S s;
 
-    // Siri wake overlay: 0..1 bloom factor + mini-chrome suppression.
+    // Siri wake overlay: 0..1 bloom factor + chrome suppression.
     private float activation = 1f;
     private boolean siriMode = false;
 
@@ -6527,419 +9386,329 @@ class OrbPanel extends JPanel {
     float getActivation() { return activation; }
     void setSiriMode(boolean on) { siriMode = on; }
 
-    private static final int LATN = 22, LONN = 36, STRIDE = LONN + 1;
-    private static final int COUNT = (LATN + 1) * STRIDE;
-    private static final int BUCKETS = 8;
-    private static final float[] BUCKET_ALPHA = {
-        0.024f, 0.045f, 0.080f, 0.140f, 0.230f, 0.370f, 0.590f, 0.850f };
+    // Per-pixel 3D Liquid-Glass Fluid Shader buffer & trig LUTs (locked 60 FPS, zero GC)
+    private static final int BUF      = 160;
+    private static final int LUT_N    = 4096;
+    private static final int LUT_MASK = LUT_N - 1;
+    private static final float TWO_PI = (float) (Math.PI * 2.0);
+    private static final float HALF_PI = (float) (Math.PI * 0.5);
+    private static final float RAD_TO_LUT = LUT_N / TWO_PI;
+    private static final float[] SIN_LUT  = new float[LUT_N];
+    private static final int EXP_N    = 512;
+    private static final float EXP_MAX = 5.0f;
+    private static final float[] EXP_LUT = new float[EXP_N];
 
-    // Cached paints -- recreated only when R/bounds/palette shift.
-    private RadialGradientPaint bloomPaint, rimPaint, corePaint;
-    private LinearGradientPaint wirePaint;
-    private double cacheR = -1, cacheCx = -1, cacheCy = -1, cacheMaxR = -1;
-    private float cacheLvl = -1, cacheTp = -1;
-    private boolean cacheMic = false;
-    private int cacheAccentRgb = 0;
-    // Reused shapes -- zero per-frame allocation for blits.
-    private final Ellipse2D.Double bloomEllipse = new Ellipse2D.Double();
-    private final Ellipse2D.Double rimEllipse = new Ellipse2D.Double();
-    private final Ellipse2D.Double coreEllipse = new Ellipse2D.Double();
-    private final Ellipse2D.Double ringEllipse = new Ellipse2D.Double();
-    private final Ellipse2D.Double dotEllipse = new Ellipse2D.Double();
-    private final Ellipse2D.Double haloEllipse = new Ellipse2D.Double();
-    private final Rectangle2D.Double dustRect = new Rectangle2D.Double();
+    static {
+        for (int i = 0; i < LUT_N; i++) {
+            SIN_LUT[i] = (float) Math.sin((i * TWO_PI) / LUT_N);
+        }
+        for (int i = 0; i < EXP_N; i++) {
+            float d = (i / (float) (EXP_N - 1)) * EXP_MAX;
+            EXP_LUT[i] = (float) Math.exp(-d);
+        }
+    }
 
-    private final float[] px = new float[COUNT];
-    private final float[] py = new float[COUNT];
-    private final float[] pz = new float[COUNT];
-    private final Path2D.Float[] buckets = new Path2D.Float[BUCKETS];
-    private final Path2D.Float frontOrbit = new Path2D.Float();
-    private final Path2D.Float backOrbit  = new Path2D.Float();
+    private static float fastSin(float a) {
+        int idx = (int) (a * RAD_TO_LUT);
+        if (a < 0f) idx--;
+        return SIN_LUT[idx & LUT_MASK];
+    }
 
-    private static final int DUST_N = 320;
-    private final double[] dth = new double[DUST_N];
-    private final double[] dph = new double[DUST_N];
-    private final double[] drr = new double[DUST_N];
-    private final double[] dsp = new double[DUST_N];
-    private final double[] dsz = new double[DUST_N];
-    private final double[] dal = new double[DUST_N];
+    private static float fastCos(float a) {
+        return fastSin(a + HALF_PI);
+    }
 
-    private static final double[][] ORBITS = {
-        {1.18,  1.15,  0.22,  1.0, 0.54, 1.00},
-        {1.36, -0.70,  1.30, -1.7, 0.38, 0.90},
-        {1.15,  0.35, -2.05,  2.4, 0.62, 1.20}
-    };
-    private static final double TILT  = -0.34;
-    private static final double PERSP = 10.0;
+    private static float fastExpNeg(float d) {
+        if (d <= 0f) return 1f;
+        if (d >= EXP_MAX) return 0f;
+        return EXP_LUT[(int) (d * ((EXP_N - 1) / EXP_MAX))];
+    }
+
+    private static float smoothstep(float e0, float e1, float x) {
+        float t = Math.max(0f, Math.min(1f, (x - e0) / (e1 - e0)));
+        return t * t * (3f - 2f * t);
+    }
+
+    private final BufferedImage orbImg = new BufferedImage(BUF, BUF, BufferedImage.TYPE_INT_ARGB);
+    private final int[] pixels = ((DataBufferInt) orbImg.getRaster().getDataBuffer()).getData();
+
+    // Delta-time physics & smoothed state parameters
+    private long lastPhysicsNanos = 0L;
+    private float shaderTime  = 0f;
+    private float smoothLvl   = 0f;
+    private float smoothTp    = 0f;
+    private float smoothMic   = 0f;
+    private float smoothSpeak = 0f;
+
+    // Auto-pausing timer
+    private final javax.swing.Timer loopTimer;
+    private volatile boolean externalPause = false;
 
     OrbPanel(S s) {
         this.s = s;
         setOpaque(false);
-        for (int i = 0; i < BUCKETS; i++) buckets[i] = new Path2D.Float();
-        Random rnd = new Random(20240817L);
-        for (int k = 0; k < DUST_N; k++) {
-            double u = rnd.nextDouble() * 2 - 1;
-            dth[k] = Math.acos(u);
-            dph[k] = rnd.nextDouble() * Math.PI * 2;
-            drr[k] = 1.06 + rnd.nextDouble() * 0.46;
-            dsp[k] = 0.10 + rnd.nextDouble() * 0.40;
-            dsz[k] = 0.60 + rnd.nextDouble() * 1.00;
-            dal[k] = 0.10 + rnd.nextDouble() * 0.55;
-        }
+
+        loopTimer = new javax.swing.Timer(16, e -> {
+            if (!shouldAnimate()) {
+                stopLoopTimer();
+                return;
+            }
+            repaint();
+        });
+        loopTimer.setCoalesce(true);
+
+        addHierarchyListener(e -> {
+            if ((e.getChangeFlags() & HierarchyEvent.SHOWING_CHANGED) != 0) {
+                if (shouldAnimate()) resumeLoop();
+                else pauseLoop();
+            }
+        });
     }
 
-    private static double surfaceNoise(double theta, double phi, double t) {
-        double n = 0;
-        n += Math.sin(theta * 3.1 - t * 0.90) * Math.cos(phi * 2.4 + t * 0.55) * 0.54;
-        n += Math.sin(phi * 3.7 + t * 1.15) * Math.sin(theta * 2.2 - t * 0.40) * 0.40;
-        n += Math.sin(theta * 5.4 + phi * 2.1 - t * 1.50) * 0.25;
-        n += Math.cos(phi * 6.2 - theta * 4.1 + t * 1.90) * 0.15;
-        n += Math.sin(theta * 8.3 + t * 2.40) * 0.08;
-        return n * 0.70;
+    private boolean shouldAnimate() {
+        if (externalPause || !isShowing()) return false;
+        Window w = SwingUtilities.getWindowAncestor(this);
+        if (w instanceof Frame && ((((Frame) w).getExtendedState() & Frame.ICONIFIED) != 0)) return false;
+        return true;
     }
 
-    private int bucketOf(float z) {
-        int b = (int) (((z + 1) * 0.5) * BUCKETS);
-        if (b < 0) b = 0;
-        else if (b >= BUCKETS) b = BUCKETS - 1;
-        return b;
+    private void stopLoopTimer() {
+        if (loopTimer.isRunning()) loopTimer.stop();
     }
 
-    // Reused strokes -- avoids per-frame BasicStroke allocation.
-    private static final BasicStroke RING_STROKE = new BasicStroke(1.2f);
-    private static final BasicStroke GLOW_STROKE = new BasicStroke(3.6f,
-            BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND);
-    private static final BasicStroke WIRE_STROKE = new BasicStroke(0.90f,
-            BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND);
+    void pauseLoop() {
+        externalPause = true;
+        stopLoopTimer();
+    }
+
+    void resumeLoop() {
+        externalPause = false;
+        lastPhysicsNanos = System.nanoTime();
+        if (isShowing() && !loopTimer.isRunning()) loopTimer.start();
+    }
+
+    boolean isLoopRunning() { return loopTimer.isRunning(); }
 
     void invalidatePaints() {
-        cacheAccentRgb = 0;
-        bloomPaint = null;
-        rimPaint = null;
-        corePaint = null;
-        wirePaint = null;
         repaint();
     }
 
-    private void ensureCachedPaints(double cx, double cy, double R, double maxSafeR,
-                                    float lvl, float tp, boolean micOn) {
-        int accRgb = Theme.ACCENT.getRGB();
-        boolean stale = bloomPaint == null || rimPaint == null || corePaint == null || wirePaint == null
-                || Math.abs(R - cacheR) > 2.0
-                || Math.abs(maxSafeR - cacheMaxR) > 2.0
-                || Math.abs(cx - cacheCx) > 2.0 || Math.abs(cy - cacheCy) > 2.0
-                || Math.abs(lvl - cacheLvl) > 0.05f || Math.abs(tp - cacheTp) > 0.05f
-                || micOn != cacheMic
-                || accRgb != cacheAccentRgb;
-        if (!stale) return;
-        Color baseTint = micOn ? Theme.CYAN_BRIGHT : Theme.mix(Theme.ACCENT, Theme.ACCENT_BLUE, 0.35f);
-        Color secTint  = micOn ? Theme.ACCENT : Theme.ACCENT_INDIGO;
+    private void stepPhysics() {
+        long now = System.nanoTime();
+        if (lastPhysicsNanos == 0L) lastPhysicsNanos = now;
+        float dt = (float) ((now - lastPhysicsNanos) / 1e9);
+        if (dt < 0f) dt = 0.016f;
+        if (dt > 0.05f) dt = 0.05f;
+        lastPhysicsNanos = now;
 
-        double bloomR = Math.min(R * 1.38, maxSafeR);
-        bloomPaint = new RadialGradientPaint(
-            new Point2D.Double(cx, cy), (float) bloomR,
-            new float[]{0f, 0.46f, 0.84f, 1f},
-            new Color[]{
-                new Color(baseTint.getRed(), baseTint.getGreen(), baseTint.getBlue(),
-                        Theme.clamp255(255 * (0.14 + lvl * 0.20 + tp * 0.10))),
-                new Color(secTint.getRed(), secTint.getGreen(), secTint.getBlue(),
-                        Theme.clamp255(255 * (0.055 + lvl * 0.10 + tp * 0.05))),
-                new Color(secTint.getRed(), secTint.getGreen(), secTint.getBlue(), 0),
-                new Color(0, 0, 0, 0)});
-        double rimR = Math.min(R * 1.22, maxSafeR);
-        rimPaint = new RadialGradientPaint(
-            new Point2D.Double(cx, cy), (float) rimR,
-            new float[]{0f, 0.56f, 0.72f, 0.88f, 1f},
-            new Color[]{
-                new Color(0, 0, 0, 0),
-                new Color(0, 0, 0, 0),
-                new Color(baseTint.getRed(), baseTint.getGreen(), baseTint.getBlue(),
-                        Theme.clamp255(255 * (0.10 + lvl * 0.14 + tp * 0.07))),
-                new Color(secTint.getRed(), secTint.getGreen(), secTint.getBlue(),
-                        Theme.clamp255(255 * (0.04 + lvl * 0.07))),
-                new Color(0, 0, 0, 0)});
-        double coreR = Math.min(R * 1.00, maxSafeR);
-        Color coreHi = Theme.mix(Color.WHITE, Theme.ACTIVE_TINT, 0.45f);
-        corePaint = new RadialGradientPaint(
-            new Point2D.Double(cx - R * 0.10, cy - R * 0.12), (float) coreR,
-            new float[]{0f, 0.48f, 0.92f, 1f},
-            new Color[]{
-                new Color(coreHi.getRed(), coreHi.getGreen(), coreHi.getBlue(),
-                        Theme.clamp255(255 * (0.12 + lvl * 0.15 + tp * 0.09))),
-                new Color(secTint.getRed(), secTint.getGreen(), secTint.getBlue(),
-                        Theme.clamp255(255 * (0.055 + lvl * 0.09 + tp * 0.05))),
-                new Color(secTint.getRed(), secTint.getGreen(), secTint.getBlue(), 0),
-                new Color(0, 0, 0, 0)});
-        Color[] pal = Theme.palette(tp);
-        if (micOn) {
-            for (int i = 0; i < pal.length; i++) {
-                pal[i] = Theme.mix(pal[i], Theme.CYAN_BRIGHT, 0.42f + (i / (float) Math.max(1, pal.length - 1)) * 0.30f);
-            }
-        }
-        wirePaint = new LinearGradientPaint(
-            new Point2D.Double(cx - R * 1.12, cy - R * 1.12),
-            new Point2D.Double(cx + R * 1.12, cy + R * 1.12),
-            Theme.PAL_FR, pal);
-        cacheR = R; cacheCx = cx; cacheCy = cy; cacheMaxR = maxSafeR; cacheLvl = lvl; cacheTp = tp; cacheMic = micOn;
-        cacheAccentRgb = accRgb;
+        float rawLvl = Math.max(0f, Math.min(1f, s.level));
+        float lvlRate = Math.min(1f, dt * (rawLvl > smoothLvl ? 16f : 8f));
+        smoothLvl += (rawLvl - smoothLvl) * lvlRate;
+
+        float rawTp = Math.max(0f, Math.min(1f, s.thinkPhase));
+        smoothTp += (rawTp - smoothTp) * Math.min(1f, dt * 6f);
+
+        float tgtMic = s.micActive ? 1f : 0f;
+        smoothMic += (tgtMic - smoothMic) * Math.min(1f, dt * 8f);
+
+        float tgtSpk = s.speaking ? 1f : 0f;
+        smoothSpeak += (tgtSpk - smoothSpeak) * Math.min(1f, dt * 8f);
+
+        // State-driven liquid speed: Standby 1.0x, Listening 1.8x, Thinking 2.6x, Speaking 1.5x + audio level
+        float speedMul = 1.0f
+                + 0.80f * smoothMic
+                + 1.60f * smoothTp
+                + 0.50f * smoothSpeak
+                + 0.65f * smoothLvl;
+        shaderTime += dt * speedMul;
     }
 
+    private void renderFluidShader(float act) {
+        final float t = shaderTime;
+        final float lvl = smoothLvl;
+        final float tp = smoothTp;
+        final float mic = smoothMic;
+        final float spk = smoothSpeak;
+
+        // High-contrast Theme color ramp: deep saturated veil secondary -> vivid primary crest -> ice-white peak
+        Color pri = mic > 0.35f ? Theme.mix(Theme.ACCENT, Theme.CYAN_BRIGHT, 0.55f * mic)
+                                : Theme.mix(Theme.ACCENT_BLUE, Theme.ACCENT, 0.55f);
+        Color secRaw = mic > 0.35f ? Theme.mix(Theme.ACCENT_BLUE, Theme.ACCENT, 0.45f)
+                                   : Theme.mix(Theme.ACCENT_INDIGO, Theme.ACCENT_BLUE, 0.50f);
+
+        final float priR = pri.getRed(), priG = pri.getGreen(), priB = pri.getBlue();
+        final float secR = secRaw.getRed() * 0.62f, secG = secRaw.getGreen() * 0.62f, secB = secRaw.getBlue() * 0.78f;
+        final float haloBaseR = priR * 0.70f + secR * 0.30f;
+        final float haloBaseG = priG * 0.70f + secG * 0.30f;
+        final float haloBaseB = priB * 0.70f + secB * 0.30f;
+
+        // State energy multipliers
+        final float rimBoost     = 1.0f + 0.36f * mic + 0.24f * lvl + 0.20f * spk;
+        final float causticBoost = 1.0f + 0.38f * tp + 0.22f * spk * lvl;
+        final float veilBoost    = 1.0f + 0.28f * lvl * spk + 0.16f * mic;
+
+        final float rotY = t * 0.24f;
+        final float rotX = t * 0.16f;
+        final float cosY = fastCos(rotY), sinY = fastSin(rotY);
+        final float cosX = fastCos(rotX), sinX = fastSin(rotX);
+
+        final float t65 = t * 0.65f, t52 = t * 0.52f;
+        final float t55 = t * 0.55f, t42 = t * 0.42f;
+        final float pDriftX = 0.65f + 0.12f * fastSin(t * 0.18f);
+        final float pDriftY = 0.65f + 0.12f * fastCos(t * 0.15f);
+
+        final float half = BUF * 0.5f;
+        final float R    = BUF * 0.39f;
+        final float invR = 1.0f / R;
+        final int[] pxOut = this.pixels;
+
+        for (int py = 0; py < BUF; py++) {
+            float y = (py - half) * invR;
+            float y2 = y * y;
+            int row = py * BUF;
+
+            for (int px = 0; px < BUF; px++) {
+                float x = (px - half) * invR;
+                float r2 = x * x + y2;
+
+                if (r2 >= 1.60f) {
+                    pxOut[row + px] = 0;
+                    continue;
+                }
+
+                float r = (float) Math.sqrt(r2);
+                float invDist = r > 1e-4f ? (1.0f / r) : 0f;
+                float nxRim = x * invDist, nyRim = y * invDist;
+                float dirGlow = Math.max(0.24f, Math.min(1.25f, 0.80f - 0.46f * nxRim - 0.42f * nyRim));
+                float haloEdgeFade = 1.0f - smoothstep(1.06f, 1.26f, r);
+
+                if (r >= 1.0f) {
+                    float glow = fastExpNeg((r - 1.0f) * 8.4f)
+                            * (0.46f + 0.14f * (mic + lvl * 0.5f + spk * 0.4f))
+                            * dirGlow * haloEdgeFade * act;
+                    int ia = Math.max(0, Math.min(255, Math.round(glow * 255f)));
+                    if (ia == 0) {
+                        pxOut[row + px] = 0;
+                    } else {
+                        int ir = Math.max(0, Math.min(255, (int) haloBaseR));
+                        int ig = Math.max(0, Math.min(255, (int) haloBaseG));
+                        int ib = Math.max(0, Math.min(255, (int) haloBaseB));
+                        pxOut[row + px] = (ia << 24) | (ir << 16) | (ig << 8) | ib;
+                    }
+                    continue;
+                }
+
+                // True 3D surface normal & gentle continuous 3D tumble
+                float nz = (float) Math.sqrt(Math.max(0f, 1.0f - r2));
+                float nx = x, ny = y;
+
+                float tx = nx * cosY - nz * sinY;
+                float tz = nx * sinY + nz * cosY;
+                float vy = ny * cosX - tz * sinX;
+                float vz = ny * sinX + tz * cosX;
+                float vx = tx;
+
+                // Tilted ~42 deg diagonal basis (u along sweep, v across folds)
+                float u = 0.74f * vx - 0.67f * vy;
+                float v = 0.67f * vx + 0.74f * vy;
+                float w = vz;
+
+                // Anisotropic diagonal silk veils (low freq along u, tight taut folds across v)
+                float warp1 = 0.34f * fastSin(u * 1.4f + w * 1.8f + t65);
+                float warp2 = 0.18f * fastCos(u * 2.3f - v * 2.1f - t52);
+                float vFold = v + warp1 + warp2;
+
+                float w1 = fastSin(vFold * 4.4f + w * 1.6f + t55);
+                float e1 = 1.0f - Math.abs(w1);
+                float e1_2 = e1 * e1;
+                float e1_3 = e1_2 * e1;
+                float edge1 = e1_3 * e1_3; // pow6
+                float v1p = Math.max(0f, w1);
+                float veil1 = v1p * v1p * 0.38f;
+
+                float w2 = fastCos(vFold * 6.2f - u * 1.3f - t42);
+                float e2 = 1.0f - Math.abs(w2);
+                float e2_2 = e2 * e2;
+                float e2_4 = e2_2 * e2_2;
+                float edge2 = e2_4 * e2_4; // pow8
+
+                // Pitch-black obsidian core cavity mask + lower-right directional shadow pocket
+                float fresnel = 1.0f - nz;
+                float shellBias = 0.14f + 0.86f * (fresnel * fresnel);
+                float pocketRaw = 0.55f + 0.55f * (nx * pDriftX + ny * pDriftY - nz * 0.35f);
+                float pocket = Math.max(0f, Math.min(1f, pocketRaw));
+                float litMask = shellBias * (1.0f - 0.80f * pocket);
+
+                // Directional Fresnel rim & organic caustic pinch crest
+                float fres2 = fresnel * fresnel;
+                float rimSharp = fres2 * fres2; // pow4
+                float rimWide  = fres2 * 0.45f;
+                float rimDir   = Math.max(0.18f, Math.min(1.22f, 0.80f - 0.46f * nx - 0.42f * ny));
+
+                float crestFold = edge1 * (0.38f + 0.82f * litMask);
+                float innerThread = edge2 * 0.65f * litMask;
+                float rimEdge = rimSharp * rimDir;
+
+                float causticPeak = Math.max(0f, edge1 * (0.50f + 0.72f * litMask) + rimEdge * 0.85f - 0.62f);
+                float flare = Math.min(1.4f, causticPeak * causticPeak * 3.2f) * causticBoost;
+
+                // Blend pitch-black obsidian (1, 3, 7) + saturated cobalt veil + vivid primary crests + ice-white peaks
+                float secW = (veil1 * litMask + rimWide * rimDir) * veilBoost;
+                float priW = (crestFold + innerThread + rimEdge) * rimBoost;
+
+                float rCol = Math.min(255f, 1f + secR * secW + priR * priW + 234f * flare);
+                float gCol = Math.min(255f, 3f + secG * secW + priG * priW + 246f * flare);
+                float bCol = Math.min(255f, 7f + secB * secW + priB * priW + 255f * flare);
+                float alphaF = 1.0f;
+
+                // Anti-aliased premultiplied edge feathering (r = 0.95 .. 1.0) into outer halo smoothly
+                if (r > 0.95f) {
+                    float fz = smoothstep(0.95f, 1.0f, r);
+                    float outerA = (0.46f + 0.14f * (mic + lvl * 0.5f + spk * 0.4f)) * dirGlow;
+                    alphaF = 1.0f + (outerA - 1.0f) * fz;
+                    float wIn = 1.0f - fz;
+                    float wOut = outerA * fz;
+                    float denom = Math.max(0.02f, alphaF);
+                    rCol = (rCol * wIn + haloBaseR * wOut) / denom;
+                    gCol = (gCol * wIn + haloBaseG * wOut) / denom;
+                    bCol = (bCol * wIn + haloBaseB * wOut) / denom;
+                }
+
+                int ir = Math.max(0, Math.min(255, (int) rCol));
+                int ig = Math.max(0, Math.min(255, (int) gCol));
+                int ib = Math.max(0, Math.min(255, (int) bCol));
+                int ia = Math.max(0, Math.min(255, Math.round(alphaF * act * 255f)));
+                pxOut[row + px] = (ia << 24) | (ir << 16) | (ig << 8) | ib;
+            }
+        }
+    }
+
+    @Override
     protected void paintComponent(Graphics g) {
         super.paintComponent(g);
-        Graphics2D g2 = (Graphics2D) g.create();
-        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+        if (shouldAnimate() && !loopTimer.isRunning()) loopTimer.start();
+
+        stepPhysics();
 
         int w = getWidth(), h = getHeight();
-        if (w < 8 || h < 8) { g2.dispose(); return; }
-
-        double cx = w / 2.0, cy = h / 2.0;
-        double minDim = Math.min(w, h);
-        double maxSafeR = minDim * 0.46;
-        double R = minDim * 0.415;
-        R = Math.max(44, Math.min(R, 270));
-        // Siri wake overlay: the sphere blooms out of a single luminous point.
+        if (w < 8 || h < 8) return;
         float act = activation;
-        if (act <= 0.004f) { g2.dispose(); return; }
-        R *= 0.16 + 0.84 * act;
+        if (act <= 0.004f) return;
 
-        float  lvl = s.level;
-        float  tp  = Math.max(0f, Math.min(1f, s.thinkPhase));
-        double t   = s.noiseT;
-        double rotY = s.rotY;
-        boolean micOn = s.micActive;
+        renderFluidShader(act);
 
-        if (micOn && tp < 0.5f) {
-            Color rc = Theme.CYAN_BRIGHT;
-            for (int k = 0; k < 3; k++) {
-                double ph = ((s.ringTime * 0.38 + k / 3.0) % 1.0);
-                double ringR = R + ph * Math.max(4.0, maxSafeR - R);
-                float a = (float) ((1 - ph) * 0.52) * act;
-                if (a < 0.02f) continue;
-                g2.setColor(new Color(rc.getRed(), rc.getGreen(),
-                        rc.getBlue(), (int)(a * 255)));
-                g2.setStroke(RING_STROKE);
-                ringEllipse.setFrame(cx - ringR, cy - ringR, ringR * 2, ringR * 2);
-                g2.draw(ringEllipse);
-            }
-        }
+        double breath = 1.0 + 0.04 * smoothLvl * smoothMic
+                + 0.024 * smoothSpeak * smoothLvl * fastSin(shaderTime * 3.8f);
+        double drawSize = Math.min(w, h) * 0.96 * act * breath;
+        int sz = Math.max(16, (int) Math.round(drawSize));
+        int dx = (w - sz) / 2;
+        int dy = (h - sz) / 2;
 
-        // Cached gradients: rebuilt only on significant R shift (>2px) or
-        // quantized level/think/theme change -- zero per-frame RadialGradientPaint churn.
-        ensureCachedPaints(cx, cy, R, maxSafeR, lvl, tp, micOn);
-        Composite baseComp = g2.getComposite();
-        if (act < 0.999f) g2.setComposite(AlphaComposite.getInstance(
-                AlphaComposite.SRC_OVER, act));
-        double bloomR = Math.min(R * 1.38, maxSafeR);
-        g2.setPaint(bloomPaint);
-        bloomEllipse.setFrame(cx - bloomR, cy - bloomR, bloomR * 2, bloomR * 2);
-        g2.fill(bloomEllipse);
-
-        double rimR = Math.min(R * 1.22, maxSafeR);
-        g2.setPaint(rimPaint);
-        rimEllipse.setFrame(cx - rimR, cy - rimR, rimR * 2, rimR * 2);
-        g2.fill(rimEllipse);
-
-        double coreR = Math.min(R * 1.00, maxSafeR);
-        g2.setPaint(corePaint);
-        coreEllipse.setFrame(cx - coreR, cy - coreR, coreR * 2, coreR * 2);
-        g2.fill(coreEllipse);
-        g2.setComposite(baseComp);
-
-        double cosY = Math.cos(rotY), sinY = Math.sin(rotY);
-        double tiltNow = TILT + Math.sin(t * 0.33) * 0.055;
-        double cosT = Math.cos(tiltNow), sinT = Math.sin(tiltNow);
-
-        double amp = 0.06 + lvl * 0.35;
-        double breath = tp * 0.05 * Math.sin(t * 2.9 + 0.4);
-        double scanY = Math.sin(t * 0.75) * 0.72;
-        double scanAmp = tp * 0.10;
-
-        for (int i = 0; i <= LATN; i++) {
-            double theta = (i / (double) LATN) * Math.PI;
-            double sinTh = Math.sin(theta), cosTh = Math.cos(theta);
-            int base = i * STRIDE;
-            double scanG = 0;
-            if (scanAmp > 0.001) {
-                double d = cosTh - scanY;
-                scanG = Math.exp(-d * d * 30) * scanAmp;
-            }
-            double rowBreath = breath + scanG;
-            for (int j = 0; j <= LONN; j++) {
-                double phi = (j / (double) LONN) * Math.PI * 2;
-                double r = 1 + amp * surfaceNoise(theta, phi, t)
-                             + Math.sin(t * 0.75) * 0.010 + rowBreath;
-                if (lvl > 0.01) {
-                    r += lvl * 0.10 * Math.sin(theta * 5.5 - t * 3.4);
-                    r += lvl * 0.06 * Math.sin(phi * 6.2 + t * 4.1);
-                }
-                if (tp > 0.02) r += tp * 0.020 * Math.sin(theta * 7.0 - phi * 2.0 + t * 2.1);
-                double x0 = r * sinTh * Math.cos(phi);
-                double y0 = r * cosTh;
-                double z0 = r * sinTh * Math.sin(phi);
-                double x1 =  x0 * cosY - z0 * sinY;
-                double z1 =  x0 * sinY + z0 * cosY;
-                double y1 =  y0 * cosT - z1 * sinT;
-                double z2 =  y0 * sinT + z1 * cosT;
-                double f = PERSP / (PERSP - z2);
-                int id = base + j;
-                px[id] = (float)(cx + x1 * R * f);
-                py[id] = (float)(cy + y1 * R * f);
-                pz[id] = (float) z2;
-            }
-        }
-
-        for (int i = 0; i < BUCKETS; i++) buckets[i].reset();
-        for (int i = 1; i < LATN; i++) {
-            int base = i * STRIDE;
-            for (int j = 0; j < LONN; j++) {
-                int a = base + j, b = a + 1;
-                int k = bucketOf((pz[a] + pz[b]) * 0.5f);
-                buckets[k].moveTo(px[a], py[a]);
-                buckets[k].lineTo(px[b], py[b]);
-            }
-        }
-        for (int j = 0; j < LONN; j++) {
-            for (int i = 0; i < LATN; i++) {
-                int a = i * STRIDE + j, b = a + STRIDE;
-                int k = bucketOf((pz[a] + pz[b]) * 0.5f);
-                buckets[k].moveTo(px[a], py[a]);
-                buckets[k].lineTo(px[b], py[b]);
-            }
-        }
-
-        // Reuse cached wire gradient (rebuilt in ensureCachedPaints).
-        LinearGradientPaint lg = wirePaint;
-        g2.setPaint(lg);
-
-        Composite oldComp = g2.getComposite();
-        float glowA = Math.min(1f, 0.060f + lvl * 0.10f + tp * 0.070f) * act;
-        g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, glowA));
-        g2.setStroke(GLOW_STROKE);
-        g2.draw(buckets[BUCKETS - 1]);
-        g2.draw(buckets[BUCKETS - 2]);
-
-        g2.setStroke(WIRE_STROKE);
-        for (int b = 0; b < BUCKETS; b++) {
-            float a = Math.min(1f, BUCKET_ALPHA[b] * (1f + tp * 0.22f)) * act;
-            g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, a));
-            g2.draw(buckets[b]);
-        }
-        g2.setComposite(oldComp);
-
-        if (tp > 0.008f) {
-            g2.setPaint(lg);
-            for (int k = 0; k < ORBITS.length; k++) {
-                double[] o = ORBITS[k];
-                double rr = 1 + (o[0] - 1) * tp;
-                double sp = s.thinkTime * o[3];
-                drawOrbit(g2, cx, cy, R, rr, o[1], o[2], sp, o[4] * tp * act, (float) o[5], lg);
-                drawRunner(g2, cx, cy, R, rr, o[1], o[2],
-                           sp + s.thinkTime * 1.9 + k * 2.1, o[4] * tp * 0.95 * act, lg);
-            }
-        }
-
-        double dustBoost = 1 + lvl * 1.15 + tp * 0.30;
-        double dustPull  = 1 - tp * 0.34;
-        double dustSpin  = 0.34 + tp * 1.25;
-
-        for (int k = 0; k < DUST_N; k++) {
-            double ph = dph[k] + t * dsp[k] * dustSpin;
-            double rr = 1 + (drr[k] - 1) * dustPull;
-            double sinTh = Math.sin(dth[k]);
-            double x0 = rr * sinTh * Math.cos(ph);
-            double y0 = rr * Math.cos(dth[k]);
-            double z0 = rr * sinTh * Math.sin(ph);
-            double x1 =  x0 * cosY - z0 * sinY;
-            double z1 =  x0 * sinY + z0 * cosY;
-            double y1 =  y0 * cosT - z1 * sinT;
-            double z2 =  y0 * sinT + z1 * cosT;
-            double f = PERSP / (PERSP - z2);
-            double sx = cx + x1 * R * f;
-            double sy = cy + y1 * R * f;
-            double depth = Math.max(0, (z2 + 1) * 0.5);
-            double size  = dsz[k] * (0.7 + f * 0.5) * dustBoost;
-            double dist  = Math.hypot(sx - cx, sy - cy);
-            if (dist >= maxSafeR - size) continue;
-            double edgeFade = Math.max(0.0, 1.0 - Math.pow(dist / Math.max(1.0, maxSafeR), 2.4));
-            float a = (float) Math.min(1.0,
-                dal[k] * (0.18 + depth * 0.82) * (1 + tp * 0.15) * edgeFade) * act;
-            if (a < 0.01f) continue;
-            g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, a));
-            g2.setPaint(lg);
-            dustRect.setRect(sx, sy, size, size);
-            g2.fill(dustRect);
-        }
-        g2.setComposite(oldComp);
+        Graphics2D g2 = (Graphics2D) g.create();
+        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        g2.drawImage(orbImg, dx, dy, sz, sz, null);
         g2.dispose();
-    }
-
-    private void drawOrbit(Graphics2D g2, double cx, double cy, double R,
-                           double rMul, double tiltX, double tiltZ,
-                           double spin, double alpha, float width,
-                           LinearGradientPaint lg) {
-        final int N = 76;
-        frontOrbit.reset();
-        backOrbit.reset();
-        double p0x = 0, p0y = 0, p0z = 0;
-        for (int i = 0; i <= N; i++) {
-            double a  = (i / (double) N) * Math.PI * 2 + spin;
-            double x0 = Math.cos(a);
-            double y0 = Math.sin(a);
-            double y1 = y0 * Math.cos(tiltX);
-            double z1 = y0 * Math.sin(tiltX);
-            double x1 = x0 * Math.cos(tiltZ) - y1 * Math.sin(tiltZ);
-            double y2 = x0 * Math.sin(tiltZ) + y1 * Math.cos(tiltZ);
-            double f  = PERSP / (PERSP - z1);
-            double sx = cx + x1 * R * f * rMul;
-            double sy = cy + y2 * R * f * rMul;
-            if (i == 0) { p0x = sx; p0y = sy; p0z = z1; continue; }
-            double zm = (z1 + p0z) * 0.5;
-            Path2D.Float p = zm > 0 ? frontOrbit : backOrbit;
-            p.moveTo(p0x, p0y);
-            p.lineTo(sx, sy);
-            p0x = sx; p0y = sy; p0z = z1;
-        }
-        Composite old = g2.getComposite();
-        g2.setPaint(lg);
-        g2.setStroke(new BasicStroke(width, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
-        g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER,
-                        (float) Math.min(1.0, alpha * 0.30)));
-        g2.draw(backOrbit);
-        g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER,
-                        (float) Math.min(1.0, alpha)));
-        g2.draw(frontOrbit);
-        g2.setComposite(old);
-    }
-
-    private void drawRunner(Graphics2D g2, double cx, double cy, double R,
-                            double rMul, double tiltX, double tiltZ,
-                            double angle, double alpha, LinearGradientPaint lg) {
-        double x0 = Math.cos(angle);
-        double y0 = Math.sin(angle);
-        double y1 = y0 * Math.cos(tiltX);
-        double z1 = y0 * Math.sin(tiltX);
-        double x1 = x0 * Math.cos(tiltZ) - y1 * Math.sin(tiltZ);
-        double y2 = x0 * Math.sin(tiltZ) + y1 * Math.cos(tiltZ);
-        double f  = PERSP / (PERSP - z1);
-        double sx = cx + x1 * R * f * rMul;
-        double sy = cy + y2 * R * f * rMul;
-        boolean front = z1 > 0;
-        double a  = alpha * (front ? 1.0 : 0.24);
-        double sz = front ? 2.4 : 1.4;
-        Composite old = g2.getComposite();
-        g2.setPaint(lg);
-        if (front) {
-            g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER,
-                            (float) Math.min(1.0, a * 0.28)));
-            haloEllipse.setFrame(sx - sz * 3.4, sy - sz * 3.4, sz * 6.8, sz * 6.8);
-            g2.fill(haloEllipse);
-        }
-        g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER,
-                        (float) Math.min(1.0, a)));
-        dotEllipse.setFrame(sx - sz, sy - sz, sz * 2, sz * 2);
-        g2.fill(dotEllipse);
-        g2.setComposite(old);
     }
 }
 
@@ -7625,6 +10394,1478 @@ class SiriStage extends JPanel {
     }
 }
 
+final class QuickSummonBar extends JDialog {
+    static final int BAR_W       = 580;
+    static final int CTX_H       = 28;
+    static final int CMD_H       = 50;
+    static final int BASE_H      = CTX_H + CMD_H;
+    static final int MAX_REPLY_H = 200;
+    static final int ARC         = 18;
+
+    private static final java.util.regex.Pattern SCREEN_INTENT_RX = java.util.regex.Pattern.compile(
+        "(?i)\\b(?:this screen|this error|what'?s on my screen|whats on my screen|look at (?:this|my screen)|see my screen|analyze (?:this|my) screen|on my screen|what am i looking at)\\b");
+
+    private final ProtonFrame owner;
+    private final Brain brain;
+    private final JPanel root;
+    private final ContextStrip ctxStrip;
+    private final CommandRow cmdRow;
+    private final JTextField inputField;
+    private final JScrollPane replyScroll;
+    private final JTextArea replyArea;
+
+    private volatile GlobalHotkeyHook.WindowContext activeCtx = new GlobalHotkeyHook.WindowContext("", "", 0L);
+    private volatile boolean includeScreen = false;
+    private volatile boolean thinking = false;
+    private volatile boolean capturingScreen = false;
+    private volatile boolean listeningMic = false;
+    private volatile long openedAtMs = 0L;
+    private volatile int summonGen = 0;
+    private MicCapture micRec;
+    private KeyEventDispatcher escDispatcher;
+
+    QuickSummonBar(ProtonFrame owner, Brain brain) {
+        super((Frame) null, false);
+        this.owner = owner;
+        this.brain = brain;
+        setUndecorated(true);
+        setAlwaysOnTop(true);
+        setFocusableWindowState(true);
+        setBackground(new Color(0x0B0F1A));
+
+        root = new JPanel(new BorderLayout()) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                RoundRectangle2D bg = new RoundRectangle2D.Float(0f, 0f, w, h, ARC, ARC);
+                g2.setColor(new Color(0x0B0F1A));
+                g2.fill(bg);
+
+                // Subtle top Theme accent glow
+                GradientPaint glow = new GradientPaint(
+                        0f, 0f, Theme.alpha(Theme.ACCENT, 0.14),
+                        0f, 44f, new Color(0, 0, 0, 0));
+                g2.setPaint(glow);
+                g2.fill(bg);
+
+                // Crisp specular border
+                RoundRectangle2D rim = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, ARC, ARC);
+                g2.setPaint(new GradientPaint(0, 0, new Color(255, 255, 255, 48),
+                        w, h, Theme.alpha(Theme.ACCENT, 0.28)));
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(rim);
+                g2.dispose();
+            }
+        };
+        root.setOpaque(false);
+
+        ctxStrip = new ContextStrip();
+        cmdRow = new CommandRow();
+
+        inputField = new JTextField() {
+            @Override protected void paintComponent(Graphics g) {
+                super.paintComponent(g);
+                if (getText().isEmpty()) {
+                    Graphics2D g2 = UiKit.aa(g);
+                    g2.setFont(getFont());
+                    g2.setColor(Theme.TEXT3);
+                    FontMetrics fm = g2.getFontMetrics();
+                    String ph = listeningMic ? "Listening\u2026"
+                            : (thinking ? "Thinking\u2026" : "Ask PROTON or run a routine...");
+                    g2.drawString(ph, 2, (getHeight() + fm.getAscent() - fm.getDescent()) / 2);
+                    g2.dispose();
+                }
+            }
+        };
+        inputField.setOpaque(false);
+        inputField.setBorder(new EmptyBorder(4, 2, 4, 6));
+        inputField.setFont(Fnt.get(Font.PLAIN, 15f));
+        inputField.setForeground(new Color(0xF8FAFC));
+        inputField.setCaretColor(Theme.ACCENT);
+        inputField.addActionListener(e -> submitCurrentInput(false));
+
+        cmdRow.setInput(inputField);
+
+        replyArea = new JTextArea();
+        replyArea.setEditable(false);
+        replyArea.setLineWrap(true);
+        replyArea.setWrapStyleWord(true);
+        replyArea.setOpaque(false);
+        replyArea.setFont(Fnt.get(Font.PLAIN, 13f));
+        replyArea.setForeground(Theme.CAPTION_TEXT);
+        replyArea.setBorder(new EmptyBorder(8, 16, 12, 16));
+
+        replyScroll = new JScrollPane(replyArea,
+                ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+                ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+        replyScroll.setOpaque(false);
+        replyScroll.getViewport().setOpaque(false);
+        replyScroll.setBorder(BorderFactory.createMatteBorder(1, 0, 0, 0, new Color(0x1E2538)));
+        replyScroll.getVerticalScrollBar().setUI(new ProtonIDE.DarkScrollBarUI(new Color(0x0B0F1A)));
+        replyScroll.getVerticalScrollBar().setUnitIncrement(14);
+        replyScroll.setVisible(false);
+
+        JPanel topStack = new JPanel(new BorderLayout());
+        topStack.setOpaque(false);
+        topStack.add(ctxStrip, BorderLayout.NORTH);
+        topStack.add(cmdRow, BorderLayout.CENTER);
+
+        root.add(topStack, BorderLayout.NORTH);
+        root.add(replyScroll, BorderLayout.CENTER);
+        setContentPane(root);
+        setSize(BAR_W, BASE_H);
+
+        addComponentListener(new ComponentAdapter() {
+            @Override public void componentResized(ComponentEvent e) { updateBarShape(); }
+        });
+        addWindowFocusListener(new WindowFocusListener() {
+            @Override public void windowGainedFocus(WindowEvent e) {}
+            @Override public void windowLostFocus(WindowEvent e) {
+                if (!capturingScreen && !listeningMic
+                        && (System.currentTimeMillis() - openedAtMs >= 350L)) {
+                    SwingUtilities.invokeLater(() -> {
+                        if (!capturingScreen && !listeningMic
+                                && (System.currentTimeMillis() - openedAtMs >= 350L)
+                                && isVisible()) {
+                            dismiss();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void updateBarShape() {
+        try {
+            int w = getWidth(), h = getHeight();
+            if (w > 0 && h > 0) setShape(new RoundRectangle2D.Double(0, 0, w, h, ARC, ARC));
+        } catch (Throwable ignored) {}
+    }
+
+    void summon(GlobalHotkeyHook.WindowContext captured) {
+        if (captured != null && !captured.isEmpty()) {
+            activeCtx = captured;
+        } else {
+            GlobalHotkeyHook.WindowContext fresh = GlobalHotkeyHook.getActiveWindowContext();
+            activeCtx = fresh != null ? fresh : new GlobalHotkeyHook.WindowContext("", "", 0L);
+        }
+        Runnable ui = () -> {
+            if (isVisible()) {
+                dismiss();
+                return;
+            }
+            openedAtMs = System.currentTimeMillis();
+            includeScreen = false;
+            thinking = false;
+            listeningMic = false;
+            capturingScreen = false;
+            replyArea.setText("");
+            replyScroll.setVisible(false);
+            inputField.setText("");
+            inputField.setCaretColor(Theme.ACCENT);
+            positionTop22Percent();
+            setSize(BAR_W, BASE_H);
+            updateBarShape();
+            installEscDispatcher();
+            setVisible(true);
+            toFront();
+            requestFocus();
+            inputField.requestFocusInWindow();
+            ctxStrip.repaint();
+            cmdRow.repaint();
+            root.repaint();
+        };
+        if (SwingUtilities.isEventDispatchThread()) ui.run();
+        else SwingUtilities.invokeLater(ui);
+    }
+
+    void positionTop22Percent() {
+        try {
+            GraphicsConfiguration gc = null;
+            PointerInfo pi = MouseInfo.getPointerInfo();
+            if (pi != null && pi.getDevice() != null) gc = pi.getDevice().getDefaultConfiguration();
+            if (gc == null) {
+                gc = GraphicsEnvironment.getLocalGraphicsEnvironment()
+                        .getDefaultScreenDevice().getDefaultConfiguration();
+            }
+            Rectangle sb = gc.getBounds();
+            Insets in = Toolkit.getDefaultToolkit().getScreenInsets(gc);
+            int availW = sb.width - in.left - in.right;
+            int availH = sb.height - in.top - in.bottom;
+            int x = sb.x + in.left + Math.max(8, (availW - BAR_W) / 2);
+            int y = sb.y + in.top + Math.max(18, Math.round(availH * 0.22f));
+            setLocation(x, y);
+        } catch (Throwable ignored) {}
+    }
+
+    private void installEscDispatcher() {
+        removeEscDispatcher();
+        escDispatcher = ev -> {
+            if (isVisible() && ev.getID() == KeyEvent.KEY_PRESSED && ev.getKeyCode() == KeyEvent.VK_ESCAPE) {
+                SwingUtilities.invokeLater(this::dismiss);
+                return true;
+            }
+            return false;
+        };
+        try { KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(escDispatcher); }
+        catch (Throwable ignored) {}
+    }
+
+    private void removeEscDispatcher() {
+        if (escDispatcher != null) {
+            try { KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(escDispatcher); }
+            catch (Throwable ignored) {}
+            escDispatcher = null;
+        }
+    }
+
+    void dismiss() {
+        summonGen++;
+        stopMicIfRunning();
+        removeEscDispatcher();
+        thinking = false;
+        capturingScreen = false;
+        listeningMic = false;
+        setVisible(false);
+    }
+
+    void disposeBar() {
+        dismiss();
+        try { dispose(); } catch (Throwable ignored) {}
+    }
+
+    private void openFullProton() {
+        dismiss();
+        if (owner != null) owner.restoreFromCompanion();
+    }
+
+    void submitCurrentInput(boolean viaMic) {
+        String text = inputField.getText() == null ? "" : inputField.getText().trim();
+        if (text.isEmpty() || thinking) return;
+        executeQuery(text, includeScreen, viaMic);
+    }
+
+    static boolean wantsScreenCapture(String text, boolean toggleOn) {
+        if (toggleOn) return true;
+        return text != null && SCREEN_INTENT_RX.matcher(text).find();
+    }
+
+    private Attachment captureScreenCleanly() {
+        capturingScreen = true;
+        try {
+            SwingUtilities.invokeAndWait(() -> setVisible(false));
+            Thread.sleep(65);
+            GraphicsDevice dev = null;
+            try {
+                PointerInfo pi = MouseInfo.getPointerInfo();
+                if (pi != null) dev = pi.getDevice();
+            } catch (Throwable ignored) {}
+            if (dev == null) dev = GraphicsEnvironment.getLocalGraphicsEnvironment().getDefaultScreenDevice();
+            Rectangle bounds = dev.getDefaultConfiguration().getBounds();
+            Robot robot = new Robot(dev);
+            BufferedImage shot = robot.createScreenCapture(bounds);
+            return Attachment.forImage("quick-summon-screen.png", shot);
+        } catch (Throwable ex) {
+            return null;
+        } finally {
+            try {
+                SwingUtilities.invokeAndWait(() -> {
+                    openedAtMs = System.currentTimeMillis();
+                    setVisible(true);
+                    toFront();
+                    inputField.requestFocusInWindow();
+                });
+            } catch (Throwable ignored) {}
+            capturingScreen = false;
+        }
+    }
+
+    private void executeQuery(final String query, final boolean toggleScreen, final boolean viaMic) {
+        final int gen = ++summonGen;
+        final GlobalHotkeyHook.WindowContext ctxSnap = activeCtx;
+        thinking = true;
+        SwingUtilities.invokeLater(() -> {
+            replyArea.setText("Thinking\u2026");
+            replyScroll.setVisible(true);
+            setSize(BAR_W, BASE_H + 56);
+            updateBarShape();
+            cmdRow.repaint();
+        });
+
+        new Thread(() -> {
+            try {
+                List<Attachment> atts = Collections.emptyList();
+                if (wantsScreenCapture(query, toggleScreen)) {
+                    Attachment sc = captureScreenCleanly();
+                    if (sc != null) atts = Collections.singletonList(sc);
+                }
+                if (gen != summonGen) return;
+
+                String reply = brain.process(query, atts, ctxSnap);
+                if (reply == null || reply.trim().isEmpty()) reply = "Done.";
+                final String r = reply.trim();
+                if (gen != summonGen) return;
+
+                boolean handoff = owner != null && (owner.isTerminalVisible()
+                        || owner.isDiagnosticsVisible()
+                        || (brain.codeIde != null && brain.codeIde.isVisible())
+                        || (!brain.lastReplyWasActionOrLocal && LiquidGlassSheet.shouldOpenForReply(r)));
+
+                SwingUtilities.invokeLater(() -> {
+                    if (gen != summonGen) return;
+                    thinking = false;
+                    cmdRow.repaint();
+                    if (handoff) {
+                        dismiss();
+                        owner.restoreFromCompanion();
+                        if (!owner.isTerminalVisible()
+                                && !owner.isDiagnosticsVisible()
+                                && LiquidGlassSheet.shouldOpenForReply(r)) {
+                            owner.showLiquidGlassSheet(query, r);
+                        }
+                        if (viaMic) {
+                            String say = LiquidGlassSheet.shouldOpenForReply(r) ? Brain.spokenSummaryForSheet(r) : r;
+                            new Thread(() -> { try { brain.speak(say); } catch (Throwable ignored) {} }, "qs-tts").start();
+                        }
+                    } else {
+                        showInlineReply(r);
+                        if (viaMic) {
+                            new Thread(() -> { try { brain.speak(r); } catch (Throwable ignored) {} }, "qs-tts").start();
+                        }
+                    }
+                });
+            } catch (Throwable ex) {
+                SwingUtilities.invokeLater(() -> {
+                    if (gen != summonGen) return;
+                    thinking = false;
+                    cmdRow.repaint();
+                    showInlineReply("Sorry, something went wrong: " + Brain.shortStr(String.valueOf(ex.getMessage())));
+                });
+            }
+        }, "proton-quick-summon").start();
+    }
+
+    private void showInlineReply(String text) {
+        replyArea.setText(text == null ? "" : text.trim());
+        replyArea.setCaretPosition(0);
+        replyScroll.setVisible(true);
+        replyArea.setSize(new Dimension(BAR_W - 36, 1000));
+        int prefH = Math.max(54, Math.min(MAX_REPLY_H, replyArea.getPreferredSize().height + 10));
+        setSize(BAR_W, BASE_H + prefH);
+        updateBarShape();
+        revalidate();
+        repaint();
+    }
+
+    private void toggleMicInput() {
+        if (listeningMic) {
+            stopMicIfRunning();
+            return;
+        }
+        listeningMic = true;
+        inputField.setText("");
+        cmdRow.repaint();
+        micRec = new MicCapture(new S(), new MicListener() {
+            @Override public void onSpeechEnd(MicCapture src) {
+                byte[] wav = src.stopAndGetAudio();
+                listeningMic = false;
+                SwingUtilities.invokeLater(() -> cmdRow.repaint());
+                if (wav == null || wav.length < 400) return;
+                new Thread(() -> {
+                    try {
+                        String tx = brain.transcribe(wav);
+                        if (tx != null && !tx.trim().isEmpty()) {
+                            SwingUtilities.invokeLater(() -> {
+                                inputField.setText(tx.trim());
+                                submitCurrentInput(true);
+                            });
+                        }
+                    } catch (Throwable ex) {
+                        SwingUtilities.invokeLater(() -> showInlineReply("Could not transcribe speech."));
+                    }
+                }, "qs-stt").start();
+            }
+            @Override public void onNoSpeech(MicCapture src) {
+                listeningMic = false;
+                SwingUtilities.invokeLater(() -> cmdRow.repaint());
+            }
+            @Override public void onFail(MicCapture src) {
+                listeningMic = false;
+                SwingUtilities.invokeLater(() -> {
+                    cmdRow.repaint();
+                    showInlineReply("Microphone is unavailable.");
+                });
+            }
+        });
+        micRec.start();
+    }
+
+    private void stopMicIfRunning() {
+        listeningMic = false;
+        MicCapture m = micRec;
+        micRec = null;
+        if (m != null) { try { m.stopCapture(); } catch (Throwable ignored) {} }
+    }
+
+    // Test hooks for deterministic verification
+    void setActiveContextForTest(GlobalHotkeyHook.WindowContext ctx) {
+        activeCtx = ctx != null ? ctx : new GlobalHotkeyHook.WindowContext("", "", 0L);
+        ctxStrip.repaint();
+    }
+    void setIncludeScreenForTest(boolean on) { includeScreen = on; ctxStrip.repaint(); }
+    boolean isIncludeScreenForTest() { return includeScreen; }
+    String getContextLabelForTest() { return activeCtx.displayLabel(); }
+    String getInlineReplyTextForTest() { return replyArea.getText(); }
+    boolean isReplyStripVisibleForTest() { return replyScroll.isVisible(); }
+    void submitTextForTest(String text) {
+        inputField.setText(text == null ? "" : text);
+        submitCurrentInput(false);
+    }
+
+    private final class ContextStrip extends JPanel {
+        private final Rectangle screenPillR = new Rectangle();
+        private final Rectangle openBtnR = new Rectangle();
+        private boolean hoverScreen = false, hoverOpen = false;
+
+        ContextStrip() {
+            setOpaque(false);
+            setPreferredSize(new Dimension(BAR_W, CTX_H));
+            setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            addMouseMotionListener(new MouseMotionAdapter() {
+                @Override public void mouseMoved(MouseEvent e) {
+                    boolean hs = screenPillR.contains(e.getPoint());
+                    boolean ho = openBtnR.contains(e.getPoint());
+                    if (hs != hoverScreen || ho != hoverOpen) { hoverScreen = hs; hoverOpen = ho; repaint(); }
+                }
+            });
+            addMouseListener(new MouseAdapter() {
+                @Override public void mouseExited(MouseEvent e) { hoverScreen = false; hoverOpen = false; repaint(); }
+                @Override public void mouseClicked(MouseEvent e) {
+                    if (!SwingUtilities.isLeftMouseButton(e)) return;
+                    if (screenPillR.contains(e.getPoint())) {
+                        includeScreen = !includeScreen;
+                        repaint();
+                        inputField.requestFocusInWindow();
+                    } else if (openBtnR.contains(e.getPoint())) {
+                        openFullProton();
+                    }
+                }
+            });
+        }
+
+        @Override protected void paintComponent(Graphics g) {
+            Graphics2D g2 = UiKit.aa(g);
+            int w = getWidth(), h = getHeight();
+            g2.setColor(new Color(0x161D2E));
+            g2.drawLine(14, h - 1, w - 14, h - 1);
+
+            // Right micro-buttons
+            int ow = 92, oh = 18, ox = w - 14 - ow, oy = (h - oh) / 2;
+            openBtnR.setBounds(ox, oy, ow, oh);
+            RoundRectangle2D orr = new RoundRectangle2D.Float(ox + 0.5f, oy + 0.5f, ow - 1f, oh - 1f, oh, oh);
+            g2.setColor(hoverOpen ? new Color(0x1D253A) : new Color(0x121828));
+            g2.fill(orr);
+            g2.setColor(hoverOpen ? Theme.BORDER_HOVER : Theme.BORDER);
+            g2.setStroke(new BasicStroke(1f));
+            g2.draw(orr);
+            g2.setFont(Fnt.get(Font.BOLD, 9.8f));
+            g2.setColor(hoverOpen ? Theme.TEXT : Theme.TEXT2);
+            FontMetrics ofm = g2.getFontMetrics();
+            String oLbl = "Open PROTON";
+            int oTxtW = ofm.stringWidth(oLbl);
+            int oStartX = ox + (ow - (oTxtW + 10)) / 2;
+            g2.drawString(oLbl, oStartX, oy + (oh + ofm.getAscent() - ofm.getDescent()) / 2);
+            // Vector north-east arrow (no missing Unicode glyph boxes)
+            float ax = oStartX + oTxtW + 4f, ay = oy + oh / 2f + 2.5f;
+            g2.setStroke(new BasicStroke(1.2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            g2.draw(new Line2D.Float(ax, ay, ax + 5f, ay - 5f));
+            g2.draw(new Line2D.Float(ax + 1.5f, ay - 5f, ax + 5f, ay - 5f));
+            g2.draw(new Line2D.Float(ax + 5f, ay - 5f, ax + 5f, ay - 1.5f));
+
+            int sw = 104, sh = 18, sx = ox - 6 - sw, sy = oy;
+            screenPillR.setBounds(sx, sy, sw, sh);
+            RoundRectangle2D srr = new RoundRectangle2D.Float(sx + 0.5f, sy + 0.5f, sw - 1f, sh - 1f, sh, sh);
+            g2.setColor(includeScreen ? Theme.alpha(Theme.ACCENT, 0.22) : (hoverScreen ? new Color(0x1D253A) : new Color(0x121828)));
+            g2.fill(srr);
+            g2.setColor(includeScreen ? Theme.alpha(Theme.ACCENT, 0.70) : (hoverScreen ? Theme.BORDER_HOVER : Theme.BORDER));
+            g2.draw(srr);
+            // Tiny eye vector icon
+            float ex = sx + 12f, ey = sy + sh / 2f;
+            g2.setColor(includeScreen ? Theme.ACCENT : Theme.TEXT3);
+            g2.setStroke(new BasicStroke(1.2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            Path2D.Float eye = new Path2D.Float();
+            eye.moveTo(ex - 4.5f, ey);
+            eye.quadTo(ex, ey - 3.6f, ex + 4.5f, ey);
+            eye.quadTo(ex, ey + 3.6f, ex - 4.5f, ey);
+            g2.draw(eye);
+            g2.fill(new Ellipse2D.Float(ex - 1.3f, ey - 1.3f, 2.6f, 2.6f));
+            g2.setFont(Fnt.get(Font.BOLD, 9.8f));
+            g2.setColor(includeScreen ? Theme.ACTIVE_TINT : (hoverScreen ? Theme.TEXT : Theme.TEXT3));
+            g2.drawString("Include Screen", sx + 21, sy + (sh + ofm.getAscent() - ofm.getDescent()) / 2);
+
+            // Left Theme dot + truncated foreground app label
+            int dx = 16, dy = h / 2;
+            g2.setColor(Theme.ACCENT);
+            g2.fill(new Ellipse2D.Float(dx, dy - 3, 6, 6));
+            String ctxTxt = activeCtx.displayLabel();
+            int tx = dx + 12;
+            int maxW = Math.max(40, sx - tx - 10);
+            g2.setFont(Fnt.get(Font.PLAIN, 10.8f));
+            g2.setColor(Theme.TEXT2);
+            FontMetrics tfm = g2.getFontMetrics();
+            if (tfm.stringWidth(ctxTxt) > maxW) {
+                while (ctxTxt.length() > 1 && tfm.stringWidth(ctxTxt + "\u2026") > maxW) {
+                    ctxTxt = ctxTxt.substring(0, ctxTxt.length() - 1).trim();
+                }
+                ctxTxt += "\u2026";
+            }
+            g2.drawString(ctxTxt, tx, (h + tfm.getAscent() - tfm.getDescent()) / 2);
+            g2.dispose();
+        }
+    }
+
+    private final class CommandRow extends JPanel {
+        private final Rectangle micR = new Rectangle();
+        private boolean hoverMic = false;
+
+        CommandRow() {
+            setOpaque(false);
+            setLayout(new BorderLayout());
+            setPreferredSize(new Dimension(BAR_W, CMD_H));
+            setBorder(new EmptyBorder(6, 16, 6, 48));
+            addMouseMotionListener(new MouseMotionAdapter() {
+                @Override public void mouseMoved(MouseEvent e) {
+                    boolean hm = micR.contains(e.getPoint());
+                    if (hm != hoverMic) { hoverMic = hm; repaint(); }
+                    setCursor(Cursor.getPredefinedCursor(hm ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
+                }
+            });
+            addMouseListener(new MouseAdapter() {
+                @Override public void mouseExited(MouseEvent e) { hoverMic = false; repaint(); }
+                @Override public void mouseClicked(MouseEvent e) {
+                    if (SwingUtilities.isLeftMouseButton(e) && micR.contains(e.getPoint())) {
+                        toggleMicInput();
+                    }
+                }
+            });
+        }
+
+        void setInput(JTextField f) { add(f, BorderLayout.CENTER); }
+
+        @Override protected void paintComponent(Graphics g) {
+            Graphics2D g2 = UiKit.aa(g);
+            int w = getWidth(), h = getHeight();
+            int mw = 30, mh = 30, mx = w - 14 - mw, my = (h - mh) / 2;
+            micR.setBounds(mx, my, mw, mh);
+            RoundRectangle2D mbg = new RoundRectangle2D.Float(mx, my, mw, mh, 10f, 10f);
+            g2.setColor(listeningMic ? Theme.alpha(Theme.ACCENT, 0.24) : (hoverMic ? new Color(0x182034) : new Color(0x121828)));
+            g2.fill(mbg);
+            g2.setColor(listeningMic ? Theme.ACCENT : Theme.BORDER);
+            g2.setStroke(new BasicStroke(1f));
+            g2.draw(mbg);
+
+            // Vector microphone capsule + stand
+            float cx = mx + mw / 2f, cy = my + mh / 2f - 1f;
+            g2.setColor(listeningMic ? Theme.ACTIVE_TINT : (hoverMic ? Theme.TEXT : Theme.TEXT2));
+            g2.setStroke(new BasicStroke(1.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            g2.draw(new RoundRectangle2D.Float(cx - 2.6f, cy - 5.2f, 5.2f, 8.2f, 5f, 5f));
+            g2.draw(new Arc2D.Float(cx - 4.8f, cy - 1.5f, 9.6f, 7.6f, 180, 180, Arc2D.OPEN));
+            g2.draw(new Line2D.Float(cx, cy + 6.1f, cx, cy + 8.3f));
+            g2.dispose();
+        }
+    }
+}
+
+/* =============================================================== */
+/*  CLOSED-LOOP SHELL ENGINE + REUSABLE AGENTIC TERMINAL PANEL     */
+/* =============================================================== */
+
+final class TerminalRunner {
+
+    static final class ExecResult {
+        final String command;
+        final int exitCode;
+        final String stdout;
+        final String stderr;
+        final String combined;
+        final long durationMs;
+        final boolean stoppedByUser;
+        final boolean skippedByApproval;
+
+        ExecResult(String command, int exitCode, String stdout, String stderr, String combined,
+                   long durationMs, boolean stoppedByUser, boolean skippedByApproval) {
+            this.command = command == null ? "" : command;
+            this.exitCode = exitCode;
+            this.stdout = stdout == null ? "" : stdout;
+            this.stderr = stderr == null ? "" : stderr;
+            this.combined = combined == null ? "" : combined;
+            this.durationMs = durationMs;
+            this.stoppedByUser = stoppedByUser;
+            this.skippedByApproval = skippedByApproval;
+        }
+
+        String llmOutputSnippet() {
+            String s = combined.trim();
+            if (s.length() > 4000) return "\u2026(truncated)\n" + s.substring(s.length() - 4000);
+            return s;
+        }
+    }
+
+    static final class ProcessSession {
+        volatile Process process;
+        volatile boolean stopRequested;
+        private final Object lock = new Object();
+
+        void attach(Process p) {
+            synchronized (lock) {
+                this.process = p;
+                this.stopRequested = false;
+            }
+        }
+
+        void clear() {
+            synchronized (lock) {
+                this.process = null;
+            }
+        }
+
+        boolean isAlive() {
+            Process p = process;
+            return p != null && p.isAlive();
+        }
+
+        boolean sendStdin(String line) {
+            Process p = process;
+            if (p == null || !p.isAlive()) return false;
+            try {
+                OutputStream os = p.getOutputStream();
+                os.write(((line == null ? "" : line) + System.lineSeparator()).getBytes(StandardCharsets.UTF_8));
+                os.flush();
+                return true;
+            } catch (Throwable ex) {
+                return false;
+            }
+        }
+
+        void killTree() {
+            stopRequested = true;
+            Process p = process;
+            if (p != null) {
+                try { p.descendants().forEach(ProcessHandle::destroyForcibly); } catch (Throwable ignored) {}
+                try { p.destroyForcibly(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static final java.util.regex.Pattern RISKY_CMD_RX = java.util.regex.Pattern.compile(
+            "(?i)(?:^|[\\s;&|()])("
+            + "winget|choco|scoop|msiexec|"
+            + "pip\\s+(?:install|uninstall)|pip3\\s+(?:install|uninstall)|"
+            + "npm\\s+(?:install|i|uninstall|ci|update|run\\s+build)|pnpm\\s+(?:add|install|remove|update)|yarn\\s+(?:add|install|remove)|"
+            + "cargo\\s+install|gem\\s+install|apt(?:-get)?\\s+(?:install|remove|purge)|brew\\s+(?:install|uninstall)|"
+            + "rm|rmdir|del|erase|remove-item|move-item|copy-item|rename-item|new-item|set-content|add-content|out-file|"
+            + "mkdir|md|mv|ren|format|diskpart|takeown|icacls|"
+            + "git\\s+(?:push|reset|rebase|clean|checkout\\s+--|commit|merge)|"
+            + "reg|regedit|taskkill|stop-process|kill|shutdown|restart-computer|stop-computer|"
+            + "stop-service|start-service|restart-service|set-executionpolicy|netsh|sc\\s+(?:delete|stop|config)|"
+            + "invoke-expression|iex|invoke-webrequest|irm|curl\\s+.*\\||wget\\s+.*\\|"
+            + "clear-recyclebin"
+            + ")(?:$|[\\s;&|()])"
+            + "|(?<![\\d])>{1,2}\\s*\\S+"
+            + "|\\|\\s*(?:iex|sh|bash|powershell|cmd)\\b");
+
+    private static final java.util.regex.Pattern READ_ONLY_PREFIX_RX = java.util.regex.Pattern.compile(
+            "(?i)^(?:"
+            + "(?:ollama|java|javac|python|python3|py|node|npm|git|docker|kubectl|rustc|go|dotnet|gcc|g\\+\\+|cmake)\\s+(?:--version|-version|-v)\\b|"
+            + "ollama\\s+(?:list|ps|show)\\b|"
+            + "git\\s+(?:status|log|diff|branch|remote\\s+-v)\\b|"
+            + "(?:where|which|dir|ls|pwd|whoami|hostname|ipconfig|ver|get-location|get-childitem|systeminfo|date|time|echo)\\b"
+            + ")(?:[^;&|<>])*$");
+
+    private TerminalRunner() {}
+
+    static boolean isRiskyCommand(String cmd) {
+        if (cmd == null) return false;
+        String c = cmd.trim();
+        if (c.isEmpty()) return false;
+        if (RISKY_CMD_RX.matcher(c).find()) return true;
+        if (READ_ONLY_PREFIX_RX.matcher(c).find()) return false;
+        return (c.contains("&&") || c.contains(";") || c.contains("|"))
+                && c.toLowerCase(Locale.ROOT).matches(".*\\b(install|remove|delete|uninstall|push|kill|stop|rm|del)\\b.*");
+    }
+
+    static File resolveCdTarget(String cmd, File curDir) {
+        if (cmd == null) return null;
+        String t = cmd.trim();
+        String rest = null;
+        if (t.equalsIgnoreCase("cd") || t.equalsIgnoreCase("pwd") || t.equalsIgnoreCase("get-location")) {
+            return null;
+        }
+        String low = t.toLowerCase(Locale.ROOT);
+        if (low.startsWith("cd /d ")) rest = t.substring(6).trim();
+        else if (low.startsWith("cd ")) rest = t.substring(3).trim();
+        else if (low.equals("cd..")) rest = "..";
+        else if (low.startsWith("set-location ")) rest = t.substring(13).trim();
+        else return null;
+
+        if (rest.startsWith("\"") && rest.endsWith("\"") && rest.length() >= 2) {
+            rest = rest.substring(1, rest.length() - 1).trim();
+        } else if (rest.startsWith("'") && rest.endsWith("'") && rest.length() >= 2) {
+            rest = rest.substring(1, rest.length() - 1).trim();
+        }
+        if (rest.isEmpty() || rest.contains("&&") || rest.contains(";") || rest.contains("|")) return null;
+        if ("~".equals(rest)) return new File(System.getProperty("user.home", "."));
+        File base = (curDir != null && curDir.isDirectory()) ? curDir : Brain.workspaceDir();
+        File target = new File(rest);
+        if (!target.isAbsolute()) target = new File(base, rest);
+        try { target = target.getCanonicalFile(); } catch (Throwable ignored) {}
+        return target;
+    }
+
+    static ExecResult runShellSync(String cmd, File cwd, ProcessSession session,
+                                   java.util.function.Consumer<String> onStdout,
+                                   java.util.function.Consumer<String> onStderr,
+                                   BooleanSupplier abortCheck) {
+        String clean = cmd == null ? "" : cmd.trim();
+        if (clean.isEmpty()) {
+            return new ExecResult("", 0, "", "", "", 0L, false, false);
+        }
+        List<String> argv = Brain.isWin()
+                ? Arrays.asList("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", clean)
+                : Arrays.asList("/bin/sh", "-c", clean);
+        return runArgvSync(argv, clean, cwd, session, onStdout, onStderr, abortCheck);
+    }
+
+    static ExecResult runArgvSync(List<String> argv, String displayCmd, File cwd, ProcessSession session,
+                                  java.util.function.Consumer<String> onStdout,
+                                  java.util.function.Consumer<String> onStderr,
+                                  BooleanSupplier abortCheck) {
+        long t0 = System.currentTimeMillis();
+        StringBuilder outBuf = new StringBuilder();
+        StringBuilder errBuf = new StringBuilder();
+        StringBuilder combBuf = new StringBuilder();
+        ProcessSession sess = session != null ? session : new ProcessSession();
+        if (abortCheck != null && abortCheck.getAsBoolean()) {
+            return new ExecResult(displayCmd, -1, "", "", "Stopped by user", 0L, true, false);
+        }
+        Process proc;
+        try {
+            ProcessBuilder pb = new ProcessBuilder(argv);
+            if (cwd != null && cwd.isDirectory()) pb.directory(cwd);
+            proc = pb.start();
+            sess.attach(proc);
+        } catch (IOException ex) {
+            String msg = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+            if (onStderr != null) onStderr.accept(msg + "\n");
+            return new ExecResult(displayCmd, 1, "", msg, msg, System.currentTimeMillis() - t0, false, false);
+        }
+
+        final Object combLock = new Object();
+        Thread tOut = new Thread(() -> drainPipe(proc.getInputStream(), outBuf, combBuf, combLock, onStdout), "proton-term-out");
+        Thread tErr = new Thread(() -> drainPipe(proc.getErrorStream(), errBuf, combBuf, combLock, onStderr), "proton-term-err");
+        tOut.setDaemon(true);
+        tErr.setDaemon(true);
+        tOut.start();
+        tErr.start();
+
+        int rc = -1;
+        boolean aborted = false;
+        while (proc.isAlive()) {
+            if (sess.stopRequested || (abortCheck != null && abortCheck.getAsBoolean()) || Thread.currentThread().isInterrupted()) {
+                aborted = true;
+                sess.killTree();
+                break;
+            }
+            try { proc.waitFor(80, TimeUnit.MILLISECONDS); }
+            catch (InterruptedException ie) {
+                aborted = true;
+                sess.killTree();
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        if (!aborted) {
+            try { rc = proc.exitValue(); } catch (Throwable ignored) {}
+        }
+        try { tOut.join(1200); } catch (InterruptedException ignored) {}
+        try { tErr.join(1200); } catch (InterruptedException ignored) {}
+        sess.clear();
+        return new ExecResult(displayCmd, rc, outBuf.toString(), errBuf.toString(),
+                combBuf.toString(), System.currentTimeMillis() - t0, aborted || sess.stopRequested, false);
+    }
+
+    private static void drainPipe(InputStream in, StringBuilder ownBuf, StringBuilder combBuf,
+                                  Object combLock, java.util.function.Consumer<String> sink) {
+        try (BufferedInputStream bis = new BufferedInputStream(in)) {
+            byte[] buf = new byte[1024];
+            int n;
+            while ((n = bis.read(buf)) != -1) {
+                String chunk = new String(buf, 0, n, StandardCharsets.UTF_8);
+                if (ownBuf.length() < 24000) ownBuf.append(chunk);
+                synchronized (combLock) {
+                    if (combBuf.length() < 24000) combBuf.append(chunk);
+                }
+                if (sink != null) sink.accept(chunk);
+            }
+        } catch (Throwable ignored) {}
+    }
+}
+
+@SuppressWarnings("serial")
+class AgentTerminalPanel extends JPanel {
+    private static final Color BG_CARD  = new Color(0x0C0E16);
+    private static final Color BG_HDR   = new Color(0x11131D);
+    private static final Color BG_OUT   = new Color(0x090B12);
+    private static final Color FG_OUT   = new Color(0xE2E8F0);
+    private static final Color FG_ERR   = new Color(0xFCA5A5);
+
+    final boolean docked;
+    private volatile File cwd;
+    private final DefaultStyledDocument doc = new DefaultStyledDocument();
+    private final JTextPane outputPane = new JTextPane(doc);
+    private final JScrollPane outputScroll;
+    private final JTextField inputField;
+
+    private final ProtonIDE.IdePill stopBtn;
+    private final ProtonIDE.IdePill copyBtn;
+    private final ProtonIDE.IdePill clearBtn;
+    private final ProtonIDE.CloseCircleBtn closeBtn;
+
+    private final JPanel approvalBar;
+    private final JLabel approvalCmdLbl = new JLabel();
+    private final JPanel ideErrorBar;
+    private final JLabel ideErrLbl = new JLabel();
+
+    private final List<String> history = new ArrayList<>();
+    private int historyIdx = 0;
+    private final TerminalRunner.ProcessSession activeSession = new TerminalRunner.ProcessSession();
+
+    private volatile boolean running = false;
+    private volatile int lastExitCode = -1;
+    private volatile boolean showingApproval = false;
+    private volatile boolean showingIdeErrors = false;
+    private volatile java.util.concurrent.CompletableFuture<Boolean> approvalFuture;
+    private volatile Runnable onClose;
+    private volatile Runnable externalStopHandler;
+    private volatile Runnable onSingleAutoFix;
+    private volatile Runnable onLoopAutoFix;
+    private volatile javax.swing.Timer pulseTimer;
+    private volatile javax.swing.Timer copyResetTimer;
+
+    AgentTerminalPanel(boolean docked) {
+        this.docked = docked;
+        File defDir = Brain.workspaceDir();
+        if (defDir == null || !defDir.isDirectory()) {
+            defDir = new File(System.getProperty("user.dir", "."));
+        }
+        this.cwd = defDir;
+        setLayout(new BorderLayout());
+        setOpaque(false);
+
+        // ---- Header (38px) ----
+        JPanel header = new JPanel(new BorderLayout(8, 0)) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                g2.setColor(BG_HDR);
+                if (docked) {
+                    g2.fillRect(0, 0, w, h);
+                } else {
+                    g2.fill(new RoundRectangle2D.Float(1, 1, w - 2, h + 14, 15, 15));
+                }
+                g2.setColor(Theme.BORDER);
+                g2.drawLine(0, h - 1, w, h - 1);
+
+                int cy = h / 2;
+                Color dotCol = running ? Theme.ACCENT
+                        : (lastExitCode == 0 ? new Color(0x34D399)
+                        : (lastExitCode > 0 ? new Color(0xEF4444) : Theme.TEXT3));
+                if (running) {
+                    double p = 0.5 + 0.5 * Math.sin(System.currentTimeMillis() / 220.0);
+                    g2.setColor(Theme.alpha(dotCol, 0.25 + 0.25 * p));
+                    g2.fill(new Ellipse2D.Double(10, cy - 6, 12, 12));
+                }
+                g2.setColor(dotCol);
+                g2.fill(new Ellipse2D.Double(13, cy - 3, 6, 6));
+
+                g2.setFont(Fnt.get(Font.BOLD, 10.5f));
+                g2.setColor(Theme.TEXT);
+                FontMetrics tfm = g2.getFontMetrics();
+                String title = "T E R M I N A L";
+                g2.drawString(title, 27, cy + (tfm.getAscent() - tfm.getDescent()) / 2);
+
+                int cwdX = 27 + tfm.stringWidth(title) + 12;
+                int maxCwdW = Math.max(60, w - cwdX - (docked ? 220 : 258));
+                String cwdTxt = compactPath(cwd, g2, maxCwdW - 18);
+                g2.setFont(monoFont(Font.PLAIN, 10.5f));
+                FontMetrics cfm = g2.getFontMetrics();
+                int pw = Math.min(maxCwdW, cfm.stringWidth(cwdTxt) + 16);
+                int ph = 20, py = cy - ph / 2;
+                if (pw >= 44) {
+                    RoundRectangle2D pill = new RoundRectangle2D.Float(cwdX, py, pw, ph, ph, ph);
+                    g2.setColor(Theme.ELEVATED);
+                    g2.fill(pill);
+                    g2.setColor(Theme.BORDER);
+                    g2.setStroke(new BasicStroke(1f));
+                    g2.draw(pill);
+                    g2.setColor(Theme.TEXT2);
+                    g2.drawString(cwdTxt, cwdX + 8, py + (ph + cfm.getAscent() - cfm.getDescent()) / 2);
+                }
+                g2.dispose();
+            }
+        };
+        header.setOpaque(false);
+        header.setPreferredSize(new Dimension(100, 38));
+        header.setBorder(new EmptyBorder(4, 12, 4, 10));
+
+        JPanel hdrRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 5, 1));
+        hdrRight.setOpaque(false);
+        stopBtn = new ProtonIDE.IdePill("Stop", ProtonIDE.IdePill.DANGER);
+        stopBtn.setVisible(false);
+        stopBtn.addActionListener(e -> triggerStop());
+
+        copyBtn = new ProtonIDE.IdePill("Copy", ProtonIDE.IdePill.GLASS);
+        copyBtn.addActionListener(e -> copyOutputToClipboard());
+
+        clearBtn = new ProtonIDE.IdePill("Clear", ProtonIDE.IdePill.SUBTLE);
+        clearBtn.addActionListener(e -> clearOutput(true));
+
+        closeBtn = new ProtonIDE.CloseCircleBtn();
+        closeBtn.setVisible(!docked);
+        closeBtn.addActionListener(e -> {
+            if (onClose != null) onClose.run();
+        });
+
+        hdrRight.add(stopBtn);
+        hdrRight.add(copyBtn);
+        hdrRight.add(clearBtn);
+        if (!docked) {
+            hdrRight.add(Box.createHorizontalStrut(2));
+            hdrRight.add(closeBtn);
+        }
+        header.add(hdrRight, BorderLayout.EAST);
+
+        // ---- Inline Safety Approval Bar ----
+        approvalBar = new JPanel(new BorderLayout(8, 0)) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                g2.setColor(new Color(24, 28, 44));
+                g2.fillRect(0, 0, getWidth(), getHeight());
+                g2.setColor(Theme.alpha(Theme.ACCENT, 0.35));
+                g2.drawLine(0, getHeight() - 1, getWidth(), getHeight() - 1);
+                g2.dispose();
+            }
+        };
+        approvalBar.setOpaque(false);
+        approvalBar.setBorder(new EmptyBorder(6, 12, 6, 10));
+        approvalBar.setVisible(false);
+
+        JLabel appTitle = new JLabel("Approve command:");
+        appTitle.setForeground(new Color(0xFBBF24));
+        appTitle.setFont(Fnt.get(Font.BOLD, 11f));
+        approvalCmdLbl.setForeground(FG_OUT);
+        approvalCmdLbl.setFont(monoFont(Font.PLAIN, 11.5f));
+
+        JPanel appRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        appRight.setOpaque(false);
+        ProtonIDE.IdePill approveRunBtn = new ProtonIDE.IdePill("Run", ProtonIDE.IdePill.PRIMARY);
+        ProtonIDE.IdePill approveSkipBtn = new ProtonIDE.IdePill("Skip / Cancel", ProtonIDE.IdePill.GLASS);
+        approveRunBtn.addActionListener(e -> resolveApproval(true));
+        approveSkipBtn.addActionListener(e -> resolveApproval(false));
+        appRight.add(approveRunBtn);
+        appRight.add(approveSkipBtn);
+        approvalBar.add(appTitle, BorderLayout.WEST);
+        approvalBar.add(approvalCmdLbl, BorderLayout.CENTER);
+        approvalBar.add(appRight, BorderLayout.EAST);
+
+        // ---- Inline IDE Error Auto-Fix Bar ----
+        ideErrorBar = new JPanel(new BorderLayout(8, 0)) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                g2.setColor(new Color(34, 15, 22));
+                g2.fillRect(0, 0, getWidth(), getHeight());
+                g2.setColor(Theme.alpha(ProtonIDE.ERR, 0.35));
+                g2.drawLine(0, getHeight() - 1, getWidth(), getHeight() - 1);
+                g2.dispose();
+            }
+        };
+        ideErrorBar.setOpaque(false);
+        ideErrorBar.setBorder(new EmptyBorder(5, 12, 5, 10));
+        ideErrorBar.setVisible(false);
+
+        ideErrLbl.setForeground(FG_ERR);
+        ideErrLbl.setFont(Fnt.get(Font.BOLD, 11f));
+        ideErrLbl.setText("Run failed \u2014 ready to auto-fix");
+
+        JPanel errRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        errRight.setOpaque(false);
+        ProtonIDE.IdePill fixOnceBtn = new ProtonIDE.IdePill("Auto-Fix with PROTON", ProtonIDE.IdePill.PRIMARY);
+        ProtonIDE.IdePill fixLoopBtn = new ProtonIDE.IdePill("Auto-Fix & Re-Run", ProtonIDE.IdePill.VIOLET);
+        fixOnceBtn.addActionListener(e -> {
+            if (onSingleAutoFix != null) onSingleAutoFix.run();
+        });
+        fixLoopBtn.addActionListener(e -> {
+            if (onLoopAutoFix != null) onLoopAutoFix.run();
+        });
+        errRight.add(fixOnceBtn);
+        errRight.add(fixLoopBtn);
+        ideErrorBar.add(ideErrLbl, BorderLayout.CENTER);
+        ideErrorBar.add(errRight, BorderLayout.EAST);
+
+        JPanel northWrap = new JPanel();
+        northWrap.setOpaque(false);
+        northWrap.setLayout(new BoxLayout(northWrap, BoxLayout.Y_AXIS));
+        northWrap.add(header);
+        northWrap.add(approvalBar);
+        northWrap.add(ideErrorBar);
+
+        // ---- Streaming Output Pane ----
+        outputPane.setEditable(false);
+        outputPane.setBackground(BG_OUT);
+        outputPane.setForeground(FG_OUT);
+        outputPane.setFont(monoFont(Font.PLAIN, 12.5f));
+        outputPane.setBorder(new EmptyBorder(8, 12, 8, 12));
+        outputPane.setCaretColor(BG_OUT);
+
+        outputScroll = new JScrollPane(outputPane);
+        outputScroll.setBorder(BorderFactory.createEmptyBorder());
+        outputScroll.getViewport().setBackground(BG_OUT);
+        outputScroll.setBackground(BG_OUT);
+        outputScroll.getVerticalScrollBar().setUI(new ProtonIDE.DarkScrollBarUI(BG_OUT));
+        outputScroll.getHorizontalScrollBar().setUI(new ProtonIDE.DarkScrollBarUI(BG_OUT));
+        outputScroll.getVerticalScrollBar().setPreferredSize(new Dimension(7, 7));
+        outputScroll.getHorizontalScrollBar().setPreferredSize(new Dimension(7, 7));
+
+        // ---- Interactive Dual-Mode Input Bar (PS > / stdin >) ----
+        inputField = new JTextField() {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                g2.setColor(new Color(0x0E121D));
+                g2.fill(new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 8f, 8f));
+                g2.setColor(isFocusOwner() ? Theme.ACCENT : Theme.BORDER);
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 8f, 8f));
+
+                String prompt = running ? "stdin >" : "PS >";
+                g2.setFont(monoFont(Font.BOLD, 11f));
+                g2.setColor(running ? Theme.CYAN_BRIGHT : Theme.ACCENT);
+                FontMetrics pfm = g2.getFontMetrics();
+                g2.drawString(prompt, 10, (h + pfm.getAscent() - pfm.getDescent()) / 2);
+                g2.dispose();
+
+                super.paintComponent(g);
+                if (getText().isEmpty()) {
+                    Graphics2D gp = UiKit.aa(g);
+                    gp.setFont(monoFont(Font.PLAIN, 11.5f));
+                    gp.setColor(Theme.TEXT3);
+                    FontMetrics fm = gp.getFontMetrics();
+                    String hint = running
+                            ? "Process running \u2014 type stdin line & press Enter\u2026"
+                            : "Type a shell command (dir, cd .., java -version) & press Enter\u2026";
+                    gp.drawString(hint, running ? 68 : 48, (h + fm.getAscent() - fm.getDescent()) / 2);
+                    gp.dispose();
+                }
+            }
+        };
+        inputField.setOpaque(false);
+        inputField.setForeground(FG_OUT);
+        inputField.setCaretColor(Theme.ACCENT);
+        inputField.setFont(new Font(ProtonIDE.MONO, Font.PLAIN, 12));
+        inputField.setBorder(new EmptyBorder(4, 48, 4, 10));
+        inputField.setPreferredSize(new Dimension(100, 32));
+        inputField.addActionListener(e -> handleInputSubmit());
+        inputField.addKeyListener(new KeyAdapter() {
+            @Override public void keyPressed(KeyEvent e) {
+                if (running) return;
+                if (e.getKeyCode() == KeyEvent.VK_UP) {
+                    if (!history.isEmpty() && historyIdx > 0) {
+                        historyIdx--;
+                        inputField.setText(history.get(historyIdx));
+                        inputField.setCaretPosition(inputField.getText().length());
+                    }
+                    e.consume();
+                } else if (e.getKeyCode() == KeyEvent.VK_DOWN) {
+                    if (historyIdx < history.size() - 1) {
+                        historyIdx++;
+                        inputField.setText(history.get(historyIdx));
+                        inputField.setCaretPosition(inputField.getText().length());
+                    } else {
+                        historyIdx = history.size();
+                        inputField.setText("");
+                    }
+                    e.consume();
+                }
+            }
+        });
+
+        JPanel inputWrap = new JPanel(new BorderLayout()) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                g2.setColor(BG_OUT);
+                if (docked) {
+                    g2.fillRect(0, 0, w, h);
+                } else {
+                    g2.fill(new RoundRectangle2D.Float(1, -14, w - 2, h + 13, 15, 15));
+                }
+                g2.dispose();
+            }
+        };
+        inputWrap.setOpaque(false);
+        inputWrap.setBorder(new EmptyBorder(5, 10, 8, 10));
+        inputWrap.add(inputField, BorderLayout.CENTER);
+
+        add(northWrap, BorderLayout.NORTH);
+        add(outputScroll, BorderLayout.CENTER);
+        add(inputWrap, BorderLayout.SOUTH);
+
+        pulseTimer = new javax.swing.Timer(90, e -> {
+            if (running && isShowing()) repaint();
+        });
+        pulseTimer.setCoalesce(true);
+    }
+
+    @Override
+    protected void paintComponent(Graphics g) {
+        if (docked) {
+            g.setColor(BG_OUT);
+            g.fillRect(0, 0, getWidth(), getHeight());
+            return;
+        }
+        Graphics2D g2 = UiKit.aa(g);
+        int w = getWidth(), h = getHeight();
+        g2.setColor(new Color(0, 0, 0, 110));
+        g2.fill(new RoundRectangle2D.Float(2, 4, w - 4, h - 4, 16, 16));
+        RoundRectangle2D card = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 16, 16);
+        g2.setColor(BG_CARD);
+        g2.fill(card);
+        g2.setColor(Theme.BORDER);
+        g2.setStroke(new BasicStroke(1f));
+        g2.draw(card);
+        g2.dispose();
+    }
+
+    private static Font monoFont(int style, float pt) {
+        return new Font(ProtonIDE.MONO, style, Math.max(10, Math.round(pt))).deriveFont(pt);
+    }
+
+    private static String compactPath(File f, Graphics2D g2, int maxW) {
+        String s = f == null ? "." : f.getAbsolutePath();
+        g2.setFont(monoFont(Font.PLAIN, 10.5f));
+        FontMetrics fm = g2.getFontMetrics();
+        if (fm.stringWidth(s) <= maxW) return s;
+        String tail = s;
+        while (tail.length() > 6 && fm.stringWidth("\u2026" + tail) > maxW) {
+            int slash = tail.indexOf(File.separatorChar, 1);
+            if (slash > 0 && slash + 1 < tail.length()) tail = tail.substring(slash);
+            else tail = tail.substring(1);
+        }
+        return "\u2026" + tail;
+    }
+
+    void setOnClose(Runnable r) { this.onClose = r; }
+    void setExternalStopHandler(Runnable r) { this.externalStopHandler = r; }
+    void setIdeAutoFixHandlers(Runnable single, Runnable loop) {
+        this.onSingleAutoFix = single;
+        this.onLoopAutoFix = loop;
+    }
+
+    void setWorkingDirectory(File dir) {
+        if (dir != null && dir.isDirectory()) {
+            this.cwd = dir;
+            edt(this::repaint);
+        }
+    }
+
+    File getWorkingDirectory() { return cwd; }
+    boolean isRunning() { return running; }
+    int getLastExitCode() { return lastExitCode; }
+    boolean isApprovalVisible() { return showingApproval && approvalBar.isVisible(); }
+    boolean isIdeErrorBarVisible() { return ideErrorBar.isVisible(); }
+    boolean isInputFocused() { return inputField != null && inputField.isFocusOwner(); }
+    void focusInput() { edt(() -> inputField.requestFocusInWindow()); }
+
+    String getOutputText() {
+        try { return doc.getText(0, doc.getLength()); } catch (Throwable ex) { return ""; }
+    }
+
+    void clearOutput(boolean hideErrorBar) {
+        edt(() -> {
+            try { doc.remove(0, doc.getLength()); } catch (Throwable ignored) {}
+            if (hideErrorBar) {
+                lastExitCode = -1;
+                showingIdeErrors = false;
+                ideErrorBar.setVisible(false);
+                revalidate();
+                repaint();
+            }
+        });
+    }
+
+    void showIdeErrorActions(boolean show, int exitCode) {
+        edt(() -> {
+            showingIdeErrors = docked && show;
+            if (showingIdeErrors) {
+                ideErrLbl.setText(exitCode != 0
+                        ? ("Exited with code " + exitCode + " \u2014 let PROTON fix & verify?")
+                        : "Build/run failed \u2014 let PROTON fix & verify?");
+            }
+            ideErrorBar.setVisible(showingIdeErrors);
+            revalidate();
+            repaint();
+        });
+    }
+
+    private void copyOutputToClipboard() {
+        String txt = getOutputText();
+        try {
+            Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(txt), null);
+        } catch (Throwable ignored) {}
+        copyBtn.setText("Copied");
+        copyBtn.setVariant(ProtonIDE.IdePill.SUCCESS);
+        if (copyResetTimer != null) copyResetTimer.stop();
+        copyResetTimer = new javax.swing.Timer(1400, e -> {
+            copyBtn.setText("Copy");
+            copyBtn.setVariant(ProtonIDE.IdePill.GLASS);
+        });
+        copyResetTimer.setRepeats(false);
+        copyResetTimer.start();
+    }
+
+    void triggerStop() {
+        if (showingApproval) resolveApproval(false);
+        activeSession.killTree();
+        Runnable ext = externalStopHandler;
+        if (ext != null) {
+            try { ext.run(); } catch (Throwable ignored) {}
+        }
+        setRunningState(false);
+    }
+
+    private void setRunningState(boolean on) {
+        running = on;
+        edt(() -> {
+            stopBtn.setVisible(on);
+            inputField.setBorder(new EmptyBorder(4, on ? 68 : 48, 4, 10));
+            inputField.repaint();
+            if (on) {
+                if (!pulseTimer.isRunning()) pulseTimer.start();
+            } else {
+                pulseTimer.stop();
+            }
+            revalidate();
+            repaint();
+        });
+    }
+
+    private void handleInputSubmit() {
+        String line = inputField.getText();
+        if (running && activeSession.isAlive()) {
+            inputField.setText("");
+            if (activeSession.sendStdin(line)) {
+                appendStdinEcho(line);
+            }
+            return;
+        }
+        String cmd = line == null ? "" : line.trim();
+        inputField.setText("");
+        if (cmd.isEmpty()) return;
+        history.add(cmd);
+        if (history.size() > 80) history.remove(0);
+        historyIdx = history.size();
+        runInteractiveCommand(cmd);
+    }
+
+    void runInteractiveCommand(String cmd) {
+        if (cmd == null || cmd.trim().isEmpty()) return;
+        final String clean = cmd.trim();
+        if (clean.equalsIgnoreCase("cls") || clean.equalsIgnoreCase("clear")) {
+            clearOutput(true);
+            return;
+        }
+        File cdTarget = TerminalRunner.resolveCdTarget(clean, cwd);
+        if (cdTarget != null) {
+            appendEcho(clean);
+            if (cdTarget.isDirectory()) {
+                cwd = cdTarget;
+                lastExitCode = 0;
+                appendStyled(cdTarget.getAbsolutePath() + "\n", FG_OUT, false);
+            } else {
+                lastExitCode = 1;
+                appendStderr("Directory not found: " + cdTarget.getAbsolutePath() + "\n");
+            }
+            return;
+        }
+        if (running) {
+            appendStderr("A process is already running. Click Stop before starting a new command.\n");
+            return;
+        }
+        Thread th = new Thread(() -> {
+            executeAgentShell(clean, false, () -> false);
+        }, "proton-term-cmd");
+        th.setDaemon(true);
+        th.start();
+    }
+
+    boolean awaitApproval(String cmd, BooleanSupplier abortCheck) {
+        java.util.concurrent.CompletableFuture<Boolean> fut = new java.util.concurrent.CompletableFuture<>();
+        approvalFuture = fut;
+        showingApproval = true;
+        edt(() -> {
+            approvalCmdLbl.setText(cmd);
+            approvalCmdLbl.setToolTipText(cmd);
+            approvalBar.setVisible(true);
+            revalidate();
+            repaint();
+        });
+        while (!fut.isDone()) {
+            if ((abortCheck != null && abortCheck.getAsBoolean()) || Thread.currentThread().isInterrupted()) {
+                fut.complete(Boolean.FALSE);
+                break;
+            }
+            try { Thread.sleep(60); }
+            catch (InterruptedException ie) {
+                fut.complete(Boolean.FALSE);
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        showingApproval = false;
+        approvalFuture = null;
+        edt(() -> {
+            approvalBar.setVisible(false);
+            revalidate();
+            repaint();
+        });
+        try { return Boolean.TRUE.equals(fut.get()); } catch (Throwable t) { return false; }
+    }
+
+    void resolveApproval(boolean approved) {
+        java.util.concurrent.CompletableFuture<Boolean> fut = approvalFuture;
+        if (fut != null) fut.complete(approved);
+    }
+
+    TerminalRunner.ExecResult executeAgentShell(String cmd, boolean requireApprovalForRisky, BooleanSupplier abortCheck) {
+        String clean = cmd == null ? "" : cmd.trim();
+        if (clean.isEmpty()) return new TerminalRunner.ExecResult("", 0, "", "", "", 0L, false, false);
+
+        File cdTarget = TerminalRunner.resolveCdTarget(clean, cwd);
+        if (cdTarget != null) {
+            appendEcho(clean);
+            if (cdTarget.isDirectory()) {
+                cwd = cdTarget;
+                lastExitCode = 0;
+                appendStyled(cdTarget.getAbsolutePath() + "\n", FG_OUT, false);
+                return new TerminalRunner.ExecResult(clean, 0, cdTarget.getAbsolutePath(), "", cdTarget.getAbsolutePath(), 5L, false, false);
+            } else {
+                String msg = "Directory not found: " + cdTarget.getAbsolutePath();
+                lastExitCode = 1;
+                appendStderr(msg + "\n");
+                return new TerminalRunner.ExecResult(clean, 1, "", msg, msg, 5L, false, false);
+            }
+        }
+
+        if (requireApprovalForRisky && TerminalRunner.isRiskyCommand(clean)) {
+            appendInfo("Approval required: " + clean + "\n", new Color(0xFBBF24));
+            boolean ok = awaitApproval(clean, abortCheck);
+            if (!ok) {
+                appendInfo("Skipped by user: " + clean + "\n", Theme.TEXT3);
+                return new TerminalRunner.ExecResult(clean, 1, "", "Command skipped by user", "Command skipped by user", 0L, false, true);
+            }
+        }
+
+        appendEcho(clean);
+        showIdeErrorActions(false, 0);
+        setRunningState(true);
+        try {
+            TerminalRunner.ExecResult res = TerminalRunner.runShellSync(
+                    clean, cwd, activeSession, this::appendStdout, this::appendStderr, abortCheck);
+            lastExitCode = res.stoppedByUser ? -1 : res.exitCode;
+            appendCompletion(res.exitCode, res.durationMs, res.stoppedByUser);
+            return res;
+        } finally {
+            setRunningState(false);
+        }
+    }
+
+    TerminalRunner.ExecResult executeProcessSync(List<String> argv, String displayCmd, File runDir,
+                                               BooleanSupplier abortCheck, Runnable onStart, Runnable onEnd) {
+        appendEcho(displayCmd);
+        showIdeErrorActions(false, 0);
+        setRunningState(true);
+        if (onStart != null) edt(onStart);
+        try {
+            TerminalRunner.ExecResult res = TerminalRunner.runArgvSync(
+                    argv, displayCmd, runDir != null ? runDir : cwd, activeSession,
+                    this::appendStdout, this::appendStderr, abortCheck);
+            lastExitCode = res.stoppedByUser ? -1 : res.exitCode;
+            appendCompletion(res.exitCode, res.durationMs, res.stoppedByUser);
+            return res;
+        } finally {
+            setRunningState(false);
+            if (onEnd != null) edt(onEnd);
+        }
+    }
+
+    void appendEcho(String cmd) {
+        appendStyled("> " + cmd + "\n", Theme.ACCENT, true);
+    }
+
+    void appendStdout(String text) {
+        appendStyled(text, FG_OUT, false);
+    }
+
+    void appendStderr(String text) {
+        appendStyled(text, FG_ERR, false);
+    }
+
+    void appendStdinEcho(String line) {
+        appendStyled("stdin> " + line + "\n", Theme.CYAN_BRIGHT, false);
+    }
+
+    void appendInfo(String text, Color c) {
+        appendStyled(text, c, false);
+    }
+
+    void appendInfoBold(String text, Color c) {
+        appendStyled(text, c, true);
+    }
+
+    void appendCompletion(int exitCode, long durationMs, boolean stopped) {
+        if (stopped) {
+            appendStyled("\n[process stopped by user]\n\n", Theme.TEXT3, false);
+            return;
+        }
+        String sec = String.format(Locale.ENGLISH, "%.2fs", Math.max(0L, durationMs) / 1000.0);
+        if (exitCode == 0) {
+            appendStyled("\n\u2713 Exited with code 0 (" + sec + ")\n\n", new Color(0x34D399), true);
+        } else {
+            appendStyled("\n\u2717 Exited with code " + exitCode + " (" + sec + ")\n\n", new Color(0xEF4444), true);
+        }
+    }
+
+    private void appendStyled(String text, Color fg, boolean bold) {
+        if (text == null || text.isEmpty()) return;
+        edt(() -> {
+            SimpleAttributeSet at = new SimpleAttributeSet();
+            StyleConstants.setFontFamily(at, ProtonIDE.MONO);
+            StyleConstants.setFontSize(at, 12);
+            StyleConstants.setForeground(at, fg == null ? FG_OUT : fg);
+            StyleConstants.setBold(at, bold);
+            try {
+                doc.insertString(doc.getLength(), text, at);
+                outputPane.setCaretPosition(doc.getLength());
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    private static void edt(Runnable r) {
+        if (SwingUtilities.isEventDispatchThread()) r.run();
+        else SwingUtilities.invokeLater(r);
+    }
+}
+
 /* =============================================================== */
 /*  PROTON IDE -- Standalone obsidian liquid-glass mini-IDE.       */
 /*  Features syntax highlighting, custom dark scrollbars, live     */
@@ -7709,9 +11950,7 @@ class ProtonIDE extends JFrame {
     private final JLayeredPane editorLayered;
     private final FindBar findBar = new FindBar();
     private final TabBar tabBar = new TabBar();
-    private final JTextPane consolePane = new JTextPane();
-    private final JScrollPane consoleScroll;
-    private final JTextField stdinField = new StdinField();
+    final AgentTerminalPanel terminal = new AgentTerminalPanel(true);
 
     private final LangPill langPill = new LangPill("TEXT");
     private final StatusPill statusPill = new StatusPill("READY", new Color(0x94A3B8));
@@ -7724,8 +11963,8 @@ class ProtonIDE extends JFrame {
     private final IdePill compileBtn;
     private final IdePill runBtn;
     private final IdePill debugBtn;
+    private final IdePill autoFixToggleBtn;
     private final IdePill acceptDiffBtn;
-    private final IdePill clearOutBtn;
     private final CloseCircleBtn closeBtn;
     private final JPanel toolsRight;
 
@@ -7745,11 +11984,15 @@ class ProtonIDE extends JFrame {
     private volatile String activeLang = "text";
     private volatile File activeFile;
     private volatile String lastErrorOutput = "";
-    private volatile Process activeProc;
+    private volatile String lastRunCmdDisplay = "";
+    private volatile int lastRunExitCode = 0;
     private volatile boolean compiledOk = false;
     private volatile long lastCompiledStamp = 0L;
     private volatile Brain debugBrain;
     private volatile java.util.function.Consumer<Boolean> thinkingHook;
+    private volatile boolean autoFixOnError = false;
+    private volatile boolean autoFixRunning = false;
+    private volatile boolean runStopRequested = false;
 
     ProtonIDE() {
         super(main.APP_NAME + " IDE");
@@ -7827,6 +12070,7 @@ class ProtonIDE extends JFrame {
         };
         left.add(logoIcon);
         left.add(langPill);
+        left.add(statusPill);
 
         toolsRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
         toolsRight.setOpaque(false);
@@ -7839,6 +12083,8 @@ class ProtonIDE extends JFrame {
         compileBtn = new IdePill("Compile", IdePill.CYAN);
         runBtn = new IdePill("Run", IdePill.PRIMARY);
         debugBtn = new IdePill("Debug", IdePill.VIOLET);
+        autoFixToggleBtn = new IdePill("Auto-Fix: Off", IdePill.SUBTLE);
+        autoFixToggleBtn.setToolTipText("Automatically run PROTON Auto-Fix & Re-Run when compile/run fails");
         acceptDiffBtn = new IdePill("Accept Diff", IdePill.CYAN);
         acceptDiffBtn.setVisible(false);
         closeBtn = new CloseCircleBtn();
@@ -7850,6 +12096,7 @@ class ProtonIDE extends JFrame {
         compileBtn.addActionListener(e -> compileAction());
         runBtn.addActionListener(e -> runOrStopAction());
         debugBtn.addActionListener(e -> debugAction());
+        autoFixToggleBtn.addActionListener(e -> toggleAutoFixOnError());
         acceptDiffBtn.addActionListener(e -> acceptDiffAction());
         closeBtn.addActionListener(e -> closeIde());
 
@@ -7870,6 +12117,7 @@ class ProtonIDE extends JFrame {
         toolsRight.add(compileBtn);
         toolsRight.add(runBtn);
         toolsRight.add(debugBtn);
+        toolsRight.add(autoFixToggleBtn);
         toolsRight.add(acceptDiffBtn);
         toolsRight.add(Box.createHorizontalStrut(2));
         toolsRight.add(closeBtn);
@@ -7990,79 +12238,24 @@ class ProtonIDE extends JFrame {
         editorLayered.add(scroll, JLayeredPane.DEFAULT_LAYER);
         editorLayered.add(findBar, JLayeredPane.PALETTE_LAYER);
 
-        // ---- Output Console Panel (~156px) ----
-        JPanel consolePanel = new JPanel(new BorderLayout());
-        consolePanel.setBackground(CON_BG);
-        consolePanel.setPreferredSize(new Dimension(100, 156));
-        consolePanel.setMinimumSize(new Dimension(100, 96));
+        // ---- Docked Agentic Terminal Console (~196px) ----
+        terminal.setPreferredSize(new Dimension(100, 196));
+        terminal.setMinimumSize(new Dimension(100, 118));
+        terminal.setExternalStopHandler(() -> {
+            runStopRequested = true;
+            autoFixRunning = false;
+            edt(() -> {
+                runBtn.setText("Run");
+                runBtn.setVariant(IdePill.PRIMARY);
+            });
+        });
+        terminal.setIdeAutoFixHandlers(() -> triggerAutoFix(false), () -> triggerAutoFix(true));
 
-        JPanel consoleHead = new JPanel(new BorderLayout(8, 0)) {
-            @Override protected void paintComponent(Graphics g) {
-                Graphics2D g2 = (Graphics2D) g.create();
-                g2.setColor(CON_HDR);
-                g2.fillRect(0, 0, getWidth(), getHeight());
-                g2.setColor(LINE);
-                g2.drawLine(0, getHeight() - 1, getWidth(), getHeight() - 1);
-                g2.dispose();
-            }
-        };
-        consoleHead.setOpaque(false);
-        consoleHead.setPreferredSize(new Dimension(100, 32));
-        consoleHead.setBorder(new EmptyBorder(4, 12, 4, 10));
-
-        JPanel conLeft = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
-        conLeft.setOpaque(false);
-        JLabel outTitle = new JLabel("O U T P U T");
-        outTitle.setForeground(new Color(0x94A3B8));
-        outTitle.setFont(Fnt.get(Font.BOLD, 10f));
-        conLeft.add(outTitle);
-        conLeft.add(statusPill);
-
-        clearOutBtn = new IdePill("Clear", IdePill.SUBTLE);
-        clearOutBtn.addActionListener(e -> clearConsole());
-        JPanel conRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 2));
-        conRight.setOpaque(false);
-        conRight.add(clearOutBtn);
-
-        consoleHead.add(conLeft, BorderLayout.WEST);
-        consoleHead.add(conRight, BorderLayout.EAST);
-
-        consolePane.setEditable(false);
-        consolePane.setBackground(CON_BG);
-        consolePane.setForeground(new Color(0xCBD5E1));
-        consolePane.setFont(new Font(MONO, Font.PLAIN, 12));
-        consolePane.setBorder(new EmptyBorder(8, 10, 8, 10));
-        consolePane.setCaretColor(CON_BG);
-
-        consoleScroll = new JScrollPane(consolePane);
-        styleDarkScrollPane(consoleScroll, CON_BG, CON_BG);
-
-        // Sleek rounded stdin input pill
-        JPanel stdinWrap = new JPanel(new BorderLayout()) {
-            @Override protected void paintComponent(Graphics g) {
-                g.setColor(CON_BG);
-                g.fillRect(0, 0, getWidth(), getHeight());
-            }
-        };
-        stdinWrap.setOpaque(true);
-        stdinWrap.setBackground(CON_BG);
-        stdinWrap.setBorder(new EmptyBorder(4, 10, 8, 10));
-
-        stdinField.setPreferredSize(new Dimension(100, 30));
-        stdinField.setEnabled(false);
-        stdinField.addActionListener(e -> sendStdin());
-
-        stdinWrap.add(stdinField, BorderLayout.CENTER);
-
-        consolePanel.add(consoleHead, BorderLayout.NORTH);
-        consolePanel.add(consoleScroll, BorderLayout.CENTER);
-        consolePanel.add(stdinWrap, BorderLayout.SOUTH);
-
-        // ---- Resizable Split Between Editor and Output Console ----
-        split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, editorLayered, consolePanel);
+        // ---- Resizable Split Between Editor and Docked AgentTerminalPanel ----
+        split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, editorLayered, terminal);
         split.setBorder(BorderFactory.createEmptyBorder());
         split.setOpaque(false);
-        split.setResizeWeight(0.72);
+        split.setResizeWeight(0.66);
         split.setDividerSize(4);
         split.setContinuousLayout(true);
         split.setUI(new javax.swing.plaf.basic.BasicSplitPaneUI() {
@@ -8196,12 +12389,34 @@ class ProtonIDE extends JFrame {
     void refreshThemeColors() {
         try {
             code.setCaretColor(Theme.ACCENT);
-            stdinField.setCaretColor(Theme.ACCENT);
+            terminal.repaint();
             tabBar.repaint();
             langPill.repaint();
             statusPill.repaint();
             repaint();
         } catch (Throwable ignored) {}
+    }
+
+    boolean isAutoFixOnError() { return autoFixOnError; }
+
+    void setAutoFixOnError(boolean on) {
+        autoFixOnError = on;
+        edt(() -> {
+            autoFixToggleBtn.setText(on ? "Auto-Fix: On" : "Auto-Fix: Off");
+            autoFixToggleBtn.setVariant(on ? IdePill.CYAN : IdePill.SUBTLE);
+            autoFixToggleBtn.repaint();
+        });
+    }
+
+    void toggleAutoFixOnError() {
+        setAutoFixOnError(!autoFixOnError);
+    }
+
+    private void syncTerminalCwd() {
+        File dir = (activeFile != null && activeFile.getParentFile() != null && activeFile.getParentFile().isDirectory())
+                ? activeFile.getParentFile()
+                : Brain.workspaceDir();
+        terminal.setWorkingDirectory(dir);
     }
 
     private void initShortcuts(JComponent root) {
@@ -8225,6 +12440,7 @@ class ProtonIDE extends JFrame {
         bindKey(code, JComponent.WHEN_FOCUSED, KeyStroke.getKeyStroke(KeyEvent.VK_Z, mask), "ide-undo", this::undoAction);
         bindKey(code, JComponent.WHEN_FOCUSED, KeyStroke.getKeyStroke(KeyEvent.VK_Y, mask), "ide-redo", this::redoAction);
         bindKey(code, JComponent.WHEN_FOCUSED, KeyStroke.getKeyStroke(KeyEvent.VK_Z, mask | InputEvent.SHIFT_DOWN_MASK), "ide-redo-shift", this::redoAction);
+        bindKey(root, JComponent.WHEN_IN_FOCUSED_WINDOW, KeyStroke.getKeyStroke(KeyEvent.VK_F5, 0), "ide-run", this::runOrStopAction);
     }
 
     private static void bindKey(JComponent comp, int cond, KeyStroke ks, String name, Runnable r) {
@@ -8286,6 +12502,7 @@ class ProtonIDE extends JFrame {
             code.setCaretPosition(Math.max(0, Math.min(tab.caretPos, tab.doc.getLength())));
         } catch (Throwable ignored) {}
         acceptDiffBtn.setVisible(tab.diffMode);
+        syncTerminalCwd();
         updateHeaderState();
         tabBar.rebuild();
         gutter.revalidate();
@@ -8355,7 +12572,7 @@ class ProtonIDE extends JFrame {
     }
 
     private void undoAction() {
-        if (diffMode || activeTab == null || !activeTab.undo.canUndo()) return;
+        if (activeTab == null || !activeTab.undo.canUndo()) return;
         try {
             activeTab.undo.undo();
             syncAfterUndoRedo();
@@ -8363,7 +12580,7 @@ class ProtonIDE extends JFrame {
     }
 
     private void redoAction() {
-        if (diffMode || activeTab == null || !activeTab.undo.canRedo()) return;
+        if (activeTab == null || !activeTab.undo.canRedo()) return;
         try {
             activeTab.undo.redo();
             syncAfterUndoRedo();
@@ -8772,6 +12989,72 @@ class ProtonIDE extends JFrame {
         });
     }
 
+    /** Applies an AI patch with diff highlights while pushing an undoable edit so Ctrl+Z reverts cleanly. */
+    void applyPatchedCodePreserveUndo(IdeTab tab, File targetFile, String preFixCode,
+                                      String fixed, List<DiffOp> ops, String summary) {
+        final String before = norm(preFixCode);
+        final String after = norm(fixed);
+        edt(() -> {
+            IdeTab t = tab != null ? tab : activeTab;
+            if (t != null) {
+                t.undo.addEdit(new javax.swing.undo.AbstractUndoableEdit() {
+                    private static final long serialVersionUID = 1L;
+                    @Override public String getPresentationName() { return "PROTON Auto-Fix"; }
+                    @Override public void undo() {
+                        super.undo();
+                        restoreTabCodeDirect(t, targetFile, before);
+                    }
+                    @Override public void redo() {
+                        super.redo();
+                        restoreTabCodeDirect(t, targetFile, after);
+                    }
+                });
+            }
+        });
+        applyPrecomputedDiff(after, ops, summary);
+    }
+
+    private void restoreTabCodeDirect(IdeTab tab, File targetFile, String codeStr) {
+        edt(() -> {
+            if (tab != null && tab != activeTab) switchToTab(tab);
+            stopReveal();
+            diffMode = false;
+            if (activeTab != null) {
+                activeTab.diffMode = false;
+                activeTab.cleanCode = codeStr;
+                activeTab.dirty = false;
+                activeTab.compiledOk = false;
+            }
+            fullCode = codeStr;
+            compiledOk = false;
+            code.rowKinds.clear();
+            if (activeTab != null) activeTab.rowKinds.clear();
+            clearDoc();
+            updatingDoc = true;
+            try {
+                code.getStyledDocument().insertString(0, codeStr, defaultEditorAttrs());
+            } catch (Throwable ignored) {
+            } finally {
+                updatingDoc = false;
+            }
+            applyLineSpacing();
+            applySyntaxHighlighting(codeStr, activeLang);
+            acceptDiffBtn.setVisible(false);
+            toolsRight.revalidate();
+            toolsRight.repaint();
+            gutter.revalidate();
+            gutter.repaint();
+            tabBar.repaint();
+            updateFooterMeta();
+            code.setCaretPosition(0);
+            if (targetFile != null) {
+                try { Files.writeString(targetFile.toPath(), codeStr, StandardCharsets.UTF_8); }
+                catch (Throwable ignored) {}
+            }
+            status("READY", new Color(0x94A3B8));
+        });
+    }
+
     void status(String text, Color c) {
         edt(() -> statusPill.setState(text, c));
     }
@@ -8785,15 +13068,10 @@ class ProtonIDE extends JFrame {
     }
 
     void stopProcess() {
-        Process p = activeProc;
-        if (p != null && p.isAlive()) {
-            try { p.descendants().forEach(ProcessHandle::destroyForcibly); } catch (Throwable ignored) {}
-            try { p.destroyForcibly(); } catch (Throwable ignored) {}
-        }
-        activeProc = null;
+        runStopRequested = true;
+        autoFixRunning = false;
+        terminal.triggerStop();
         edt(() -> {
-            stdinField.setEnabled(false);
-            stdinField.setText("");
             runBtn.setText("Run");
             runBtn.setVariant(IdePill.PRIMARY);
         });
@@ -9017,115 +13295,166 @@ class ProtonIDE extends JFrame {
 
     void compileAction() {
         if (diffMode) writeCode(fullCode, false);
+        runStopRequested = false;
         Thread th = new Thread(() -> {
             File target = ensureSavedWorkspaceFile();
             if (target == null) return;
-            runCompileStep(target);
+            syncTerminalCwd();
+            boolean ok = runCompileStep(target, true);
+            if (!ok && autoFixOnError && !autoFixRunning && !runStopRequested && debugBrain != null) {
+                triggerAutoFix(true);
+            }
         }, "proton-ide-compile");
         th.setDaemon(true);
         th.start();
     }
 
     void runOrStopAction() {
-        if (activeProc != null && activeProc.isAlive()) {
+        if (terminal.isRunning() || autoFixRunning) {
             stopProcess();
-            appendConsole("\n[process stopped by user]\n", MUTED);
             status("STOPPED", MUTED);
             return;
         }
         if (diffMode) writeCode(fullCode, false);
+        runStopRequested = false;
         Thread th = new Thread(() -> {
             File target = ensureSavedWorkspaceFile();
             if (target == null) return;
+            syncTerminalCwd();
             runTargetFile(target);
         }, "proton-ide-run");
         th.setDaemon(true);
         th.start();
     }
 
-    void debugAction() {
-        final String oldCode = getCode();
-        final String fname = activeFileName;
-        final String lang = activeLang;
-        final String errOut = lastErrorOutput == null ? "" : lastErrorOutput.trim();
-        final File targetFile = activeFile != null ? activeFile : new File(Brain.workspaceDir(), fname);
+    void triggerAutoFix(boolean loopReRun) {
+        if (autoFixRunning) return;
         final Brain b = debugBrain;
+        if (b == null) {
+            appendConsole("[auto-fix] PROTON Brain is not attached.\n", ERR);
+            status("AUTO-FIX FAILED", ERR);
+            return;
+        }
+        autoFixRunning = true;
+        runStopRequested = false;
+        final IdeTab tab = activeTab;
         final java.util.function.Consumer<Boolean> thHook = thinkingHook;
-
-        debugBtn.setEnabled(false);
-        debugBtn.setText("Debugging\u2026");
-        status("DEBUGGING\u2026", Theme.ACCENT_INDIGO);
-        appendConsole("[debug] Sending " + fname + " to PROTON...\n", Theme.ACCENT);
-        if (thHook != null) thHook.accept(true);
+        edt(() -> {
+            debugBtn.setEnabled(false);
+            debugBtn.setText(loopReRun ? "Fixing\u2026" : "Debugging\u2026");
+            runBtn.setText("Stop");
+            runBtn.setVariant(IdePill.DANGER);
+            if (thHook != null) thHook.accept(true);
+        });
 
         Thread th = new Thread(() -> {
+            final int maxAttempts = loopReRun ? 3 : 1;
+            int verifiedAttempts = 0;
             try {
-                if (b == null) {
-                    SwingUtilities.invokeLater(() -> {
-                        appendConsole("[debug] PROTON Brain is not attached.\n", ERR);
-                        status("DEBUG FAILED", ERR);
-                    });
-                    return;
-                }
-                Brain.DebugResult res = b.debugCode(fname, lang, oldCode, errOut);
-                if (res.truncated) {
-                    SwingUtilities.invokeLater(() -> logWarn("[warn] Output was truncated by model token limit"));
-                }
-                if (res.error != null || res.fixedCode == null || res.fixedCode.trim().isEmpty()) {
-                    final String msg = res.error != null ? res.error : "No usable fixed code returned.";
-                    SwingUtilities.invokeLater(() -> {
-                        appendConsole("[debug] Failed: " + msg + "\n", ERR);
-                        status("DEBUG FAILED", ERR);
-                    });
-                    return;
-                }
+                for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                    if (runStopRequested || !autoFixRunning) break;
+                    final String fname = activeFileName;
+                    final String lang = activeLang;
+                    final File targetFile = activeFile != null ? activeFile : new File(Brain.workspaceDir(), fname);
+                    final String preFixCode = diffMode ? fullCode : getCode();
+                    final String errOut = lastErrorOutput == null ? "" : lastErrorOutput.trim();
+                    final String cmdCtx = lastRunCmdDisplay;
+                    final int rcCtx = lastRunExitCode != 0 ? lastRunExitCode : 1;
 
-                String fixed = norm(res.fixedCode);
-                List<DiffOp> ops = diffLines(splitLines(oldCode), splitLines(fixed));
+                    status(loopReRun ? ("AUTO-FIX " + attempt + "/" + maxAttempts) : "DEBUGGING\u2026", Theme.ACCENT_INDIGO);
+                    appendConsole(loopReRun
+                            ? ("\n[auto-fix] Attempt " + attempt + "/" + maxAttempts + " (exit " + rcCtx + "): sending " + fname + " to PROTON\u2026\n")
+                            : ("[debug] Sending " + fname + " to PROTON\u2026\n"), Theme.ACCENT);
 
-                try {
-                    if (targetFile.getParentFile() != null && !targetFile.getParentFile().isDirectory()) {
-                        targetFile.getParentFile().mkdirs();
+                    Brain.DebugResult res = b.debugCodeWithCommand(fname, lang, preFixCode, cmdCtx, rcCtx, errOut);
+                    if (runStopRequested || !autoFixRunning) break;
+                    if (res.truncated) logWarn("[warn] Output was truncated by model token limit");
+                    if (res.error != null || res.fixedCode == null || res.fixedCode.trim().isEmpty()) {
+                        String msg = res.error != null ? res.error : "No usable fixed code returned.";
+                        appendConsole("[auto-fix] Failed: " + msg + "\n", ERR);
+                        status("FIX FAILED", ERR);
+                        break;
                     }
-                    Files.writeString(targetFile.toPath(), fixed, StandardCharsets.UTF_8);
-                } catch (Throwable ignored) {}
 
-                b.ideCode = fixed;
-                b.ideFile = fname;
-                b.ideActive = true;
-                lastErrorOutput = "";
-                if (activeTab != null) {
-                    activeTab.diskFile = targetFile;
-                    activeTab.lastErrorOutput = "";
-                    activeTab.dirty = false;
-                    activeTab.cleanCode = fixed;
+                    String fixed = norm(res.fixedCode);
+                    List<DiffOp> ops = diffLines(splitLines(preFixCode), splitLines(fixed));
+                    try {
+                        if (targetFile.getParentFile() != null && !targetFile.getParentFile().isDirectory()) {
+                            targetFile.getParentFile().mkdirs();
+                        }
+                        Files.writeString(targetFile.toPath(), fixed, StandardCharsets.UTF_8);
+                    } catch (Throwable ignored) {}
+
+                    b.ideCode = fixed;
+                    b.ideFile = fname;
+                    b.ideActive = true;
+                    if (tab != null) {
+                        tab.diskFile = targetFile;
+                        tab.dirty = false;
+                        tab.cleanCode = fixed;
+                    }
+                    String sum = (res.summary == null || res.summary.trim().isEmpty())
+                            ? ("Fixed issues in " + fname)
+                            : res.summary.trim();
+
+                    applyPatchedCodePreserveUndo(tab, targetFile, preFixCode, fixed, ops, sum);
+
+                    if (!loopReRun) {
+                        lastErrorOutput = "";
+                        if (tab != null) tab.lastErrorOutput = "";
+                        terminal.showIdeErrorActions(false, 0);
+                        new Thread(() -> { try { b.speak(sum); } catch (Throwable ignored) {} }, "proton-debug-tts").start();
+                        break;
+                    }
+
+                    // Re-run automatically to verify the fix
+                    compiledOk = false;
+                    if (tab != null) tab.compiledOk = false;
+                    int nextRc = runTargetFileSync(targetFile, false);
+                    if (runStopRequested || !autoFixRunning) break;
+                    if (nextRc == 0) {
+                        verifiedAttempts = attempt;
+                        lastErrorOutput = "";
+                        if (tab != null) tab.lastErrorOutput = "";
+                        terminal.showIdeErrorActions(false, 0);
+                        String okMsg = "Fixed & verified in " + verifiedAttempts
+                                + (verifiedAttempts == 1 ? " attempt" : " attempts") + "\n";
+                        terminal.appendInfoBold(okMsg, OK);
+                        status("FIXED (" + verifiedAttempts + "x)", OK);
+                        final String spokenDone = "Fixed " + fname + " in " + verifiedAttempts
+                                + (verifiedAttempts == 1 ? " attempt." : " attempts.");
+                        new Thread(() -> { try { b.speak(spokenDone); } catch (Throwable ignored) {} }, "proton-debug-tts").start();
+                        break;
+                    }
+                    if (attempt == maxAttempts) {
+                        appendConsole("[auto-fix] Reached max " + maxAttempts + " attempts; please review remaining output above.\n", WARN);
+                        status("FIX INCOMPLETE", WARN);
+                        terminal.showIdeErrorActions(true, nextRc);
+                    }
                 }
-
-                final String summary = (res.summary == null || res.summary.trim().isEmpty())
-                        ? ("Fixed issues in " + fname)
-                        : res.summary.trim();
-
-                SwingUtilities.invokeLater(() -> applyPrecomputedDiff(fixed, ops, summary));
-
-                new Thread(() -> {
-                    try { b.speak(summary); } catch (Throwable ignored) {}
-                }, "proton-debug-tts").start();
-            } catch (Exception ex) {
-                final String msg = ex.getMessage() == null ? ex.toString() : ex.getMessage();
-                SwingUtilities.invokeLater(() -> {
-                    appendConsole("[debug] Error: " + msg + "\n", ERR);
-                    status("DEBUG FAILED", ERR);
-                });
+            } catch (Throwable ex) {
+                String msg = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+                appendConsole("[auto-fix] Error: " + msg + "\n", ERR);
+                status("AUTO-FIX FAILED", ERR);
             } finally {
-                SwingUtilities.invokeLater(() -> {
+                autoFixRunning = false;
+                edt(() -> {
                     debugBtn.setText("Debug");
                     debugBtn.setEnabled(true);
+                    if (!terminal.isRunning()) {
+                        runBtn.setText("Run");
+                        runBtn.setVariant(IdePill.PRIMARY);
+                    }
                     if (thHook != null) thHook.accept(false);
                 });
             }
-        }, "proton-ide-debug");
+        }, "proton-ide-autofix");
         th.setDaemon(true);
         th.start();
+    }
+
+    void debugAction() {
+        triggerAutoFix(false);
     }
 
     /* ---------------- compile / run internals ---------------- */
@@ -9285,7 +13614,7 @@ class ProtonIDE extends JFrame {
         }
     }
 
-    private boolean runCompileStep(File target) {
+    private boolean runCompileStep(File target, boolean showErrorBar) {
         flushDirtyTabsInDir(target.getParentFile());
         String ext = extOf(target.getName());
         List<String> cmd = buildCompileCmd(target, ext);
@@ -9293,53 +13622,44 @@ class ProtonIDE extends JFrame {
 
         clearConsolePreserveErrors(false);
         status("COMPILING\u2026", Theme.ACCENT);
-        appendConsole("$ " + String.join(" ", cmd) + "\n", MUTED);
+        String dispCmd = String.join(" ", cmd);
+        lastRunCmdDisplay = dispCmd;
+        TerminalRunner.ExecResult res = executeCmdWithFallback(cmd, dispCmd, target, ext);
 
-        StringBuilder errBuf = new StringBuilder();
-        try {
-            ProcessBuilder pb = new ProcessBuilder(cmd);
-            if (target.getParentFile() != null) pb.directory(target.getParentFile());
-            Process proc = pb.start();
-            int rc = streamProcessOutput(proc, errBuf, false);
-            if (rc == 0) {
-                compiledOk = true;
-                if (activeTab != null) activeTab.compiledOk = true;
-                lastCompiledStamp = System.currentTimeMillis();
-                lastErrorOutput = "";
-                status("\u2713 Compiled", OK);
-                appendConsole("\u2713 Compiled successfully (exit 0)\n", OK);
-                return true;
-            } else {
-                compiledOk = false;
-                if (activeTab != null) activeTab.compiledOk = false;
-                String msg = errBuf.toString().trim();
-                lastErrorOutput = msg.isEmpty() ? ("Compiler exited with code " + rc) : msg;
-                status("\u2717 Compile failed", ERR);
-                appendConsole("\u2717 Compile failed (exit " + rc + ")\n", ERR);
-                return false;
-            }
-        } catch (IOException ex) {
-            if ("java".equals(ext) && isToolNotFound(ex)) {
-                Boolean embedded = runEmbeddedJavac(target);
-                if (embedded != null) return embedded;
-            }
+        if (res.stoppedByUser) {
             compiledOk = false;
-            lastErrorOutput = ex.getMessage() == null ? ex.toString() : ex.getMessage();
-            if (isToolNotFound(ex)) {
-                status("TOOL MISSING", WARN);
-                logWarn("[warn] Compiler not found (" + cmd.get(0) + "): install it and ensure it is on PATH.");
-            } else {
-                status("\u2717 Compile failed", ERR);
-                appendConsole("Compiler launch failed: " + lastErrorOutput + "\n", ERR);
-            }
-            return false;
-        } catch (Throwable ex) {
-            compiledOk = false;
-            lastErrorOutput = ex.getMessage() == null ? ex.toString() : ex.getMessage();
-            status("\u2717 Compile failed", ERR);
-            appendConsole("Compiler launch failed: " + lastErrorOutput + "\n", ERR);
+            lastRunExitCode = -1;
+            status("STOPPED", MUTED);
             return false;
         }
+        if ("java".equals(ext) && res.exitCode != 0 && looksLikeMissingTool(res)) {
+            Boolean embedded = runEmbeddedJavac(target);
+            if (embedded != null) return embedded;
+        }
+        if (res.exitCode == 0) {
+            compiledOk = true;
+            if (activeTab != null) activeTab.compiledOk = true;
+            lastCompiledStamp = System.currentTimeMillis();
+            lastErrorOutput = "";
+            lastRunExitCode = 0;
+            status("Compiled", OK);
+            terminal.showIdeErrorActions(false, 0);
+            return true;
+        }
+        compiledOk = false;
+        if (activeTab != null) activeTab.compiledOk = false;
+        lastRunExitCode = res.exitCode;
+        String msg = !res.stderr.trim().isEmpty() ? res.stderr.trim() : res.combined.trim();
+        lastErrorOutput = msg.isEmpty() ? ("Compiler exited with code " + res.exitCode) : msg;
+        if (activeTab != null) activeTab.lastErrorOutput = lastErrorOutput;
+        if (looksLikeMissingTool(res)) {
+            status("TOOL MISSING", WARN);
+            logWarn("[warn] Compiler not found (" + cmd.get(0) + "): install it and ensure it is on PATH.");
+        } else {
+            status("Compile failed", ERR);
+        }
+        if (showErrorBar) terminal.showIdeErrorActions(true, res.exitCode);
+        return false;
     }
 
     private File resolveHtmlTarget(File target, String ext) {
@@ -9361,6 +13681,13 @@ class ProtonIDE extends JFrame {
     }
 
     private void runTargetFile(File target) {
+        int rc = runTargetFileSync(target, true);
+        if (rc != 0 && !runStopRequested && !autoFixRunning && autoFixOnError && debugBrain != null) {
+            triggerAutoFix(true);
+        }
+    }
+
+    int runTargetFileSync(File target, boolean allowErrorBar) {
         flushDirtyTabsInDir(target.getParentFile());
         String ext = extOf(target.getName());
         if ("html".equals(ext) || "htm".equals(ext) || "css".equals(ext)) {
@@ -9368,20 +13695,22 @@ class ProtonIDE extends JFrame {
             File htmlFile = resolveHtmlTarget(target, ext);
             if (htmlFile == null || !htmlFile.isFile()) {
                 status("SAVED", OK);
-                appendConsole("[saved: " + target.getAbsolutePath() + " — open or create an .html file to preview in browser]\n", MUTED);
-                return;
+                appendConsole("[saved: " + target.getAbsolutePath() + " \u2014 open or create an .html file to preview in browser]\n", MUTED);
+                return 0;
             }
             try {
                 if (Desktop.isDesktopSupported()) Desktop.getDesktop().browse(htmlFile.toURI());
                 status("OPENED IN BROWSER", OK);
                 appendConsole("[opened in default browser: " + htmlFile.getAbsolutePath() + "]\n", OK);
                 lastErrorOutput = "";
+                terminal.showIdeErrorActions(false, 0);
+                return 0;
             } catch (Throwable ex) {
                 lastErrorOutput = String.valueOf(ex.getMessage());
                 status("OPEN FAILED", ERR);
                 appendConsole("Failed to open HTML: " + lastErrorOutput + "\n", ERR);
+                return 1;
             }
-            return;
         }
 
         if (isCompiledExt(ext)) {
@@ -9412,7 +13741,9 @@ class ProtonIDE extends JFrame {
             } else if ("go".equals(ext)) {
                 needsCompile = false;
             }
-            if (needsCompile && !runCompileStep(target)) return;
+            if (needsCompile && !runCompileStep(target, allowErrorBar)) {
+                return lastRunExitCode != 0 ? lastRunExitCode : 1;
+            }
             if (!needsCompile) clearConsolePreserveErrors(false);
         } else {
             clearConsolePreserveErrors(false);
@@ -9422,133 +13753,77 @@ class ProtonIDE extends JFrame {
         if (cmd == null) {
             appendConsole("No runtime configured for ." + ext + " files.\n", ERR);
             status("UNSUPPORTED", ERR);
-            return;
+            return 1;
         }
 
+        String dispCmd = String.join(" ", cmd);
+        lastRunCmdDisplay = dispCmd;
         status("RUNNING", Theme.ACCENT);
-        appendConsole("$ " + String.join(" ", cmd) + "\n", MUTED);
 
-        StringBuilder errBuf = new StringBuilder();
-        try {
-            Process proc = startWithFallback(cmd, target, ext);
-            activeProc = proc;
-            edt(() -> {
-                runBtn.setText("Stop");
-                runBtn.setVariant(IdePill.DANGER);
-                stdinField.setEnabled(true);
-            });
-            int rc = streamProcessOutput(proc, errBuf, true);
-            activeProc = null;
-            edt(() -> {
-                stdinField.setEnabled(false);
-                stdinField.setText("");
-                runBtn.setText("Run");
-                runBtn.setVariant(IdePill.PRIMARY);
-            });
-            if (rc == 0) {
-                lastErrorOutput = "";
-                status("READY", OK);
-                appendConsole("\nProcess exited with code 0\n", OK);
-            } else {
-                String msg = errBuf.toString().trim();
-                lastErrorOutput = msg.isEmpty() ? ("Process exited with code " + rc) : msg;
-                status("EXIT " + rc, ERR);
-                appendConsole("\nProcess exited with code " + rc + "\n", ERR);
-            }
-        } catch (IOException ex) {
-            activeProc = null;
-            edt(() -> {
-                stdinField.setEnabled(false);
-                runBtn.setText("Run");
-                runBtn.setVariant(IdePill.PRIMARY);
-            });
-            lastErrorOutput = ex.getMessage() == null ? ex.toString() : ex.getMessage();
-            if (isToolNotFound(ex)) {
+        TerminalRunner.ExecResult res = executeCmdWithFallback(cmd, dispCmd, target, ext);
+        if (res.stoppedByUser) {
+            lastRunExitCode = -1;
+            status("STOPPED", MUTED);
+            return 0;
+        }
+        lastRunExitCode = res.exitCode;
+        if (res.exitCode == 0) {
+            lastErrorOutput = "";
+            if (activeTab != null) activeTab.lastErrorOutput = "";
+            status("READY", OK);
+            terminal.showIdeErrorActions(false, 0);
+        } else {
+            String msg = !res.stderr.trim().isEmpty() ? res.stderr.trim() : res.combined.trim();
+            lastErrorOutput = msg.isEmpty() ? ("Process exited with code " + res.exitCode) : msg;
+            if (activeTab != null) activeTab.lastErrorOutput = lastErrorOutput;
+            if (looksLikeMissingTool(res)) {
                 status("TOOL MISSING", WARN);
                 logWarn("[warn] Runtime not found (" + cmd.get(0) + "): install it and ensure it is on PATH.");
             } else {
-                status("RUN FAILED", ERR);
-                appendConsole("Execution failed: " + lastErrorOutput + "\n", ERR);
+                status("EXIT " + res.exitCode, ERR);
             }
-        } catch (Throwable ex) {
-            activeProc = null;
-            edt(() -> {
-                stdinField.setEnabled(false);
-                runBtn.setText("Run");
-                runBtn.setVariant(IdePill.PRIMARY);
-            });
-            lastErrorOutput = ex.getMessage() == null ? ex.toString() : ex.getMessage();
-            status("RUN FAILED", ERR);
-            appendConsole("Execution failed: " + lastErrorOutput + "\n", ERR);
+            if (allowErrorBar) terminal.showIdeErrorActions(true, res.exitCode);
         }
+        return res.exitCode;
     }
 
-    private Process startWithFallback(List<String> cmd, File target, String ext) throws IOException {
-        try {
-            ProcessBuilder pb = new ProcessBuilder(cmd);
-            if (target.getParentFile() != null) pb.directory(target.getParentFile());
-            return pb.start();
-        } catch (IOException ex) {
+    private TerminalRunner.ExecResult executeCmdWithFallback(List<String> cmd, String dispCmd, File target, String ext) {
+        File runDir = target.getParentFile();
+        terminal.setWorkingDirectory(runDir != null ? runDir : Brain.workspaceDir());
+        Runnable onStart = () -> {
+            runBtn.setText("Stop");
+            runBtn.setVariant(IdePill.DANGER);
+        };
+        Runnable onEnd = () -> {
+            if (!autoFixRunning) {
+                runBtn.setText("Run");
+                runBtn.setVariant(IdePill.PRIMARY);
+            }
+        };
+        TerminalRunner.ExecResult res = terminal.executeProcessSync(
+                cmd, dispCmd, runDir, () -> runStopRequested, onStart, onEnd);
+        if (res.exitCode != 0 && !res.stoppedByUser && looksLikeMissingTool(res)) {
             if ("py".equals(ext) && "python".equals(cmd.get(0))) {
                 List<String> alt = new ArrayList<>(cmd);
                 alt.set(0, "py");
-                ProcessBuilder pb = new ProcessBuilder(alt);
-                if (target.getParentFile() != null) pb.directory(target.getParentFile());
-                return pb.start();
+                return terminal.executeProcessSync(alt, String.join(" ", alt), runDir,
+                        () -> runStopRequested, onStart, onEnd);
             }
             if (isWindows() && "npx".equals(cmd.get(0))) {
                 List<String> alt = new ArrayList<>(cmd);
                 alt.set(0, "npx.cmd");
-                ProcessBuilder pb = new ProcessBuilder(alt);
-                if (target.getParentFile() != null) pb.directory(target.getParentFile());
-                return pb.start();
+                return terminal.executeProcessSync(alt, String.join(" ", alt), runDir,
+                        () -> runStopRequested, onStart, onEnd);
             }
-            throw ex;
         }
+        return res;
     }
 
-    private int streamProcessOutput(Process proc, StringBuilder errBuf, boolean collectOutOnError) throws InterruptedException {
-        final StringBuilder outBuf = new StringBuilder();
-        Thread tOut = new Thread(() -> pipeStream(proc.getInputStream(), new Color(0xE2E8F0), outBuf), "proton-ide-out");
-        Thread tErr = new Thread(() -> pipeStream(proc.getErrorStream(), ERR, errBuf), "proton-ide-err");
-        tOut.setDaemon(true);
-        tErr.setDaemon(true);
-        tOut.start();
-        tErr.start();
-        int rc = proc.waitFor();
-        tOut.join(1500);
-        tErr.join(1500);
-        if (rc != 0 && errBuf.length() == 0 && collectOutOnError && outBuf.length() > 0) {
-            errBuf.append(outBuf);
-        }
-        return rc;
-    }
-
-    private void pipeStream(InputStream in, Color fg, StringBuilder capture) {
-        try (BufferedInputStream bis = new BufferedInputStream(in)) {
-            byte[] buf = new byte[1024];
-            int n;
-            while ((n = bis.read(buf)) != -1) {
-                String chunk = new String(buf, 0, n, StandardCharsets.UTF_8);
-                if (capture != null && capture.length() < 16000) capture.append(chunk);
-                appendConsole(chunk, fg);
-            }
-        } catch (Throwable ignored) {}
-    }
-
-    private void sendStdin() {
-        Process p = activeProc;
-        String line = stdinField.getText();
-        stdinField.setText("");
-        if (p == null || !p.isAlive()) return;
-        try {
-            OutputStream os = p.getOutputStream();
-            os.write((line + System.lineSeparator()).getBytes(StandardCharsets.UTF_8));
-            os.flush();
-            appendConsole("> " + line + "\n", Theme.ACCENT);
-        } catch (Throwable ex) {
-            appendConsole("stdin error: " + ex.getMessage() + "\n", ERR);
-        }
+    private static boolean looksLikeMissingTool(TerminalRunner.ExecResult res) {
+        if (res == null || res.stderr == null) return false;
+        String m = res.stderr.toLowerCase(Locale.ROOT);
+        return m.contains("cannot run program") || m.contains("error=2") || m.contains("no such file or directory")
+                || m.contains("the system cannot find the file specified");
     }
 
     private static List<String> buildCompileCmd(File target, String ext) {
@@ -9766,7 +14041,7 @@ class ProtonIDE extends JFrame {
         if (!splitDividerInit) {
             splitDividerInit = true;
             SwingUtilities.invokeLater(() -> {
-                if (split.getHeight() > 0) split.setDividerLocation(0.72);
+                if (split.getHeight() > 0) split.setDividerLocation(0.66);
             });
         }
         toFront();
@@ -9812,10 +14087,7 @@ class ProtonIDE extends JFrame {
 
     private void clearConsolePreserveErrors(boolean resetLastErr) {
         if (resetLastErr) lastErrorOutput = "";
-        edt(() -> {
-            try { consolePane.getStyledDocument().remove(0, consolePane.getStyledDocument().getLength()); }
-            catch (Throwable ignored) {}
-        });
+        terminal.clearOutput(resetLastErr);
     }
 
     void logWarn(String msg) {
@@ -9825,17 +14097,7 @@ class ProtonIDE extends JFrame {
 
     private void appendConsole(String text, Color fg) {
         if (text == null || text.isEmpty()) return;
-        edt(() -> {
-            SimpleAttributeSet at = new SimpleAttributeSet();
-            StyleConstants.setFontFamily(at, MONO);
-            StyleConstants.setFontSize(at, 12);
-            StyleConstants.setForeground(at, fg);
-            try {
-                StyledDocument doc = consolePane.getStyledDocument();
-                doc.insertString(doc.getLength(), text, at);
-                consolePane.setCaretPosition(doc.getLength());
-            } catch (Throwable ignored) {}
-        });
+        terminal.appendInfo(text, fg);
     }
 
     private void stopReveal() {
@@ -10508,49 +14770,6 @@ class ProtonIDE extends JFrame {
             }
             g2.drawString(draw, 18, (h + fm.getAscent() - fm.getDescent()) / 2);
             g2.dispose();
-        }
-    }
-
-    private static final class StdinField extends JTextField {
-        private boolean focused = false;
-        StdinField() {
-            setOpaque(false);
-            setForeground(new Color(0xE2E8F0));
-            setCaretColor(Theme.ACCENT);
-            setSelectionColor(Theme.BORDER_HOVER);
-            setSelectedTextColor(Color.WHITE);
-            setFont(new Font(MONO, Font.PLAIN, 12));
-            setBorder(BorderFactory.createEmptyBorder(6, 26, 6, 12));
-            addFocusListener(new FocusAdapter() {
-                @Override public void focusGained(FocusEvent e) { focused = true; repaint(); }
-                @Override public void focusLost(FocusEvent e) { focused = false; repaint(); }
-            });
-        }
-        @Override protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-            int w = getWidth(), h = getHeight();
-            RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 16f, 16f);
-            g2.setColor(Theme.ELEVATED);
-            g2.fill(rr);
-            g2.setColor(focused ? Theme.BORDER_FOCUS : LINE);
-            g2.setStroke(new BasicStroke(1f));
-            g2.draw(rr);
-
-            FontMetrics fm = g2.getFontMetrics(getFont());
-            int baseY = (h + fm.getAscent() - fm.getDescent()) / 2;
-            g2.setFont(new Font(MONO, Font.BOLD, 13));
-            g2.setColor(Theme.ACCENT);
-            g2.drawString("\u203A", 11, baseY);
-
-            if (getText().isEmpty()) {
-                g2.setFont(Fnt.get(Font.PLAIN, 11.5f));
-                g2.setColor(new Color(0x475569));
-                g2.drawString("Type program input and press Enter\u2026", 26, baseY);
-            }
-            g2.dispose();
-            super.paintComponent(g);
         }
     }
 
@@ -11354,26 +15573,34 @@ class ProtonIDE extends JFrame {
 
 @SuppressWarnings("serial")
 class ActionPillOverlay extends JWindow {
-    static final int W = 340;
-    static final int H = 42;
+    static final int W = 410;
+    static final int H = 44;
     private static volatile ActionPillOverlay activeInstance;
     private static volatile boolean captureSuspended = false;
 
     private final S s;
     private final Runnable onAbort;
     private final Runnable onRestore;
+    private final Runnable onResume;
     private final javax.swing.Timer pulseTimer;
     private javax.swing.Timer hideTimer;
     private boolean hoverStop = false;
+    private boolean hoverResume = false;
     private boolean hoverPill = false;
     private final Rectangle stopR = new Rectangle();
+    private final Rectangle resumeR = new Rectangle();
 
     ActionPillOverlay(S s, Runnable onAbort, Runnable onRestore) {
+        this(s, onAbort, onRestore, null);
+    }
+
+    ActionPillOverlay(S s, Runnable onAbort, Runnable onRestore, Runnable onResume) {
         super((Frame) null);
         activeInstance = this;
         this.s = s;
         this.onAbort = onAbort;
         this.onRestore = onRestore;
+        this.onResume = onResume;
         setAlwaysOnTop(true);
         setFocusableWindowState(false);
         try { setAutoRequestFocus(false); } catch (Throwable ignored) {}
@@ -11388,20 +15615,26 @@ class ActionPillOverlay extends JWindow {
                 MouseAdapter ma = new MouseAdapter() {
                     @Override public void mouseMoved(MouseEvent e) {
                         boolean hs = stopR.contains(e.getPoint());
-                        boolean hp = !hs;
-                        if (hs != hoverStop || hp != hoverPill) {
-                            hoverStop = hs; hoverPill = hp; repaint();
+                        boolean hr = s.companionPaused && resumeR.contains(e.getPoint());
+                        boolean hp = !hs && !hr;
+                        if (hs != hoverStop || hr != hoverResume || hp != hoverPill) {
+                            hoverStop = hs; hoverResume = hr; hoverPill = hp; repaint();
                         }
                     }
                     @Override public void mouseExited(MouseEvent e) {
-                        if (hoverStop || hoverPill) {
-                            hoverStop = false; hoverPill = false; repaint();
+                        if (hoverStop || hoverResume || hoverPill) {
+                            hoverStop = false; hoverResume = false; hoverPill = false; repaint();
                         }
                     }
                     @Override public void mouseClicked(MouseEvent e) {
                         if (!SwingUtilities.isLeftMouseButton(e)) return;
                         if (stopR.contains(e.getPoint())) {
                             if (ActionPillOverlay.this.onAbort != null) ActionPillOverlay.this.onAbort.run();
+                        } else if (s.companionPaused && resumeR.contains(e.getPoint())) {
+                            HumanCursor.syncLastPointerFromScreen();
+                            s.companionPaused = false;
+                            if (ActionPillOverlay.this.onResume != null) ActionPillOverlay.this.onResume.run();
+                            else repaint();
                         } else {
                             if (ActionPillOverlay.this.onRestore != null) ActionPillOverlay.this.onRestore.run();
                         }
@@ -11413,16 +15646,18 @@ class ActionPillOverlay extends JWindow {
             @Override protected void paintComponent(Graphics g) {
                 Graphics2D g2 = UiKit.aa(g);
                 int w = getWidth(), h = getHeight();
+                boolean done = s.companionDone;
+                boolean paused = !done && s.companionPaused;
                 RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, h, h);
                 g2.setColor(Theme.SURFACE);
                 g2.fill(rr);
-                g2.setColor(hoverPill ? Theme.BORDER_FOCUS : Theme.BORDER);
+                Color borderCol = paused ? new Color(0xF59E0B) : (hoverPill ? Theme.BORDER_FOCUS : Theme.BORDER);
+                g2.setColor(borderCol);
                 g2.setStroke(new BasicStroke(1f));
                 g2.draw(rr);
 
-                boolean done = s.companionDone;
-                Color dotCol = done ? new Color(0x22C55E) : Theme.ACCENT;
-                double pulse = done ? 1.0 : (0.55 + 0.45 * Math.sin(System.currentTimeMillis() / 240.0));
+                Color dotCol = done ? new Color(0x22C55E) : (paused ? new Color(0xF59E0B) : Theme.ACCENT);
+                double pulse = (done || paused) ? 1.0 : (0.55 + 0.45 * Math.sin(System.currentTimeMillis() / 240.0));
                 int dx = 18, cy = h / 2;
                 g2.setColor(Theme.alpha(dotCol, 0.25 * pulse));
                 g2.fill(new Ellipse2D.Double(dx - 7, cy - 7, 14, 14));
@@ -11432,6 +15667,27 @@ class ActionPillOverlay extends JWindow {
                 int sbW = 54, sbH = 26;
                 int sbX = w - 10 - sbW, sbY = (h - sbH) / 2;
                 stopR.setBounds(sbX, sbY, sbW, sbH);
+                int rightTextLimit = done ? (w - 16) : (sbX - 10);
+
+                if (paused) {
+                    int rw = 64;
+                    int rx = sbX - 6 - rw;
+                    resumeR.setBounds(rx, sbY, rw, sbH);
+                    RoundRectangle2D rrr = new RoundRectangle2D.Float(rx, sbY, rw, sbH, sbH, sbH);
+                    g2.setColor(hoverResume ? new Color(0xF59E0B) : Theme.alpha(new Color(0xF59E0B), 0.18));
+                    g2.fill(rrr);
+                    g2.setColor(new Color(0xF59E0B));
+                    g2.setStroke(new BasicStroke(1f));
+                    g2.draw(rrr);
+                    g2.setFont(Fnt.get(Font.BOLD, 11f));
+                    g2.setColor(hoverResume ? Color.BLACK : new Color(0xFCD34D));
+                    FontMetrics rfm = g2.getFontMetrics();
+                    g2.drawString("Resume", rx + (rw - rfm.stringWidth("Resume")) / 2,
+                            sbY + (sbH + rfm.getAscent() - rfm.getDescent()) / 2);
+                    rightTextLimit = rx - 8;
+                } else {
+                    resumeR.setBounds(0, 0, 0, 0);
+                }
 
                 if (!done) {
                     RoundRectangle2D srr = new RoundRectangle2D.Float(sbX, sbY, sbW, sbH, sbH, sbH);
@@ -11450,6 +15706,9 @@ class ActionPillOverlay extends JWindow {
                 String label;
                 if (done) {
                     label = "Done";
+                } else if (paused) {
+                    String act = s.companionLabel == null ? "" : s.companionLabel.trim();
+                    label = act.isEmpty() ? "Paused \u2014 you took control" : act;
                 } else {
                     String act = s.companionLabel == null ? "" : s.companionLabel.trim();
                     if (s.companionTotal > 0 && s.companionStep > 0) {
@@ -11460,9 +15719,9 @@ class ActionPillOverlay extends JWindow {
                     }
                 }
                 int textX = 34;
-                int maxW = (done ? w - 16 : sbX - 10) - textX;
+                int maxW = rightTextLimit - textX;
                 g2.setFont(Fnt.get(Font.BOLD, 12f));
-                g2.setColor(done ? new Color(0x86EFAC) : Theme.TEXT);
+                g2.setColor(done ? new Color(0x86EFAC) : (paused ? new Color(0xFDE68A) : Theme.TEXT));
                 FontMetrics tfm = g2.getFontMetrics();
                 if (tfm.stringWidth(label) > maxW && maxW > 20) {
                     while (label.length() > 3 && tfm.stringWidth(label + "\u2026") > maxW) {
@@ -11507,6 +15766,20 @@ class ActionPillOverlay extends JWindow {
         hideTimer = new javax.swing.Timer(900, e -> hideOverlay());
         hideTimer.setRepeats(false);
         hideTimer.start();
+    }
+
+    static boolean isActiveVisible() {
+        ActionPillOverlay p = activeInstance;
+        return p != null && p.isVisible();
+    }
+
+    boolean isPausedForTest() { return s.companionPaused; }
+
+    void clickResumeForTest() {
+        HumanCursor.syncLastPointerFromScreen();
+        s.companionPaused = false;
+        if (onResume != null) onResume.run();
+        else repaint();
     }
 
     void hideOverlay() {
@@ -11565,8 +15838,19 @@ class StatusPanel extends JPanel {
     StatusPanel(S s) {
         this.s = s;
         setOpaque(false);
-        setPreferredSize(new Dimension(100, 78));
+        setPreferredSize(new Dimension(100, 86));
         for (int i = 0; i < N; i++) scales[i] = 0.06f;
+    }
+
+    static String resolveGreetingName() {
+        String raw = "";
+        try { raw = UserFacts.name(); } catch (Throwable ignored) {}
+        if (raw == null || raw.trim().isEmpty()) {
+            raw = System.getProperty("user.name", "there");
+        }
+        String first = raw.trim().replaceAll("[^A-Za-z0-9\\s._-]", " ").trim().split("[\\s._-]+")[0];
+        if (first.isEmpty()) return "there";
+        return Character.toUpperCase(first.charAt(0)) + first.substring(1);
     }
 
     private static List<String> wrapCaption(String text, FontMetrics fm, int maxW, int maxLines) {
@@ -11641,72 +15925,113 @@ class StatusPanel extends JPanel {
     protected void paintComponent(Graphics g) {
         Graphics2D g2 = UiKit.aa(g);
         updateBars();
-        int w = getWidth();
+        int w = getWidth(), h = getHeight();
         float tp = s.thinkPhase;
+        boolean hasCaption = s.transcriptAlpha > 0.02f && s.transcript != null && !s.transcript.isEmpty();
+        boolean activeVoice = s.micActive || s.speaking || s.level > 0.02f;
 
-        int barW = 3, gap = 3;
-        int totalW = N * barW + (N - 1) * gap;
-        int startX = (w - totalW) / 2;
-        int waveH = 24;
-        int midY = waveH / 2;
-        float maxH = waveH * 0.94f;
+        if (activeVoice || tp > 0.2f) {
+            int barW = 3, gap = 3;
+            int totalW = N * barW + (N - 1) * gap;
+            int startX = (w - totalW) / 2;
+            int waveH = 22;
+            int midY = 12;
+            float maxH = waveH * 0.92f;
 
-        Color cTop = s.micActive ? Theme.CYAN_BRIGHT : Theme.mix(Theme.ACTIVE_TINT, Theme.mix(Color.WHITE, Theme.ACCENT, 0.30f), tp);
-        Color cMid = s.micActive ? Theme.ACCENT      : Theme.mix(Theme.ACCENT_BLUE, Theme.ACCENT, tp);
-        Color cBot = s.micActive ? Theme.ACCENT_BLUE : Theme.mix(Theme.ACCENT_INDIGO, Theme.CTA_END, tp);
+            Color cTop = s.micActive ? Theme.CYAN_BRIGHT : Theme.mix(Theme.ACTIVE_TINT, Theme.mix(Color.WHITE, Theme.ACCENT, 0.30f), tp);
+            Color cMid = s.micActive ? Theme.ACCENT      : Theme.mix(Theme.ACCENT_BLUE, Theme.ACCENT, tp);
+            Color cBot = s.micActive ? Theme.ACCENT_BLUE : Theme.mix(Theme.ACCENT_INDIGO, Theme.CTA_END, tp);
 
-        for (int i = 0; i < N; i++) {
-            float sc = scales[i];
-            float bh = Math.max(2.5f, maxH * sc);
-            float x = startX + i * (barW + gap);
-            float y = midY - bh / 2f;
-            LinearGradientPaint bg = new LinearGradientPaint(
-                new Point2D.Float(0, y), new Point2D.Float(0, y + bh),
-                new float[]{0f, 0.46f, 1f},
-                new Color[]{cTop, cMid, cBot});
-            g2.setPaint(bg);
-            g2.fill(new RoundRectangle2D.Float(x, y, barW, bh, barW, barW));
+            for (int i = 0; i < N; i++) {
+                float sc = scales[i];
+                float bh = Math.max(2.5f, maxH * sc);
+                float x = startX + i * (barW + gap);
+                float y = midY - bh / 2f;
+                g2.setPaint(new LinearGradientPaint(
+                        new Point2D.Float(0, y), new Point2D.Float(0, y + bh),
+                        new float[]{0f, 0.46f, 1f},
+                        new Color[]{cTop, cMid, cBot}));
+                g2.fill(new RoundRectangle2D.Float(x, y, barW, bh, barW, barW));
+            }
         }
 
-        String hintText;
-        Color hintCol;
-        if (tp > 0.4f) {
-            hintText = "Deep reasoning \u2014 analysing context and options";
-            hintCol  = Theme.TEXT2;
-        } else if (s.micActive) {
-            if (!s.micLive)       hintText = "Starting microphone\u2026";
-            else if (s.micHeard)  hintText = "Hearing you \u2014 pause and I'll respond";
-            else                  hintText = "Listening \u2014 go ahead, I'll respond when you pause";
-            hintCol = Theme.OK;
-        } else if (s.speaking) {
-            hintText = "Speaking \u2014 tap the microphone to interrupt";
-            hintCol  = Theme.ACTIVE_TINT;
-        } else {
-            hintText = "Tap the microphone and speak, or press / to type";
-            hintCol  = Theme.TEXT3;
-        }
-        Font hf = Fnt.get(Font.PLAIN, 12.5f);
-        g2.setFont(hf);
-        FontMetrics hfm = g2.getFontMetrics();
-        int hy = waveH + 10 + hfm.getAscent();
-        if (s.hintAlpha > 0.01f) {
-            g2.setColor(Theme.alpha(hintCol, s.hintAlpha));
-            g2.drawString(hintText, (w - hfm.stringWidth(hintText)) / 2, hy);
-        }
-
-        if (s.transcriptAlpha > 0.01f && s.transcript != null && !s.transcript.isEmpty()) {
+        if (hasCaption) {
             Font tf = Fnt.get(Font.PLAIN, 13.5f);
             g2.setFont(tf);
             FontMetrics tfm = g2.getFontMetrics();
-            int maxW = Math.max(180, Math.min(w - 64, 620));
-            List<String> lines = wrapCaption(s.transcript, tfm, maxW, 3);
+            int maxW = Math.max(180, Math.min(w - 64, 540));
+            List<String> lines = wrapCaption(s.transcript, tfm, maxW, 4);
             Color baseCol = s.transcriptIsReply ? Theme.CAPTION_TEXT : Theme.TEXT2;
             g2.setColor(Theme.alpha(baseCol, s.transcriptAlpha));
-            int lineH = Math.max(17, tfm.getHeight() + 2);
-            int startY = waveH + 8 + tfm.getAscent();
+            int lineH = Math.max(17, tfm.getHeight() + 1);
+            int totalTextH = lines.size() * lineH;
+            int topY = (activeVoice || tp > 0.2f)
+                    ? Math.max(26, Math.min(34, h - totalTextH - 4))
+                    : Math.max(6, (h - totalTextH) / 2);
+            int startY = topY + tfm.getAscent();
             for (int li = 0; li < lines.size(); li++) {
                 String ln = lines.get(li);
                 g2.drawString(ln, (w - tfm.stringWidth(ln)) / 2, startY + li * lineH);
+            }
+        } else if (tp > 0.25f) {
+            Font gf = Fnt.get(Font.BOLD, 24f);
+            g2.setFont(gf);
+            FontMetrics fm = g2.getFontMetrics();
+            String msg = "Thinking\u2026";
+            int tw = fm.stringWidth(msg);
+            int tx = (w - tw) / 2;
+            int ty = 64;
+            g2.setPaint(new GradientPaint(tx, ty - 18, Color.WHITE, tx + tw, ty, new Color(0x94A3B8)));
+            g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, Math.min(1f, tp)));
+            g2.drawString(msg, tx, ty);
+        } else if (s.micActive) {
+            String hintText = !s.micLive ? "Starting microphone\u2026"
+                    : (s.micHeard ? "Hearing you \u2014 pause to send" : "Listening\u2026");
+            Font hf = Fnt.get(Font.PLAIN, 13.5f);
+            g2.setFont(hf);
+            FontMetrics hfm = g2.getFontMetrics();
+            g2.setColor(Theme.OK);
+            g2.drawString(hintText, (w - hfm.stringWidth(hintText)) / 2, 54);
+        } else if (s.speaking) {
+            Font sf = Fnt.get(Font.BOLD, 22f);
+            g2.setFont(sf);
+            FontMetrics sfm = g2.getFontMetrics();
+            String msg = "Speaking\u2026";
+            int tw = sfm.stringWidth(msg);
+            int tx = (w - tw) / 2;
+            int ty = 64;
+            g2.setPaint(new GradientPaint(tx, ty - 16, Color.WHITE, tx + tw, ty, Theme.TEXT2));
+            g2.drawString(msg, tx, ty);
+        } else {
+            // Minimal personalized greeting matching desktop mockup ("Hello <Name>" + single-line "How can I help you today?")
+            float greetAlpha = Math.max(0f, Math.min(1f, s.hintAlpha));
+            if (greetAlpha > 0.02f) {
+                Composite prevC = g2.getComposite();
+                if (greetAlpha < 0.99f) {
+                    g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, greetAlpha));
+                }
+                String hello = "Hello " + resolveGreetingName();
+                Font sf = Fnt.get(Font.PLAIN, 13.5f);
+                g2.setFont(sf);
+                FontMetrics sfm = g2.getFontMetrics();
+                g2.setColor(new Color(0x94A3B8));
+                g2.drawString(hello, (w - sfm.stringWidth(hello)) / 2, 22);
+
+                Font hf = Fnt.get(Font.BOLD, 28f);
+                g2.setFont(hf);
+                FontMetrics hfm = g2.getFontMetrics();
+                String part1 = "How can I help you ";
+                String part2 = "today?";
+                int w1 = hfm.stringWidth(part1);
+                int w2 = hfm.stringWidth(part2);
+                int totalW = w1 + w2;
+                int xStart = (w - totalW) / 2;
+                int hy = 58;
+                g2.setColor(Color.WHITE);
+                g2.drawString(part1, xStart, hy);
+                g2.setColor(new Color(0x94A3B8));
+                g2.drawString(part2, xStart + w1, hy);
+                g2.setComposite(prevC);
             }
         }
         g2.dispose();
@@ -12152,6 +16477,11 @@ final class ClipboardResultCard extends JWindow {
     private String originalClipboard = "";
     private java.util.function.Consumer<String> onOpenIde;
 
+    static boolean isShowingAny() {
+        ClipboardResultCard c = activeCard;
+        return c != null && c.isVisible();
+    }
+
     static ClipboardResultCard getActiveForTest() {
         return activeCard;
     }
@@ -12452,12 +16782,13 @@ final class ClipboardResultCard extends JWindow {
 class DockPanel extends JPanel {
     private final S s;
     final ComposerPanel composer;
-    private final JPanel idleChipsBar = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 2));
+    private final JPanel idleChipsBar = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 0));
     private final JButton clipChipBtn;
     private final JButton skillsChipBtn;
+    private final JButton termChipBtn;
     private boolean idleChipsVisible = true;
-    private Runnable onIdeChip, onSnipChip, onClipChip, onSkillsChip;
-    private static final int COMPOSER_H = 52, TOP_PAD = 6, CHIPS_H = 30, BASE_DOCK_H = 96;
+    private Runnable onIdeChip, onSnipChip, onClipChip, onSkillsChip, onTermChip;
+    private static final int COMPOSER_H = 52, TOP_PAD = 6, CHIPS_H = 44, BASE_DOCK_H = 92;
 
     DockPanel(S s) {
         this.s = s;
@@ -12466,19 +16797,21 @@ class DockPanel extends JPanel {
         setPreferredSize(new Dimension(100, BASE_DOCK_H + CHIPS_H));
 
         idleChipsBar.setOpaque(false);
-        idleChipsBar.add(makeIdleChip("IDE", "Open PROTON IDE", () -> { if (onIdeChip != null) onIdeChip.run(); }));
-        idleChipsBar.add(makeIdleChip("Snip", "Capture screen region (Ctrl+Shift+S)", () -> { if (onSnipChip != null) onSnipChip.run(); }));
-        clipChipBtn = makeIdleChip("Clipboard", "Clipboard Quick Actions (Ctrl+Shift+C)", () -> { if (onClipChip != null) onClipChip.run(); });
-        skillsChipBtn = makeIdleChip("Skills", "Manage saved skills", () -> { if (onSkillsChip != null) onSkillsChip.run(); });
+        idleChipsBar.add(makeIdleChip("IDE", Icons::codeBrackets, "Open PROTON IDE", () -> { if (onIdeChip != null) onIdeChip.run(); }));
+        idleChipsBar.add(makeIdleChip("Snip", Icons::scissors, "Capture screen region (Ctrl+Shift+S)", () -> { if (onSnipChip != null) onSnipChip.run(); }));
+        clipChipBtn = makeIdleChip("Clipboard", Icons::clipboardAction, "Clipboard Quick Actions (Ctrl+Shift+C)", () -> { if (onClipChip != null) onClipChip.run(); });
+        skillsChipBtn = makeIdleChip("Skills", Icons::skillBadge, "Manage saved skills", () -> { if (onSkillsChip != null) onSkillsChip.run(); });
+        termChipBtn = makeIdleChip("Terminal", Icons::terminalBox, "Agentic Terminal (Ctrl+~ / Ctrl+Shift+T)", () -> { if (onTermChip != null) onTermChip.run(); });
         idleChipsBar.add(clipChipBtn);
         idleChipsBar.add(skillsChipBtn);
+        idleChipsBar.add(termChipBtn);
         add(idleChipsBar);
 
         composer = new ComposerPanel(s);
         add(composer);
     }
 
-    private JButton makeIdleChip(String label, String tip, Runnable action) {
+    private JButton makeIdleChip(String label, IconButton.Painter iconPainter, String tip, Runnable action) {
         JButton b = new JButton(label) {
             private boolean h = false;
             {
@@ -12486,26 +16819,34 @@ class DockPanel extends JPanel {
                 setContentAreaFilled(false);
                 setBorderPainted(false);
                 setFocusPainted(false);
-                setForeground(Theme.TEXT2);
-                setFont(Fnt.get(Font.BOLD, 11f));
+                setForeground(new Color(0xCBD5E1));
+                setFont(Fnt.get(Font.PLAIN, 11.5f));
                 setToolTipText(tip);
                 setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-                setBorder(new EmptyBorder(4, 12, 4, 12));
+                setBorder(new EmptyBorder(4, 28, 4, 13));
                 addMouseListener(new MouseAdapter() {
-                    @Override public void mouseEntered(MouseEvent e) { h = true; setForeground(Theme.TEXT); repaint(); }
-                    @Override public void mouseExited(MouseEvent e) { h = false; setForeground(Theme.TEXT2); repaint(); }
+                    @Override public void mouseEntered(MouseEvent e) { h = true; setForeground(new Color(0xF8FAFC)); repaint(); }
+                    @Override public void mouseExited(MouseEvent e) { h = false; setForeground(new Color(0xCBD5E1)); repaint(); }
                 });
                 addActionListener(e -> action.run());
+            }
+            @Override public Dimension getPreferredSize() {
+                Dimension d = super.getPreferredSize();
+                return new Dimension(d.width, 28);
             }
             @Override protected void paintComponent(Graphics g) {
                 Graphics2D g2 = UiKit.aa(g);
                 int w = getWidth(), hgt = getHeight();
-                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, hgt - 1f, 10f, 10f);
-                g2.setColor(h ? Theme.ELEVATED : Theme.SURFACE);
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, hgt - 1f, hgt, hgt);
+                g2.setColor(h ? new Color(24, 31, 51, 230) : new Color(17, 21, 34, 218));
                 g2.fill(rr);
-                g2.setColor(h ? Theme.BORDER_FOCUS : Theme.BORDER);
+                g2.setColor(h ? Theme.BORDER_FOCUS : new Color(0x252C40));
                 g2.setStroke(new BasicStroke(1f));
                 g2.draw(rr);
+                if (iconPainter != null) {
+                    iconPainter.paint(g2, 16.5, hgt / 2.0, 13.0,
+                            h ? new Color(0xE2E8F0) : new Color(0x94A3B8), 1.3f);
+                }
                 g2.dispose();
                 super.paintComponent(g);
             }
@@ -12514,14 +16855,20 @@ class DockPanel extends JPanel {
     }
 
     void setIdleChipActions(Runnable onIde, Runnable onSnip, Runnable onClip, Runnable onSkills) {
+        setIdleChipActions(onIde, onSnip, onClip, onSkills, null);
+    }
+
+    void setIdleChipActions(Runnable onIde, Runnable onSnip, Runnable onClip, Runnable onSkills, Runnable onTerm) {
         this.onIdeChip = onIde;
         this.onSnipChip = onSnip;
         this.onClipChip = onClip;
         this.onSkillsChip = onSkills;
+        this.onTermChip = onTerm;
     }
 
     JButton getClipChip() { return clipChipBtn; }
     JButton getSkillsChip() { return skillsChipBtn; }
+    JButton getTermChip() { return termChipBtn; }
 
     void setIdleChipsVisible(boolean visible) {
         this.idleChipsVisible = visible;
@@ -12555,8 +16902,8 @@ class DockPanel extends JPanel {
         if (idleChipsBar.isVisible() != chips) idleChipsBar.setVisible(chips);
         int compY = TOP_PAD;
         if (chips) {
-            idleChipsBar.setBounds(12, 4, Math.max(40, w - 24), CHIPS_H - 4);
-            compY = CHIPS_H + 4;
+            idleChipsBar.setBounds(12, 0, Math.max(40, w - 24), 30);
+            compY = CHIPS_H + 6;
         }
         float e = s.composerExpand;
         int targetW = Math.round(340 + (770 - 340) * e);
@@ -12570,10 +16917,10 @@ class DockPanel extends JPanel {
         Graphics2D g2 = UiKit.aa(g);
         Rectangle b = composer.getBounds();
         int mx = b.x, my = b.y + b.height + 8, mw = b.width;
-        g2.setColor(Theme.BORDER);
-        g2.fill(new RoundRectangle2D.Float(mx, my, mw, 2, 2, 2));
         float mv = Math.min(1f, s.level * 1.5f + s.thinkPhase * 0.42f);
         if (mv > 0.004f) {
+            g2.setColor(Theme.BORDER);
+            g2.fill(new RoundRectangle2D.Float(mx, my, mw, 2, 2, 2));
             int fw = Math.max(1, (int)(mw * mv));
             g2.setColor(s.micActive ? Theme.OK : Theme.ACCENT);
             g2.fill(new RoundRectangle2D.Float(mx, my, fw, 2, 2, 2));
@@ -12662,10 +17009,10 @@ class ComposerPanel extends JPanel {
         });
         input.addActionListener(e -> submitAndClose());
 
-        attach    = new IconButton(Icons::clip,            16, 1.7f, true, false);
-        snip      = new IconButton(Icons::crop,            16, 1.7f, true, false);
-        quickClip = new IconButton(Icons::clipboardAction, 16, 1.7f, true, false);
-        mic       = new IconButton(Icons::mic,             17, 1.8f, true, false);
+        attach    = new IconButton(Icons::clip,            16, 1.5f, true, false);
+        snip      = new IconButton(Icons::scissors,        16, 1.5f, true, false);
+        quickClip = new IconButton(Icons::clipboardAction, 16, 1.5f, true, false);
+        mic       = new IconButton(Icons::mic,             17, 1.6f, true, false);
         send      = new SendButton(this::submitAndClose);
         attach.setAlpha(0f);
         snip.setAlpha(0f);
@@ -12721,7 +17068,7 @@ class ComposerPanel extends JPanel {
 
     void showQuickActions(String clipboardPreview) {
         Window w = SwingUtilities.getWindowAncestor(this);
-        if (w instanceof ProtonFrame) ((ProtonFrame) w).dismissSkillsCard();
+        if (w instanceof ProtonFrame) ((ProtonFrame) w).dismissPopovers();
         quickBar.setPreview(clipboardPreview);
         quickBar.setVisible(true);
         quickClip.setActive(true);
@@ -13142,12 +17489,12 @@ class ComposerPanel extends JPanel {
 
         g2.translate(0, pillY);
         RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1, h - 1, h, h);
-        g2.setColor(Theme.mix(Theme.SURFACE, Theme.ELEVATED, e));
+        g2.setColor(new Color(14, 19, 32, Math.round(204 + 14 * e)));
         g2.fill(rr);
 
         Color bCol = s.micActive
                 ? Theme.OK
-                : (input.hasFocus() ? Theme.BORDER_FOCUS : Theme.BORDER);
+                : (input.hasFocus() ? Theme.BORDER_FOCUS : new Color(0x263046));
         g2.setColor(bCol);
         g2.setStroke(new BasicStroke(1f));
         g2.draw(rr);
@@ -13165,6 +17512,783 @@ class ComposerPanel extends JPanel {
  * desktop icons ...). Gives exact names and rectangles, so Proton does not have to guess pixels.
  * Java Swing apps (BlueJ) expose almost nothing; those fall back to vision automatically.
  */
+/* =============================================================== */
+/*  DPI-SAFE COORDINATE CONVERSION (ScreenCoords v1.3.6)           */
+/* =============================================================== */
+
+final class ScreenCoords {
+    static Rectangle primaryLogicalBounds() {
+        try {
+            return GraphicsEnvironment.getLocalGraphicsEnvironment()
+                    .getDefaultScreenDevice().getDefaultConfiguration().getBounds();
+        } catch (Throwable t) {
+            Dimension d = Toolkit.getDefaultToolkit().getScreenSize();
+            return new Rectangle(0, 0, Math.max(1, d.width), Math.max(1, d.height));
+        }
+    }
+
+    static double[] primaryScale() {
+        double sx = 1.0, sy = 1.0;
+        try {
+            java.awt.geom.AffineTransform tx = GraphicsEnvironment.getLocalGraphicsEnvironment()
+                    .getDefaultScreenDevice().getDefaultConfiguration().getDefaultTransform();
+            if (tx != null && tx.getScaleX() > 0.25 && tx.getScaleY() > 0.25) {
+                sx = tx.getScaleX();
+                sy = tx.getScaleY();
+            }
+        } catch (Throwable ignored) {}
+        return new double[]{sx, sy};
+    }
+
+    static double[] primaryScaleWithPhysicalHint(int primaryPhysW, int primaryPhysH) {
+        double[] sc = primaryScale();
+        double sx = sc[0], sy = sc[1];
+        if (primaryPhysW > 100 && primaryPhysH > 100 && Math.abs(sx - 1.0) < 0.02) {
+            Rectangle lb = primaryLogicalBounds();
+            if (lb.width > 0 && lb.height > 0) {
+                double rx = (double) primaryPhysW / lb.width;
+                double ry = (double) primaryPhysH / lb.height;
+                if (Math.abs(rx - 1.0) > 0.03) sx = rx;
+                if (Math.abs(ry - 1.0) > 0.03) sy = ry;
+            }
+        }
+        return new double[]{sx, sy};
+    }
+
+    static int[] physicalToLogical(int physX, int physY, double scaleX, double scaleY) {
+        double sx = scaleX > 0.25 ? scaleX : 1.0;
+        double sy = scaleY > 0.25 ? scaleY : 1.0;
+        return new int[]{(int) Math.round(physX / sx), (int) Math.round(physY / sy)};
+    }
+
+    static int[] physicalToLogical(int physX, int physY) {
+        double[] sc = primaryScale();
+        return physicalToLogical(physX, physY, sc[0], sc[1]);
+    }
+
+    /** Maps normalized 0-1000 bounding box [ymin, xmin, ymax, xmax] directly to Robot logical coords. */
+    static int[] box2dToLogical(double ymin, double xmin, double ymax, double xmax, Rectangle captureLogicalBounds) {
+        Rectangle b = captureLogicalBounds != null ? captureLogicalBounds : primaryLogicalBounds();
+        double nxmin = Math.max(0.0, Math.min(1000.0, xmin));
+        double nxmax = Math.max(0.0, Math.min(1000.0, xmax));
+        double nymin = Math.max(0.0, Math.min(1000.0, ymin));
+        double nymax = Math.max(0.0, Math.min(1000.0, ymax));
+        double nx = (nxmin + nxmax) * 0.5 / 1000.0;
+        double ny = (nymin + nymax) * 0.5 / 1000.0;
+        int rx = b.x + (int) Math.round(nx * b.width);
+        int ry = b.y + (int) Math.round(ny * b.height);
+        rx = Math.max(b.x, Math.min(b.x + Math.max(1, b.width) - 1, rx));
+        ry = Math.max(b.y, Math.min(b.y + Math.max(1, b.height) - 1, ry));
+        return new int[]{rx, ry};
+    }
+
+    /** Maps normalized 0-1000 center point [nx, ny] directly to Robot logical coords. */
+    static int[] normalizedPointToLogical(double nx0To1000, double ny0To1000, Rectangle captureLogicalBounds) {
+        return box2dToLogical(ny0To1000, nx0To1000, ny0To1000, nx0To1000, captureLogicalBounds);
+    }
+
+    /** Parses [ymin, xmin, ymax, xmax] from "box_2d" (or fallback 4-number "box"). */
+    static double[] parseBox2d(Map<?, ?> m) {
+        if (m == null) return null;
+        Object raw = m.get("box_2d");
+        if (!(raw instanceof List)) raw = m.get("box");
+        if (!(raw instanceof List)) return null;
+        List<?> b = (List<?>) raw;
+        if (b.size() < 4) return null;
+        try {
+            double v0 = Brain.num(b.get(0));
+            double v1 = Brain.num(b.get(1));
+            double v2 = Brain.num(b.get(2));
+            double v3 = Brain.num(b.get(3));
+            if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 || v0 > 1000 || v1 > 1000 || v2 > 1000 || v3 > 1000) return null;
+            return new double[]{v0, v1, v2, v3};
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Closed-loop verification after Robot.mouseMove: corrects >2px Windows HiDPI rounding drift once. */
+    static int[] verifyAndCorrectMove(Robot robot, int rx, int ry) {
+        if (robot == null) return new int[]{rx, ry};
+        try {
+            PointerInfo pi = MouseInfo.getPointerInfo();
+            if (pi != null) {
+                Point actual = pi.getLocation();
+                if (Math.abs(actual.x - rx) > 2 || Math.abs(actual.y - ry) > 2) {
+                    robot.mouseMove(rx, ry);
+                    pi = MouseInfo.getPointerInfo();
+                    if (pi != null) actual = pi.getLocation();
+                }
+                return new int[]{actual.x, actual.y};
+            }
+        } catch (Throwable ignored) {}
+        return new int[]{rx, ry};
+    }
+}
+
+/* =============================================================== */
+/*  HUMAN-LIKE SMOOTH CURSOR ENGINE (HumanCursor v1.3.6)           */
+/* =============================================================== */
+
+final class HumanCursor {
+    enum ClickType { MOVE_ONLY, LEFT, DOUBLE, RIGHT, MIDDLE }
+
+    static final class MoveResult {
+        int targetX, targetY, actualX, actualY, steps;
+        long glideMs;
+        boolean aborted;
+    }
+
+    static volatile Point lastProtonPos = null;
+
+    static void syncLastPointerFromScreen() {
+        try {
+            PointerInfo pi = MouseInfo.getPointerInfo();
+            if (pi != null && pi.getLocation() != null) lastProtonPos = new Point(pi.getLocation());
+        } catch (Throwable ignored) {}
+    }
+
+    static boolean didUserTakeControl(double thresholdPx) {
+        Point prev = lastProtonPos;
+        if (prev == null) return false;
+        try {
+            PointerInfo pi = MouseInfo.getPointerInfo();
+            if (pi == null || pi.getLocation() == null) return false;
+            Point cur = pi.getLocation();
+            if (cur.x <= 2 && cur.y <= 2 && (prev.x > 30 || prev.y > 30)) return true;
+            return Math.hypot(cur.x - prev.x, cur.y - prev.y) > thresholdPx;
+        } catch (Throwable ignored) { return false; }
+    }
+
+    static void pauseForUserYield(Brain brain, String reason) throws Brain.CompanionAbort {
+        if (brain == null) return;
+        Brain.CompanionHooks h = brain.companion;
+        String msg = (reason == null || reason.trim().isEmpty()) ? "Paused \u2014 you took control" : reason.trim();
+        brain.log(msg);
+        if (h != null && ActionPillOverlay.isActiveVisible()) {
+            try { h.onPause(true, msg); } catch (Throwable ignored) {}
+            while (h.isPaused()) {
+                if (h.isAborted() || brain.isTaskAborted()) throw new Brain.CompanionAbort();
+                try { Thread.sleep(100); } catch (InterruptedException ie) { throw new Brain.CompanionAbort(); }
+            }
+            if (h.isAborted() || brain.isTaskAborted()) throw new Brain.CompanionAbort();
+            try { h.onPause(false, "Resuming..."); } catch (Throwable ignored) {}
+            syncLastPointerFromScreen();
+            return;
+        }
+        throw new Brain.CompanionAbort();
+    }
+
+    static void checkUserYield(Brain brain) throws Brain.CompanionAbort {
+        if (brain != null) brain.abortCheck();
+        if (didUserTakeControl(45.0)) {
+            pauseForUserYield(brain, "Paused \u2014 you took control");
+        }
+    }
+
+    /** Planned cubic ease-in-out + perpendicular quadratic Bezier arc (60-90 steps). */
+    static List<Point> computeTrajectory(int startX, int startY, int targetX, int targetY, int steps, double arcPx) {
+        int n = Math.max(1, steps);
+        List<Point> pts = new ArrayList<>(n);
+        double dx = targetX - startX;
+        double dy = targetY - startY;
+        double dist = Math.hypot(dx, dy);
+        double perpX = dist > 1e-3 ? -dy / dist : 0.0;
+        double perpY = dist > 1e-3 ?  dx / dist : 0.0;
+        double ctrlX = (startX + targetX) * 0.5 + perpX * arcPx;
+        double ctrlY = (startY + targetY) * 0.5 + perpY * arcPx;
+
+        for (int i = 1; i <= n; i++) {
+            double u = (double) i / n;
+            double t = u < 0.5 ? 4.0 * u * u * u : 1.0 - Math.pow(-2.0 * u + 2.0, 3) / 2.0;
+            double omt = 1.0 - t;
+            double x = omt * omt * startX + 2.0 * omt * t * ctrlX + t * t * targetX;
+            double y = omt * omt * startY + 2.0 * omt * t * ctrlY + t * t * targetY;
+            pts.add(new Point((int) Math.round(x), (int) Math.round(y)));
+        }
+        return pts;
+    }
+
+    static MoveResult moveAndClick(Robot robot, int targetX, int targetY, ClickType type,
+                                   BooleanSupplier abortCheck) throws Exception {
+        Robot rb = robot != null ? robot : new Robot();
+        Rectangle vb = Brain.virtualBounds();
+        int tx = Math.max(vb.x, Math.min(vb.x + Math.max(1, vb.width) - 1, targetX));
+        int ty = Math.max(vb.y, Math.min(vb.y + Math.max(1, vb.height) - 1, targetY));
+
+        Point start = new Point(tx, ty);
+        try {
+            PointerInfo pi = MouseInfo.getPointerInfo();
+            if (pi != null && pi.getLocation() != null) start = pi.getLocation();
+        } catch (Throwable ignored) {}
+
+        double dist = Math.hypot(tx - start.x, ty - start.y);
+        MoveResult res = new MoveResult();
+        res.targetX = tx;
+        res.targetY = ty;
+
+        long t0 = System.nanoTime();
+        if (dist >= 3.0) {
+            // Steady predictable 220-320ms glide proportional to distance
+            long targetGlideMs = Math.round(220.0 + Math.min(100.0, dist * 0.10));
+            int steps = Math.max(60, Math.min(90, (int) Math.round(targetGlideMs / 3.0)));
+            double mag = Math.min(24.0, Math.max(8.0, dist * 0.035));
+            double sign = ((tx + ty) % 2 == 0) ? 1.0 : -1.0;
+            List<Point> traj = computeTrajectory(start.x, start.y, tx, ty, steps, sign * mag);
+            boolean checkCornerFailsafe = !(start.x <= 8 && start.y <= 8) && !(tx <= 30 && ty <= 30);
+
+            res.steps = traj.size();
+            long targetEndNs = t0 + targetGlideMs * 1_000_000L;
+            for (int i = 0; i < traj.size(); i++) {
+                if (abortCheck != null && abortCheck.getAsBoolean()) {
+                    res.aborted = true;
+                    throw new Brain.CompanionAbort();
+                }
+                if (checkCornerFailsafe && i >= 4 && (i % 6 == 0)) {
+                    try {
+                        PointerInfo pi = MouseInfo.getPointerInfo();
+                        if (pi != null) {
+                            Point cur = pi.getLocation();
+                            if (cur.x <= 2 && cur.y <= 2) {
+                                res.aborted = true;
+                                throw new Brain.CompanionAbort();
+                            }
+                        }
+                    } catch (Brain.CompanionAbort ca) { throw ca; }
+                    catch (Throwable ignored) {}
+                }
+                Point p = traj.get(i);
+                rb.mouseMove(p.x, p.y);
+                long nowNs = System.nanoTime();
+                if (nowNs < targetEndNs) {
+                    long remMs = (targetEndNs - nowNs) / 1_000_000L;
+                    long remSteps = Math.max(1L, traj.size() - i);
+                    long slp = Math.max(1L, Math.min(4L, remMs / remSteps));
+                    Thread.sleep(slp);
+                }
+            }
+        } else {
+            res.steps = 1;
+        }
+
+        if (abortCheck != null && abortCheck.getAsBoolean()) {
+            res.aborted = true;
+            throw new Brain.CompanionAbort();
+        }
+        rb.mouseMove(tx, ty);
+        int[] actual = ScreenCoords.verifyAndCorrectMove(rb, tx, ty);
+        res.actualX = actual[0];
+        res.actualY = actual[1];
+        res.glideMs = Math.max(1L, (System.nanoTime() - t0) / 1_000_000L);
+        lastProtonPos = new Point(res.actualX, res.actualY);
+
+        // Steady 60ms settle hover so web hover menus/buttons register reliably
+        Thread.sleep(60);
+
+        if (type != null && type != ClickType.MOVE_ONLY) {
+            int btn = (type == ClickType.RIGHT) ? InputEvent.BUTTON3_DOWN_MASK
+                    : (type == ClickType.MIDDLE ? InputEvent.BUTTON2_DOWN_MASK : InputEvent.BUTTON1_DOWN_MASK);
+            int count = (type == ClickType.DOUBLE) ? 2 : 1;
+            for (int i = 0; i < count; i++) {
+                if (abortCheck != null && abortCheck.getAsBoolean()) {
+                    res.aborted = true;
+                    throw new Brain.CompanionAbort();
+                }
+                rb.mousePress(btn);
+                Thread.sleep(50);
+                rb.mouseRelease(btn);
+                if (i + 1 < count) Thread.sleep(65);
+            }
+        }
+        syncLastPointerFromScreen();
+        return res;
+    }
+}
+
+/* =============================================================== */
+/*  PERSISTENT WINDOWS UI AUTOMATION DAEMON (UiaBridge v1.3.6)    */
+/* =============================================================== */
+
+final class UiaBridge {
+    static final Set<String> ACTIONABLE_TYPES = new HashSet<>(Arrays.asList(
+        "Button", "Edit", "Document", "TabItem", "MenuItem", "ListItem",
+        "Hyperlink", "CheckBox", "ComboBox", "SplitButton", "RadioButton",
+        "TreeItem", "DataItem", "MenuBar", "Menu", "Slider"));
+
+    static final class UiaElement {
+        int id;
+        String tag = "";            // "1".."80" (window) or "T1".."T45" (taskbar)
+        boolean isTaskbar;
+        String type = "";
+        String name = "";
+        int cx, cy;                 // Logical screen coordinates ready for Robot
+        int physCx, physCy;         // Raw UIA physical coordinates
+        Rectangle bounds = new Rectangle();          // Logical screen bounds
+        Rectangle physicalBounds = new Rectangle();  // Raw UIA physical bounds
+    }
+
+    static final class UiaSnapshot {
+        String proc = "";
+        String title = "";
+        Rectangle winBounds;         // Logical window bounds
+        Rectangle winPhysicalBounds; // Physical UIA window bounds
+        Rectangle taskbarBounds;     // Logical Windows Taskbar bounds
+        int primaryPhysW, primaryPhysH;
+        double scaleX = 1.0, scaleY = 1.0;
+        List<UiaElement> elements = new ArrayList<>();
+        Map<Integer, UiaElement> byId = new java.util.concurrent.ConcurrentHashMap<>();
+        Map<String, UiaElement> byTag = new java.util.concurrent.ConcurrentHashMap<>();
+        long scanMs;
+        long capturedAt = System.currentTimeMillis();
+
+        String toCompactText(int maxElements) {
+            if (elements.isEmpty()) return "";
+            StringBuilder sb = new StringBuilder();
+            int limit = Math.min(maxElements <= 0 ? 110 : maxElements, elements.size());
+            for (int i = 0; i < limit; i++) {
+                UiaElement e = elements.get(i);
+                String nm = e.name == null ? "" : e.name.trim();
+                if (nm.length() > 64) nm = nm.substring(0, 61) + "...";
+                String tg = (e.tag != null && !e.tag.isEmpty()) ? e.tag : String.valueOf(e.id);
+                sb.append('[').append(tg).append("] ");
+                if (e.isTaskbar) sb.append("(Taskbar) ");
+                sb.append(e.type).append(" \"").append(nm.replace('"', '\'')).append("\" (")
+                  .append(e.cx).append(',').append(e.cy).append(")\n");
+            }
+            return sb.toString();
+        }
+    }
+
+    private static final Object LOCK = new Object();
+    private static volatile Process proc;
+    private static BufferedWriter writer;
+    private static BufferedReader reader;
+    private static volatile boolean warmingUp = false;
+    private static volatile UiaSnapshot latestSnapshot;
+    private static final java.util.concurrent.ConcurrentHashMap<Integer, UiaElement> idCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, UiaElement> tagCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile boolean hookAdded = false;
+
+    static {
+        try {
+            if (!hookAdded) {
+                hookAdded = true;
+                Runtime.getRuntime().addShutdownHook(new Thread(UiaBridge::stop, "proton-uia-shutdown"));
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static String buildDaemonPsScript(long parentPid) {
+        return String.join("\n",
+            "$ErrorActionPreference = 'SilentlyContinue'",
+            "[Console]::InputEncoding  = [System.Text.Encoding]::UTF8",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+            "$parentPid = " + parentPid,
+            "Add-Type -AssemblyName UIAutomationClient",
+            "Add-Type -AssemblyName UIAutomationTypes",
+            "Add-Type -AssemblyName WindowsBase",
+            "Add-Type -AssemblyName System.Windows.Forms",
+            "Add-Type -AssemblyName System.Drawing",
+            "$refs = @('UIAutomationClient','UIAutomationTypes','WindowsBase','System.Windows.Forms','System.Drawing') | ForEach-Object { $an = $_; ([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq $an } | Select-Object -First 1).Location } | Where-Object { $_ }",
+            "$cs = @\"",
+            "using System;",
+            "using System.Collections.Generic;",
+            "using System.Diagnostics;",
+            "using System.Runtime.InteropServices;",
+            "using System.Text;",
+            "using System.Windows;",
+            "using System.Windows.Automation;",
+            "public static class ProtonUiaDaemon {",
+            "  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }",
+            "  [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow();",
+            "  [DllImport(\"user32.dll\", CharSet=CharSet.Auto)] public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);",
+            "  [DllImport(\"user32.dll\")] public static extern bool GetWindowRect(IntPtr h, out RECT r);",
+            "  [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);",
+            "  static readonly HashSet<string> Allowed = new HashSet<string>(StringComparer.Ordinal) {",
+            "    \"Button\",\"Edit\",\"Document\",\"TabItem\",\"MenuItem\",\"ListItem\",",
+            "    \"Hyperlink\",\"CheckBox\",\"ComboBox\",\"SplitButton\",\"RadioButton\",",
+            "    \"TreeItem\",\"DataItem\",\"MenuBar\",\"Menu\",\"Slider\"",
+            "  };",
+            "  static string Clean(string s) {",
+            "    if (string.IsNullOrEmpty(s)) return \"\";",
+            "    return s.Replace(\"\\r\",\" \").Replace(\"\\n\",\" \").Replace(\"|\",\" \").Trim();",
+            "  }",
+            "  static void CollectTree(AutomationElement root, string tagPrefix, int cap, StringBuilder sb) {",
+            "    if (root == null) return;",
+            "    var cr = new CacheRequest();",
+            "    cr.Add(AutomationElement.NameProperty);",
+            "    cr.Add(AutomationElement.BoundingRectangleProperty);",
+            "    cr.Add(AutomationElement.ControlTypeProperty);",
+            "    cr.Add(AutomationElement.IsOffscreenProperty);",
+            "    cr.Add(AutomationElement.IsKeyboardFocusableProperty);",
+            "    cr.TreeScope = TreeScope.Element;",
+            "    var cond = new PropertyCondition(AutomationElement.IsOffscreenProperty, false);",
+            "    using (cr.Activate()) {",
+            "      var all = root.FindAll(TreeScope.Descendants, cond);",
+            "      int id = 0;",
+            "      for (int i = 0; i < all.Count && id < cap; i++) {",
+            "        var el = all[i];",
+            "        var cur = el.Cached;",
+            "        if (cur.ControlType == null) continue;",
+            "        string tp = cur.ControlType.ProgrammaticName.Replace(\"ControlType.\", \"\");",
+            "        if (!Allowed.Contains(tp) && !(tagPrefix == \"T\" && cur.IsKeyboardFocusable)) continue;",
+            "        var b = cur.BoundingRectangle;",
+            "        if (b.IsEmpty || double.IsNaN(b.Left) || double.IsInfinity(b.Left)) continue;",
+            "        int w = (int)Math.Round(b.Width), ht = (int)Math.Round(b.Height);",
+            "        if (w < 4 || ht < 4) continue;",
+            "        string nm = Clean(cur.Name);",
+            "        if (nm.Length == 0) {",
+            "          if (tp == \"Edit\") nm = \"Input\";",
+            "          else if (tp == \"Document\") nm = \"Document\";",
+            "          else continue;",
+            "        }",
+            "        int x = (int)Math.Round(b.Left), y = (int)Math.Round(b.Top);",
+            "        int cx = x + w / 2, cy = y + ht / 2;",
+            "        if (cx < -100 || cy < -100) continue;",
+            "        id++;",
+            "        sb.Append('[').Append(tagPrefix).Append(id).Append(\"]|\").Append(tp).Append('|').Append(nm).Append('|')",
+            "          .Append(cx).Append(',').Append(cy).Append('|')",
+            "          .Append(x).Append(',').Append(y).Append(',').Append(w).Append(',').Append(ht).Append('\\n');",
+            "      }",
+            "    }",
+            "  }",
+            "  public static string ScanActive() {",
+            "    var sb = new StringBuilder(6144);",
+            "    try {",
+            "      var scr = System.Windows.Forms.Screen.PrimaryScreen.Bounds;",
+            "      sb.Append(\"SCR|\").Append(scr.Width).Append('|').Append(scr.Height).Append('\\n');",
+            "      IntPtr tray = FindWindow(\"Shell_TrayWnd\", null);",
+            "      try {",
+            "        IntPtr h = GetForegroundWindow();",
+            "        if (h != IntPtr.Zero) {",
+            "          uint pid = 0;",
+            "          GetWindowThreadProcessId(h, out pid);",
+            "          string pn = \"\";",
+            "          try { if (pid > 0) pn = Process.GetProcessById((int)pid).ProcessName; } catch {}",
+            "          AutomationElement root = null;",
+            "          try { root = AutomationElement.FromHandle(h); } catch {}",
+            "          if (root != null) {",
+            "            var rr = root.Current.BoundingRectangle;",
+            "            int wl = double.IsNaN(rr.Left) || double.IsInfinity(rr.Left) ? 0 : (int)Math.Round(rr.Left);",
+            "            int wt = double.IsNaN(rr.Top)  || double.IsInfinity(rr.Top)  ? 0 : (int)Math.Round(rr.Top);",
+            "            int ww = double.IsNaN(rr.Width)|| double.IsInfinity(rr.Width)? 0 : Math.Max(0, (int)Math.Round(rr.Width));",
+            "            int wh = double.IsNaN(rr.Height)||double.IsInfinity(rr.Height)?0 : Math.Max(0, (int)Math.Round(rr.Height));",
+            "            string title = Clean(root.Current.Name);",
+            "            sb.Append(\"WIN|\").Append(Clean(pn)).Append('|').Append(title).Append('|')",
+            "              .Append(wl).Append(',').Append(wt).Append(',').Append(ww).Append(',').Append(wh).Append('\\n');",
+            "            if (h != tray) { try { CollectTree(root, \"\", 80, sb); } catch {} }",
+            "          }",
+            "        }",
+            "      } catch {}",
+            "      if (tray != IntPtr.Zero) {",
+            "        RECT trw; int tl = 0, tt = 0, tw = 0, th = 0;",
+            "        try { if (GetWindowRect(tray, out trw)) { tl = trw.L; tt = trw.T; tw = Math.Max(0, trw.R - trw.L); th = Math.Max(0, trw.B - trw.T); } } catch {}",
+            "        AutomationElement trayRoot = null;",
+            "        try { trayRoot = AutomationElement.FromHandle(tray); } catch {}",
+            "        if (trayRoot != null) {",
+            "          try {",
+            "            var tr = trayRoot.Current.BoundingRectangle;",
+            "            if (!double.IsNaN(tr.Width) && tr.Width > 0) { tl = (int)Math.Round(tr.Left); tt = (int)Math.Round(tr.Top); tw = Math.Max(0, (int)Math.Round(tr.Width)); th = Math.Max(0, (int)Math.Round(tr.Height)); }",
+            "          } catch {}",
+            "          if (tw > 0 && th > 0) sb.Append(\"TRAY|\").Append(tl).Append(',').Append(tt).Append(',').Append(tw).Append(',').Append(th).Append('\\n');",
+            "          try { CollectTree(trayRoot, \"T\", 45, sb); } catch {}",
+            "        } else if (tw > 0 && th > 0) {",
+            "          sb.Append(\"TRAY|\").Append(tl).Append(',').Append(tt).Append(',').Append(tw).Append(',').Append(th).Append('\\n');",
+            "        }",
+            "      }",
+            "    } catch {}",
+            "    sb.Append(\"END\\n\");",
+            "    return sb.ToString();",
+            "  }",
+            "}",
+            "\"@",
+            "Add-Type -TypeDefinition $cs -ReferencedAssemblies $refs -ErrorAction Stop",
+            "Write-Output 'READY'",
+            "[Console]::Out.Flush()",
+            "while ($true) {",
+            "  $line = [Console]::In.ReadLine()",
+            "  if ($line -eq $null) { break }",
+            "  $cmd = $line.Trim().ToUpperInvariant()",
+            "  if ($cmd -eq 'QUIT' -or $cmd -eq 'EXIT') { break }",
+            "  try { if ($parentPid -gt 0 -and -not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { break } } catch {}",
+            "  if ($cmd -eq 'PING') {",
+            "    Write-Output 'PONG'",
+            "    Write-Output 'END'",
+            "    [Console]::Out.Flush()",
+            "    continue",
+            "  }",
+            "  if ($cmd -eq 'SCAN' -or $cmd -eq 'SCAN_ACTIVE') {",
+            "    $res = [ProtonUiaDaemon]::ScanActive()",
+            "    [Console]::Out.Write($res)",
+            "    [Console]::Out.Flush()",
+            "  }",
+            "}"
+        );
+    }
+
+    private static boolean isDaemonAliveLocked() {
+        return proc != null && proc.isAlive() && writer != null && reader != null;
+    }
+
+    private static boolean ensureStartedLocked() {
+        if (!Brain.isWin()) return false;
+        if (isDaemonAliveLocked()) return true;
+        stopLocked();
+        try {
+            long pid = 0L;
+            try { pid = ProcessHandle.current().pid(); } catch (Throwable ignored) {}
+            String psScript = buildDaemonPsScript(pid);
+            String enc = Base64.getEncoder().encodeToString(psScript.getBytes(StandardCharsets.UTF_16LE));
+            ProcessBuilder pb = new ProcessBuilder(
+                "powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc);
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            BufferedWriter w = new BufferedWriter(new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8));
+            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+            long deadline = System.currentTimeMillis() + 16000L;
+            while (System.currentTimeMillis() < deadline && (p.isAlive() || r.ready())) {
+                if (r.ready()) {
+                    String line = r.readLine();
+                    if (line == null) break;
+                    if ("READY".equals(line.trim())) {
+                        proc = p;
+                        writer = w;
+                        reader = r;
+                        return true;
+                    }
+                } else {
+                    Thread.sleep(20);
+                }
+            }
+            try { p.destroyForcibly(); } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    static void warmUpAsync() {
+        if (!Brain.isWin() || isReadyFast() || warmingUp) return;
+        warmingUp = true;
+        Thread t = new Thread(() -> {
+            try { synchronized (LOCK) { ensureStartedLocked(); } }
+            finally { warmingUp = false; }
+        }, "proton-uia-warmup");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    static boolean isReadyFast() {
+        Process p = proc;
+        return p != null && p.isAlive() && writer != null && reader != null;
+    }
+
+    static boolean isAliveForTest() {
+        synchronized (LOCK) { return isDaemonAliveLocked(); }
+    }
+
+    static void killForTestCrashRecovery() {
+        synchronized (LOCK) {
+            if (proc != null) {
+                try { proc.descendants().forEach(ProcessHandle::destroyForcibly); } catch (Throwable ignored) {}
+                try { proc.destroyForcibly(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static void stopLocked() {
+        Process p = proc;
+        BufferedWriter w = writer;
+        BufferedReader r = reader;
+        proc = null;
+        writer = null;
+        reader = null;
+        if (w != null) {
+            try { w.write("QUIT\n"); w.flush(); w.close(); } catch (Throwable ignored) {}
+        }
+        if (r != null) {
+            try { r.close(); } catch (Throwable ignored) {}
+        }
+        if (p != null) {
+            try { p.waitFor(250, TimeUnit.MILLISECONDS); } catch (Throwable ignored) {}
+            try { p.descendants().forEach(ProcessHandle::destroyForcibly); } catch (Throwable ignored) {}
+            try { if (p.isAlive()) p.destroyForcibly(); } catch (Throwable ignored) {}
+        }
+    }
+
+    static void stop() {
+        synchronized (LOCK) { stopLocked(); }
+    }
+
+    static UiaSnapshot scanActiveWindow() {
+        if (!Brain.isWin()) return null;
+        synchronized (LOCK) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (!ensureStartedLocked()) return null;
+                long t0 = System.nanoTime();
+                try {
+                    writer.write("SCAN_ACTIVE\n");
+                    writer.flush();
+                    List<String> lines = new ArrayList<>(96);
+                    long deadline = System.currentTimeMillis() + 4500L;
+                    boolean gotEnd = false;
+                    while (System.currentTimeMillis() < deadline) {
+                        if (reader.ready()) {
+                            String line = reader.readLine();
+                            if (line == null) break;
+                            if ("END".equals(line.trim())) { gotEnd = true; break; }
+                            lines.add(line);
+                        } else {
+                            if (!proc.isAlive()) break;
+                            Thread.sleep(6);
+                        }
+                    }
+                    if (!gotEnd) {
+                        stopLocked();
+                        continue; // Auto-respawn once on stalled/dead daemon
+                    }
+                    long ms = Math.max(1L, (System.nanoTime() - t0) / 1_000_000L);
+                    UiaSnapshot snap = parseProtocolOutput(lines, ms);
+                    if (snap != null) {
+                        latestSnapshot = snap;
+                        idCache.clear();
+                        idCache.putAll(snap.byId);
+                        tagCache.clear();
+                        tagCache.putAll(snap.byTag);
+                    }
+                    return snap;
+                } catch (Throwable t) {
+                    stopLocked();
+                }
+            }
+            return null;
+        }
+    }
+
+    static UiaElement resolveById(int id) {
+        if (id <= 0) return null;
+        UiaElement e = idCache.get(id);
+        if (e != null) return e;
+        UiaSnapshot s = latestSnapshot;
+        return s != null ? s.byId.get(id) : null;
+    }
+
+    static UiaElement resolveByTagOrId(String tagOrId) {
+        if (tagOrId == null || tagOrId.trim().isEmpty()) return null;
+        String key = tagOrId.trim().replace("[", "").replace("]", "").toUpperCase(Locale.ROOT);
+        UiaElement e = tagCache.get(key);
+        if (e != null) return e;
+        UiaSnapshot s = latestSnapshot;
+        if (s != null) {
+            e = s.byTag.get(key);
+            if (e != null) return e;
+        }
+        try {
+            int numeric = Integer.parseInt(key);
+            return resolveById(numeric);
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    static UiaSnapshot latest() { return latestSnapshot; }
+
+    static double[] detectDpiScale(int primaryPhysW, int primaryPhysH) {
+        return ScreenCoords.primaryScaleWithPhysicalHint(primaryPhysW, primaryPhysH);
+    }
+
+    static UiaSnapshot parseProtocolOutput(List<String> lines, long scanMs) {
+        UiaSnapshot s = new UiaSnapshot();
+        s.scanMs = scanMs;
+        double[] initScale = ScreenCoords.primaryScale();
+        double sx = initScale[0], sy = initScale[1];
+        s.scaleX = sx; s.scaleY = sy;
+        boolean gotWin = false;
+        for (String raw : lines) {
+            if (raw == null) continue;
+            String line = raw.trim();
+            if (line.isEmpty() || "END".equals(line)) continue;
+            try {
+                if (line.startsWith("SCR|")) {
+                    String[] a = line.split("\\|");
+                    if (a.length >= 3) {
+                        s.primaryPhysW = Integer.parseInt(a[1].trim());
+                        s.primaryPhysH = Integer.parseInt(a[2].trim());
+                        double[] sc = detectDpiScale(s.primaryPhysW, s.primaryPhysH);
+                        sx = sc[0]; sy = sc[1];
+                        s.scaleX = sx; s.scaleY = sy;
+                    }
+                } else if (line.startsWith("WIN|")) {
+                    String[] a = line.split("\\|", 4);
+                    if (a.length >= 4) {
+                        s.proc = a[1].trim();
+                        s.title = a[2].trim();
+                        String[] dims = a[3].trim().split(",");
+                        if (dims.length >= 4) {
+                            int l = Integer.parseInt(dims[0].trim());
+                            int t = Integer.parseInt(dims[1].trim());
+                            int w = Integer.parseInt(dims[2].trim());
+                            int h = Integer.parseInt(dims[3].trim());
+                            s.winPhysicalBounds = new Rectangle(l, t, Math.max(0, w), Math.max(0, h));
+                            int[] lp = ScreenCoords.physicalToLogical(l, t, sx, sy);
+                            int[] rb = ScreenCoords.physicalToLogical(l + Math.max(0, w), t + Math.max(0, h), sx, sy);
+                            s.winBounds = new Rectangle(lp[0], lp[1], Math.max(0, rb[0] - lp[0]), Math.max(0, rb[1] - lp[1]));
+                            gotWin = true;
+                        }
+                    }
+                } else if (line.startsWith("TRAY|")) {
+                    String[] dims = line.substring(5).trim().split(",");
+                    if (dims.length >= 4) {
+                        int l = Integer.parseInt(dims[0].trim());
+                        int t = Integer.parseInt(dims[1].trim());
+                        int w = Integer.parseInt(dims[2].trim());
+                        int h = Integer.parseInt(dims[3].trim());
+                        int[] lp = ScreenCoords.physicalToLogical(l, t, sx, sy);
+                        int[] rb = ScreenCoords.physicalToLogical(l + Math.max(0, w), t + Math.max(0, h), sx, sy);
+                        s.taskbarBounds = new Rectangle(lp[0], lp[1], Math.max(0, rb[0] - lp[0]), Math.max(0, rb[1] - lp[1]));
+                    }
+                } else if (line.startsWith("[")) {
+                    // Format: [id|T<id>]|<ControlType>|<Name>|<cx>,<cy>|<x>,<y>,<w>,<h>
+                    String[] a = line.split("\\|", 5);
+                    if (a.length >= 5) {
+                        String rawTag = a[0].replace("[", "").replace("]", "").trim().toUpperCase(Locale.ROOT);
+                        boolean taskbar = rawTag.startsWith("T");
+                        int id = taskbar ? 1000 + Integer.parseInt(rawTag.substring(1)) : Integer.parseInt(rawTag);
+                        UiaElement el = new UiaElement();
+                        el.id = id;
+                        el.tag = rawTag;
+                        el.isTaskbar = taskbar;
+                        el.type = a[1].trim();
+                        el.name = a[2].trim();
+                        String[] cp = a[3].trim().split(",");
+                        String[] rp = a[4].trim().split(",");
+                        int pcx = Integer.parseInt(cp[0].trim());
+                        int pcy = Integer.parseInt(cp[1].trim());
+                        int px = Integer.parseInt(rp[0].trim());
+                        int py = Integer.parseInt(rp[1].trim());
+                        int pw = Integer.parseInt(rp[2].trim());
+                        int ph = Integer.parseInt(rp[3].trim());
+                        el.physCx = pcx;
+                        el.physCy = pcy;
+                        el.physicalBounds = new Rectangle(px, py, Math.max(0, pw), Math.max(0, ph));
+                        int[] cLog = ScreenCoords.physicalToLogical(pcx, pcy, sx, sy);
+                        int[] ltLog = ScreenCoords.physicalToLogical(px, py, sx, sy);
+                        int[] rbLog = ScreenCoords.physicalToLogical(px + pw, py + ph, sx, sy);
+                        el.cx = cLog[0];
+                        el.cy = cLog[1];
+                        el.bounds = new Rectangle(ltLog[0], ltLog[1],
+                            Math.max(1, rbLog[0] - ltLog[0]), Math.max(1, rbLog[1] - ltLog[1]));
+                        s.elements.add(el);
+                        s.byId.put(id, el);
+                        s.byTag.put(rawTag, el);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return (gotWin || !s.elements.isEmpty() || s.primaryPhysW > 0) ? s : null;
+    }
+}
+
 final class UiaScanner {
     static final Set<String> INTERACTIVE = new HashSet<>(Arrays.asList(
         "Button", "MenuItem", "TabItem", "ListItem", "Hyperlink", "CheckBox", "RadioButton", "ComboBox",
@@ -13212,6 +18336,30 @@ final class UiaScanner {
     }
 
     private static Scan run() {
+        try {
+            UiaBridge.UiaSnapshot snap = UiaBridge.scanActiveWindow();
+            if (snap != null) {
+                Scan s = new Scan();
+                s.proc = snap.proc;
+                s.title = snap.title;
+                s.win = (snap.winBounds != null && snap.winBounds.width >= 120 && snap.winBounds.height >= 40)
+                        ? new Rectangle(snap.winBounds) : null;
+                for (UiaBridge.UiaElement ue : snap.elements) {
+                    El e = new El();
+                    e.idx = s.els.size();
+                    e.type = ue.type;
+                    e.name = ue.name;
+                    e.r = new Rectangle(ue.bounds);
+                    s.els.add(e);
+                }
+                if (s.els.size() < 8) markPoor(ProtonMemory.keyFor(s.proc, s.title));
+                return s;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static Scan runLegacyCold() {
         try {
             String script = String.join("\n",
                 "$ErrorActionPreference='SilentlyContinue'",
@@ -13772,6 +18920,15 @@ final class SkillStore {
     static File specFile(String name) { return new File(dir(), name + ".json"); }
     static File scriptFile(Map<String, Object> spec) { return new File(dir(), clean(str(spec.get("name"))) + ext(str(spec.get("language")))); }
 
+    static String kindOf(Map<String, Object> spec) {
+        if (spec == null) return "skill";
+        String t = str(spec.get("type")).toLowerCase(Locale.ROOT);
+        if ("routine".equals(t) || "trigger".equals(t)) return t;
+        String m = str(spec.get("mode")).toLowerCase(Locale.ROOT);
+        if ("routine".equals(m) || "trigger".equals(m)) return m;
+        return "skill";
+    }
+
     static synchronized List<Map<String, Object>> list() {
         List<Map<String, Object>> out = new ArrayList<>();
         File[] fs = dir().isDirectory() ? dir().listFiles((d, n) -> n.endsWith(".json")) : null;
@@ -13781,9 +18938,83 @@ final class SkillStore {
         return out;
     }
 
+    static synchronized List<Map<String, Object>> listByKind(String kind) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> m : list()) {
+            if (kind == null || kind.isEmpty() || "all".equals(kind) || kind.equals(kindOf(m))) {
+                out.add(m);
+            }
+        }
+        return out;
+    }
+
     static synchronized Map<String, Object> get(String name) {
         File f = specFile(clean(name));
         return f.isFile() ? ProtonMemory.readMap(f) : null;
+    }
+
+    static synchronized void saveSpec(Map<String, Object> spec) throws IOException {
+        ProtonMemory.ensureDir();
+        if (!dir().isDirectory()) dir().mkdirs();
+        String key = clean(str(spec.get("name")));
+        if (key.isEmpty()) throw new IOException("missing skill name");
+        ProtonMemory.save(specFile(key), spec);
+    }
+
+    static synchronized void seedStarterRoutinesIfNeeded() {
+        if (Prefs.getBool("skills.v2.routinesSeeded", false)) return;
+        File[] fs = dir().isDirectory() ? dir().listFiles((d, n) -> n.endsWith(".json")) : null;
+        boolean hasRoutine = false;
+        if (fs != null) {
+            for (File f : fs) {
+                Map<String, Object> m = ProtonMemory.readMap(f);
+                if (m != null && "routine".equals(kindOf(m))) { hasRoutine = true; break; }
+            }
+        }
+        if (!hasRoutine) {
+            try {
+                Map<String, Object> focus = new LinkedHashMap<>();
+                focus.put("name", "focus_mode");
+                focus.put("title", "Focus Mode");
+                focus.put("type", "routine");
+                focus.put("mode", "routine");
+                focus.put("description", "Mute audio & dim brightness to 60%");
+                focus.put("triggers", Arrays.asList("focus mode", "start focus mode", "activate focus mode", "enable focus mode"));
+                List<Map<String, Object>> fSteps = new ArrayList<>();
+                fSteps.add(stepMap("mute", ""));
+                fSteps.add(stepMap("brightness", "60"));
+                focus.put("steps", fSteps);
+                focus.put("approved", true);
+                focus.put("enabled", true);
+                focus.put("created", ProtonMemory.now());
+                focus.put("runs", 0L);
+                saveSpec(focus);
+
+                Map<String, Object> cleanup = new LinkedHashMap<>();
+                cleanup.put("name", "quick_cleanup");
+                cleanup.put("title", "Quick Cleanup");
+                cleanup.put("type", "routine");
+                cleanup.put("mode", "routine");
+                cleanup.put("description", "Organize loose files in Downloads");
+                cleanup.put("triggers", Arrays.asList("quick cleanup", "run quick cleanup", "start quick cleanup"));
+                List<Map<String, Object>> cSteps = new ArrayList<>();
+                cSteps.add(stepMap("organize", "Downloads"));
+                cleanup.put("steps", cSteps);
+                cleanup.put("approved", true);
+                cleanup.put("enabled", true);
+                cleanup.put("created", ProtonMemory.now());
+                cleanup.put("runs", 0L);
+                saveSpec(cleanup);
+            } catch (Throwable ignored) {}
+        }
+        Prefs.setBool("skills.v2.routinesSeeded", true);
+    }
+
+    private static Map<String, Object> stepMap(String action, String target) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("action", action);
+        m.put("target", target == null ? "" : target);
+        return m;
     }
 
     static synchronized void save(Map<String, Object> spec, String code) throws IOException {
@@ -13815,7 +19046,10 @@ final class SkillStore {
     static synchronized boolean delete(String name) {
         Map<String, Object> sp = get(name);
         if (sp == null) return false;
-        scriptFile(sp).delete();
+        if (!str(sp.get("language")).isEmpty()) {
+            File sf = scriptFile(sp);
+            if (sf.isFile()) sf.delete();
+        }
         return specFile(clean(name)).delete();
     }
 
@@ -13854,6 +19088,7 @@ final class SkillStore {
         Set<String> tt = UiaScanner.toks(n);
         Map<String, Object> best = null; double bs = 0;
         for (Map<String, Object> sp : list()) {
+            if ("trigger".equals(kindOf(sp))) continue;
             if (!truthy(sp.get("approved"))) continue;
             if (sp.get("enabled") != null && !truthy(sp.get("enabled"))) continue;
             Object to = sp.get("triggers");
@@ -13944,6 +19179,1299 @@ final class SkillStore {
         java.util.regex.Matcher c = CAUTION_RX.matcher(code);
         if (c.find()) return new String[]{"caution", c.group().trim()};
         return new String[]{"safe", ""};
+    }
+}
+
+final class RoutineEngine {
+    private static final java.util.regex.Pattern CREATE_RX_1 = java.util.regex.Pattern.compile(
+        "(?i)^(?:please\\s+)?(?:create|make|build|add|save|set\\s+up)\\s+(?:a\\s+|an\\s+)?([a-z0-9][a-z0-9 _-]{1,36}?)\\s+(?:workspace\\s+)?routine\\s+(?:that|which|to|:)\\s+(.+)$");
+    private static final java.util.regex.Pattern CREATE_RX_2 = java.util.regex.Pattern.compile(
+        "(?i)^(?:please\\s+)?(?:create|make|build|add|save|set\\s+up)\\s+(?:a\\s+|an\\s+)?(?:workspace\\s+)?routine\\s+(?:called|named)?\\s*([a-z0-9][a-z0-9 _-]{1,36}?)\\s*(?:that|which|to|:)\\s+(.+)$");
+
+    @SuppressWarnings("unchecked")
+    static List<Map<String, Object>> stepsOf(Map<String, Object> spec) {
+        if (spec == null) return Collections.emptyList();
+        Object st = spec.get("steps");
+        if (!(st instanceof List)) return Collections.emptyList();
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Object o : (List<?>) st) {
+            if (o instanceof Map) out.add((Map<String, Object>) o);
+        }
+        return out;
+    }
+
+    static Map<String, Object> createFromPrompt(String prompt) {
+        if (prompt == null) return null;
+        String clean = prompt.trim().replaceAll("[.!?]+$", "").trim();
+        java.util.regex.Matcher m = CREATE_RX_1.matcher(clean);
+        if (!m.matches()) {
+            m = CREATE_RX_2.matcher(clean);
+            if (!m.matches()) return null;
+        }
+        String rawTitle = m.group(1).trim();
+        String rawBody = m.group(2).trim();
+        if (rawTitle.isEmpty() || rawBody.isEmpty()) return null;
+
+        List<Map<String, Object>> steps = parseStepClauses(rawBody);
+        if (steps.isEmpty()) return null;
+
+        String title = capWords(rawTitle);
+        String name = SkillStore.clean(title);
+        if (name.isEmpty()) name = "routine_" + Integer.toHexString(title.hashCode() & 0xffff);
+
+        StringBuilder desc = new StringBuilder();
+        for (int i = 0; i < steps.size(); i++) {
+            if (i > 0) desc.append(" \u00B7 ");
+            desc.append(describeStep(steps.get(i)));
+        }
+        String lowerTitle = title.toLowerCase(Locale.ROOT);
+        List<String> triggers = new ArrayList<>();
+        triggers.add(lowerTitle);
+        triggers.add("start " + lowerTitle);
+        triggers.add("run " + lowerTitle);
+        triggers.add("activate " + lowerTitle);
+
+        Map<String, Object> spec = new LinkedHashMap<>();
+        spec.put("name", name);
+        spec.put("title", title);
+        spec.put("type", "routine");
+        spec.put("mode", "routine");
+        spec.put("description", desc.toString());
+        spec.put("triggers", triggers);
+        spec.put("steps", steps);
+        spec.put("approved", true);
+        spec.put("enabled", true);
+        spec.put("created", ProtonMemory.now());
+        spec.put("runs", 0L);
+        try {
+            SkillStore.saveSpec(spec);
+            return spec;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static List<Map<String, Object>> parseStepClauses(String body) {
+        String[] parts = body.split("(?i)\\s*(?:,\\s*and\\s+|,\\s*then\\s+|\\s+and\\s+then\\s+|\\s*;\\s*|\\s*,\\s*|\\s+then\\s+|\\s+and\\s+)\\s*");
+        List<Map<String, Object>> steps = new ArrayList<>();
+        for (String p : parts) {
+            Map<String, Object> st = parseSingleClause(p);
+            if (st != null) steps.add(st);
+        }
+        return steps;
+    }
+
+    private static Map<String, Object> parseSingleClause(String rawClause) {
+        if (rawClause == null) return null;
+        String c = rawClause.trim().replaceFirst("^(?:it\\s+)?(?:also\\s+)?", "");
+        String low = c.toLowerCase(Locale.ROOT).trim();
+        if (low.isEmpty()) return null;
+
+        if (low.matches("^(?:mute|mutes?)(?:\\s+(?:the\\s+)?(?:audio|volume|sound|mic))?$")) {
+            return step("mute", "");
+        }
+        if (low.matches("^(?:unmute|unmutes?)(?:\\s+(?:the\\s+)?(?:audio|volume|sound))?$")) {
+            return step("unmute", "");
+        }
+        java.util.regex.Matcher bm = java.util.regex.Pattern.compile(
+                "(?i)(?:sets?|dims?|adjusts?|changes?|turns?)?\\s*(?:the\\s+)?(?:screen\\s+)?brightness(?:\\s+(?:to|at))?\\s+(\\d{1,3})\\s*%?$|"
+              + "(?i)^dims?\\s+(?:the\\s+)?(?:screen\\s+)?(?:to\\s+)?(\\d{1,3})\\s*%?$").matcher(low);
+        if (bm.find()) {
+            String val = bm.group(1) != null ? bm.group(1) : bm.group(2);
+            return step("brightness", val);
+        }
+        if (low.matches(".*\\bdim\\s+(?:the\\s+)?screen\\b.*")) {
+            return step("brightness", "50");
+        }
+        java.util.regex.Matcher vm = java.util.regex.Pattern.compile(
+                "(?i)(?:sets?|adjusts?|changes?|turns?)?\\s*(?:the\\s+)?(?:system\\s+)?volume(?:\\s+(?:to|at))?\\s+(\\d{1,3})\\s*%?$").matcher(low);
+        if (vm.find()) {
+            return step("volume", vm.group(1));
+        }
+        if (low.matches(".*\\b(?:organize|organizes?|clean\\s*up|tidy(?:\\s+up)?)\\s+(?:my\\s+)?downloads.*")) {
+            return step("organize", "Downloads");
+        }
+        if (low.matches(".*\\b(?:organize|organizes?|clean\\s*up|tidy(?:\\s+up)?)\\s+(?:my\\s+)?desktop.*")) {
+            return step("organize", "Desktop");
+        }
+        java.util.regex.Matcher cm = java.util.regex.Pattern.compile(
+                "(?i)^(?:closes?|quits?|kills?|stops?|ends?|exits?)\\s+(?:the\\s+)?(.+)$").matcher(c);
+        if (cm.matches()) {
+            String tgt = cm.group(1).trim();
+            if (!tgt.isEmpty()) return step("closeapp", tgt);
+        }
+        java.util.regex.Matcher om = java.util.regex.Pattern.compile(
+                "(?i)^(?:opens?|launches?|starts?|goes?\\s+to|visits?)\\s+(.+)$").matcher(c);
+        if (om.matches()) {
+            String tgt = om.group(1).trim();
+            if (tgt.matches("(?i)^(?:https?://.+|[a-z0-9-]+\\.(?:com|org|net|io|dev|ai|edu|gov|co)(?:/.*)?)$")) {
+                if (!tgt.toLowerCase(Locale.ROOT).startsWith("http")) tgt = "https://" + tgt;
+                return step("openurl", tgt);
+            }
+            if (!tgt.isEmpty()) return step("openapp", tgt);
+        }
+        java.util.regex.Matcher sm = java.util.regex.Pattern.compile(
+                "(?i)^(?:runs?|executes?)\\s+(?:the\\s+command\\s+)?(.+)$").matcher(c);
+        if (sm.matches()) {
+            String tgt = sm.group(1).trim().replaceFirst("(?i)\\s+(?:in|using)\\s+(?:the\\s+)?(?:terminal|powershell|cmd)$", "").trim();
+            if (!tgt.isEmpty()) return step("shell", tgt);
+        }
+        return null;
+    }
+
+    private static Map<String, Object> step(String action, String target) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("action", action);
+        m.put("target", target == null ? "" : target);
+        return m;
+    }
+
+    private static String describeStep(Map<String, Object> st) {
+        String a = SkillStore.str(st.get("action"));
+        String t = SkillStore.str(st.get("target"));
+        switch (a) {
+            case "mute": return "Mute audio";
+            case "unmute": return "Unmute audio";
+            case "brightness": return "Brightness " + t + "%";
+            case "volume": return "Volume " + t + "%";
+            case "organize": return "Organize " + (t.isEmpty() ? "Downloads" : t);
+            case "closeapp": return "Close " + t;
+            case "openurl": return "Open " + t.replaceFirst("^https?://", "");
+            case "openapp": return "Open " + t;
+            case "shell": return "Run `" + t + "`";
+            default: return a + (t.isEmpty() ? "" : " " + t);
+        }
+    }
+
+    private static String capWords(String s) {
+        String[] ws = s.trim().split("\\s+");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < ws.length; i++) {
+            if (ws[i].isEmpty()) continue;
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(Character.toUpperCase(ws[i].charAt(0))).append(ws[i].substring(1));
+        }
+        return sb.toString();
+    }
+
+    static Map<String, Object> matchLaunch(String userText) {
+        if (userText == null) return null;
+        String norm = userText.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9 ]", " ").replaceAll("\\s+", " ").trim()
+                .replaceFirst("^(?:please|hey|ok|okay)\\s+", "")
+                .replaceFirst("^(?:proton)\\s+", "");
+        if (norm.isEmpty()) return null;
+        if (norm.matches("^(?:create|make|build|delete|remove)\\b.*")) return null;
+        String stripped = norm.replaceFirst("^(?:start|run|activate|launch|enable|open)\\s+", "")
+                .replaceAll("\\s+routine$", "").trim();
+        for (Map<String, Object> sp : SkillStore.listByKind("routine")) {
+            String slug = SkillStore.clean(SkillStore.str(sp.get("name"))).replace('_', ' ');
+            String title = SkillStore.str(sp.get("title")).toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9 ]", " ").replaceAll("\\s+", " ").trim();
+            if (norm.equals(slug) || norm.equals(title) || stripped.equals(slug) || stripped.equals(title)) {
+                return sp;
+            }
+            if (norm.matches("^(?:start|run|activate|launch|enable)\\s+.+") && !stripped.isEmpty()) {
+                if (title.contains(stripped) && stripped.length() >= 4) return sp;
+            }
+        }
+        return null;
+    }
+
+    static String run(Map<String, Object> spec, Brain brain, java.util.function.Consumer<String> progressCb) {
+        if (spec == null) return "I couldn't find that routine.";
+        String title = SkillStore.str(spec.get("title"));
+        String name = SkillStore.str(spec.get("name"));
+        if (spec.get("enabled") != null && !SkillStore.truthy(spec.get("enabled"))) {
+            return title + " is paused. Toggle it on in Skills to run it.";
+        }
+        List<Map<String, Object>> steps = stepsOf(spec);
+        if (steps.isEmpty()) return title + " has no steps configured.";
+
+        System.out.println("[proton] routine (0 tokens): " + title + " (" + steps.size() + " steps)");
+        List<String> notes = new ArrayList<>();
+        for (int i = 0; i < steps.size(); i++) {
+            Map<String, Object> st = steps.get(i);
+            String act = SkillStore.str(st.get("action")).toLowerCase(Locale.ROOT);
+            String tgt = SkillStore.str(st.get("target"));
+            if (progressCb != null) {
+                progressCb.accept((i + 1) + "/" + steps.size() + " \u00B7 " + describeStep(st));
+            }
+            try {
+                switch (act) {
+                    case "mute":
+                        notes.add(SystemKit.setMute(true));
+                        break;
+                    case "unmute":
+                        notes.add(SystemKit.setMute(false));
+                        break;
+                    case "volume": {
+                        if ("up".equalsIgnoreCase(tgt)) notes.add(SystemKit.adjustVolume(12));
+                        else if ("down".equalsIgnoreCase(tgt)) notes.add(SystemKit.adjustVolume(-12));
+                        else notes.add(SystemKit.setVolumePct(Integer.parseInt(tgt.replaceAll("[^0-9]", ""))));
+                        break;
+                    }
+                    case "brightness": {
+                        if ("up".equalsIgnoreCase(tgt)) notes.add(SystemKit.adjustBrightness(15));
+                        else if ("down".equalsIgnoreCase(tgt)) notes.add(SystemKit.adjustBrightness(-15));
+                        else notes.add(SystemKit.setBrightness(Integer.parseInt(tgt.replaceAll("[^0-9]", ""))));
+                        break;
+                    }
+                    case "organize":
+                        notes.add(FileOrganizer.organize(tgt.isEmpty() ? "Downloads" : tgt).summaryText);
+                        break;
+                    case "closeapp": {
+                        if (SystemKit.isProtectedProcess(tgt, -1)) {
+                            notes.add("Skipped protected process " + tgt + ".");
+                        } else {
+                            notes.add(SystemKit.killProcess(tgt).message);
+                        }
+                        break;
+                    }
+                    case "openapp":
+                        if (brain != null) notes.add(brain.runAction("openapp", tgt, title));
+                        else notes.add(Brain.AppIndex.open(tgt, tgt));
+                        break;
+                    case "openurl":
+                        if (brain != null) notes.add(brain.actOpenUrl(tgt));
+                        break;
+                    case "shell":
+                        if (brain != null) {
+                            TerminalRunner.ExecResult er = brain.runShellViaTerminal(tgt, true);
+                            notes.add(er.exitCode == 0 ? ("Ran " + tgt) : (tgt + " exited " + er.exitCode));
+                        }
+                        break;
+                    case "wait": {
+                        long ms = Math.max(50L, Math.min(10000L, Long.parseLong(tgt.replaceAll("[^0-9]", ""))));
+                        Thread.sleep(ms);
+                        break;
+                    }
+                    default:
+                        if (brain != null) notes.add(brain.runAction(act, tgt, title));
+                        break;
+                }
+            } catch (Throwable ex) {
+                notes.add(act + " failed");
+            }
+        }
+        SkillStore.touch(name);
+        return title + " complete (" + steps.size() + (steps.size() == 1 ? " step)." : " steps).");
+    }
+}
+
+final class TriggerMonitor {
+    static final long POLL_SEC = 20L;
+    static final long COOLDOWN_MS = 15L * 60L * 1000L;
+
+    private static final java.util.concurrent.ScheduledExecutorService SCHED =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "proton-trigger-monitor");
+                t.setDaemon(true);
+                return t;
+            });
+    private static volatile java.util.concurrent.ScheduledFuture<?> task;
+    private static final java.util.concurrent.ConcurrentHashMap<String, Long> lastFiredAt = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Integer> cpuStreak = new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile java.util.function.Consumer<String> actionCallback;
+
+    static void start(java.util.function.Consumer<String> onToastAction) {
+        actionCallback = onToastAction;
+        if (task != null && !task.isCancelled()) return;
+        task = SCHED.scheduleWithFixedDelay(() -> {
+            try { pollOnce(false); } catch (Throwable ignored) {}
+        }, 6L, POLL_SEC, TimeUnit.SECONDS);
+    }
+
+    static void stop() {
+        java.util.concurrent.ScheduledFuture<?> f = task;
+        task = null;
+        if (f != null) f.cancel(true);
+    }
+
+    static void resetState(String name) {
+        if (name == null) return;
+        lastFiredAt.remove(name);
+        cpuStreak.remove(name);
+    }
+
+    static long cooldownRemainingMs(String name) {
+        Long at = lastFiredAt.get(name);
+        if (at == null) return 0L;
+        long left = COOLDOWN_MS - (System.currentTimeMillis() - at);
+        return Math.max(0L, left);
+    }
+
+    static void pollOnce(boolean ignoreIntervalGuard) {
+        List<Map<String, Object>> triggers = SkillStore.listByKind("trigger");
+        boolean anyEnabled = false;
+        for (Map<String, Object> sp : triggers) {
+            if (SkillStore.truthy(sp.get("approved")) && (sp.get("enabled") == null || SkillStore.truthy(sp.get("enabled")))) {
+                anyEnabled = true;
+                break;
+            }
+        }
+        if (!anyEnabled) return; // Zero OS/WMI work when no triggers are enabled.
+
+        SystemKit.HealthSnapshot health = null;
+        SystemKit.BatteryInfo battery = null;
+        Integer downloadsCount = null;
+        long now = System.currentTimeMillis();
+
+        for (Map<String, Object> sp : triggers) {
+            if (!SkillStore.truthy(sp.get("approved"))) continue;
+            if (sp.get("enabled") != null && !SkillStore.truthy(sp.get("enabled"))) continue;
+            String name = SkillStore.str(sp.get("name"));
+            String kind = SkillStore.str(sp.get("triggerKind")).toLowerCase(Locale.ROOT);
+            double thr = ProtonMemory.n(sp.get("threshold"), defaultThreshold(kind));
+
+            boolean met = false;
+            String title = SkillStore.str(sp.get("title"));
+            String detail = "";
+            String actLabel = "";
+            String actId = "";
+            int severity = 1; // 1 = amber, 2 = crimson
+
+            if ("battery_low".equals(kind)) {
+                if (battery == null) battery = SystemKit.getBattery();
+                met = battery.hasBattery && !battery.charging && battery.pct < thr;
+                if (met) {
+                    title = "Battery at " + battery.pct + "%";
+                    detail = "Below " + Math.round(thr) + "% threshold on battery power";
+                    actLabel = "Dim 40%";
+                    actId = "dim_40";
+                    severity = 2;
+                }
+            } else if ("ram_high".equals(kind)) {
+                if (health == null) health = SystemKit.getFastHealth(false, false);
+                met = health.ramPct > thr;
+                if (met) {
+                    title = String.format(Locale.ENGLISH, "RAM at %.0f%%", health.ramPct);
+                    detail = String.format(Locale.ENGLISH, "%.1f / %.1f GB in use (>%.0f%%)", health.ramUsedGb, health.ramTotalGb, thr);
+                    actLabel = "Inspect";
+                    actId = "inspect_ram";
+                    severity = health.ramPct > 90 ? 2 : 1;
+                }
+            } else if ("cpu_high".equals(kind)) {
+                if (health == null) health = SystemKit.getFastHealth(false, false);
+                if (health.cpuPct > thr) {
+                    int st = cpuStreak.getOrDefault(name, 0) + 1;
+                    cpuStreak.put(name, st);
+                    met = ignoreIntervalGuard || st >= 2;
+                    if (met) {
+                        title = String.format(Locale.ENGLISH, "CPU at %.0f%%", health.cpuPct);
+                        detail = String.format(Locale.ENGLISH, "Sustained CPU load above %.0f%%", thr);
+                        actLabel = "Inspect";
+                        actId = "inspect_cpu";
+                        severity = 2;
+                    }
+                } else {
+                    cpuStreak.put(name, 0);
+                    met = false;
+                }
+            } else if ("downloads_clutter".equals(kind)) {
+                if (downloadsCount == null) downloadsCount = FileOrganizer.countLooseFiles("Downloads");
+                met = downloadsCount >= (int) Math.round(thr);
+                if (met) {
+                    title = downloadsCount + " loose files in Downloads";
+                    detail = "Above tidy threshold (" + (int) Math.round(thr) + "+ files)";
+                    actLabel = "Organize";
+                    actId = "organize_downloads";
+                    severity = 1;
+                }
+            }
+
+            if (!met) {
+                lastFiredAt.remove(name); // Reset cooldown once the condition clears.
+                continue;
+            }
+            Long prev = lastFiredAt.get(name);
+            if (!ignoreIntervalGuard && prev != null && (now - prev) < COOLDOWN_MS) {
+                continue;
+            }
+            lastFiredAt.put(name, now);
+            SkillStore.touch(name);
+            System.out.println("[proton] proactive trigger fired: " + name + " (" + detail + ")");
+            final String fActId = actId;
+            ProactiveToast.show(title, detail, actLabel, severity, () -> {
+                java.util.function.Consumer<String> cb = actionCallback;
+                if (cb != null && !fActId.isEmpty()) cb.accept(fActId);
+            });
+        }
+    }
+
+    private static double defaultThreshold(String kind) {
+        switch (kind) {
+            case "battery_low": return 20.0;
+            case "ram_high": return 85.0;
+            case "cpu_high": return 90.0;
+            case "downloads_clutter": return 8.0;
+            default: return 85.0;
+        }
+    }
+
+    static Map<String, Object> createFromPrompt(String prompt) {
+        if (prompt == null) return null;
+        String low = prompt.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
+        boolean isTrigIntent = low.matches(".*\\b(?:warn|alert|notify|remind|tell|ping)\\s+me\\b.*\\b(?:when|if|whenever)\\b.*")
+                || low.matches(".*\\bcreate\\s+(?:a\\s+)?trigger\\b.*");
+        if (!isTrigIntent) return null;
+
+        String kind = null;
+        double thr = 0;
+        String title = "";
+        String desc = "";
+
+        java.util.regex.Matcher numM = java.util.regex.Pattern.compile("(\\d{1,3})").matcher(low);
+        int parsedNum = numM.find() ? Integer.parseInt(numM.group(1)) : -1;
+
+        if (low.contains("battery") && (low.contains("below") || low.contains("under") || low.contains("less") || low.contains("drop") || low.contains("low"))) {
+            kind = "battery_low";
+            thr = parsedNum >= 1 && parsedNum <= 99 ? parsedNum : 20;
+            title = "Low Battery Alert (< " + (int) thr + "%)";
+            desc = "Alert when battery drops below " + (int) thr + "%";
+        } else if (low.contains("ram") || low.contains("memory")) {
+            kind = "ram_high";
+            thr = parsedNum >= 1 && parsedNum <= 99 ? parsedNum : 85;
+            title = "High RAM Alert (> " + (int) thr + "%)";
+            desc = "Alert when RAM exceeds " + (int) thr + "%";
+        } else if (low.contains("cpu") || low.contains("processor")) {
+            kind = "cpu_high";
+            thr = parsedNum >= 1 && parsedNum <= 99 ? parsedNum : 90;
+            title = "High CPU Alert (> " + (int) thr + "%)";
+            desc = "Alert when CPU stays above " + (int) thr + "%";
+        } else if (low.contains("download") && (low.contains("messy") || low.contains("clutter") || low.contains("loose") || low.contains("file") || low.contains("more than"))) {
+            kind = "downloads_clutter";
+            thr = parsedNum >= 1 && parsedNum <= 500 ? parsedNum : 8;
+            title = "Downloads Clutter (>= " + (int) thr + " files)";
+            desc = "Remind when Downloads reaches " + (int) thr + "+ loose files";
+        }
+        if (kind == null) return null;
+
+        String name = "trigger_" + kind + "_" + (int) thr;
+        Map<String, Object> spec = new LinkedHashMap<>();
+        spec.put("name", name);
+        spec.put("title", title);
+        spec.put("type", "trigger");
+        spec.put("mode", "trigger");
+        spec.put("triggerKind", kind);
+        spec.put("threshold", (long) thr);
+        spec.put("description", desc);
+        spec.put("triggers", Collections.singletonList(title.toLowerCase(Locale.ROOT)));
+        spec.put("approved", true);
+        spec.put("enabled", true);
+        spec.put("created", ProtonMemory.now());
+        spec.put("runs", 0L);
+        try {
+            SkillStore.saveSpec(spec);
+            resetState(name);
+            return spec;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+}
+
+/* =============================================================== */
+/*  ZERO-CREDIT LOCAL OS ENGINE (SystemKit + FileOrganizer)        */
+/* =============================================================== */
+
+final class SystemKit {
+    private static final Set<String> PROTECTED_PROCS = new HashSet<>(Arrays.asList(
+            "system", "idle", "csrss", "wininit", "winlogon", "services",
+            "lsass", "smss", "svchost", "dwm", "explorer", "registry", "memory compression"
+    ));
+
+    private static volatile double lastValidCpu = -1.0;
+
+    static final class DriveInfo {
+        final String label;
+        final double freeGb;
+        final double totalGb;
+        final double usedPct;
+        DriveInfo(String label, double freeGb, double totalGb, double usedPct) {
+            this.label = label;
+            this.freeGb = freeGb;
+            this.totalGb = totalGb;
+            this.usedPct = usedPct;
+        }
+    }
+
+    static final class ProcInfo {
+        final String name;
+        final long pid;
+        final double ramMb;
+        final double cpuSec;
+        final boolean isProtected;
+        ProcInfo(String name, long pid, double ramMb, double cpuSec, boolean isProtected) {
+            this.name = name;
+            this.pid = pid;
+            this.ramMb = ramMb;
+            this.cpuSec = cpuSec;
+            this.isProtected = isProtected;
+        }
+    }
+
+    static final class HealthSnapshot {
+        final double cpuPct;
+        final double ramUsedGb;
+        final double ramTotalGb;
+        final double ramPct;
+        final String uptime;
+        final List<DriveInfo> drives;
+        final List<ProcInfo> topProcs;
+        HealthSnapshot(double cpuPct, double ramUsedGb, double ramTotalGb, double ramPct,
+                       String uptime, List<DriveInfo> drives, List<ProcInfo> topProcs) {
+            this.cpuPct = cpuPct;
+            this.ramUsedGb = ramUsedGb;
+            this.ramTotalGb = ramTotalGb;
+            this.ramPct = ramPct;
+            this.uptime = uptime;
+            this.drives = drives;
+            this.topProcs = topProcs;
+        }
+    }
+
+    static final class BatteryInfo {
+        final boolean hasBattery;
+        final int pct;
+        final boolean charging;
+        final String statusLabel;
+        final String timeRemaining;
+        BatteryInfo(boolean hasBattery, int pct, boolean charging, String statusLabel, String timeRemaining) {
+            this.hasBattery = hasBattery;
+            this.pct = pct;
+            this.charging = charging;
+            this.statusLabel = statusLabel;
+            this.timeRemaining = timeRemaining;
+        }
+    }
+
+    static final class NetworkInfo {
+        final boolean connected;
+        final String ssid;
+        final String ipv4;
+        final String ifaceName;
+        final String statusText;
+        NetworkInfo(boolean connected, String ssid, String ipv4, String ifaceName, String statusText) {
+            this.connected = connected;
+            this.ssid = ssid;
+            this.ipv4 = ipv4;
+            this.ifaceName = ifaceName;
+            this.statusText = statusText;
+        }
+    }
+
+    static final class KillResult {
+        final boolean ok;
+        final boolean blocked;
+        final String message;
+        KillResult(boolean ok, boolean blocked, String message) {
+            this.ok = ok;
+            this.blocked = blocked;
+            this.message = message;
+        }
+    }
+
+    static boolean isProtectedProcess(String name, long pid) {
+        if (pid > 0 && (pid <= 4 || pid == ProcessHandle.current().pid())) return true;
+        if (name == null) return false;
+        String clean = name.trim().toLowerCase(Locale.ROOT).replaceAll("\\.exe$", "");
+        return PROTECTED_PROCS.contains(clean);
+    }
+
+    static HealthSnapshot getFastHealth(boolean includeProcs, boolean sortByCpu) {
+        double cpuPct = 0.0;
+        double ramTotalGb = 0.0, ramUsedGb = 0.0, ramPct = 0.0;
+        try {
+            java.lang.management.OperatingSystemMXBean bean = ManagementFactory.getOperatingSystemMXBean();
+            if (bean instanceof com.sun.management.OperatingSystemMXBean) {
+                com.sun.management.OperatingSystemMXBean os = (com.sun.management.OperatingSystemMXBean) bean;
+                double load = os.getCpuLoad();
+                if (load < 0 && lastValidCpu < 0) {
+                    try { Thread.sleep(25); } catch (InterruptedException ignored) {}
+                    load = os.getCpuLoad();
+                }
+                if (load >= 0) lastValidCpu = load * 100.0;
+                if (lastValidCpu >= 0) cpuPct = Math.max(0.0, Math.min(100.0, lastValidCpu));
+                long totalB = os.getTotalMemorySize();
+                long freeB  = os.getFreeMemorySize();
+                if (totalB > 0) {
+                    long usedB = Math.max(0L, totalB - freeB);
+                    ramTotalGb = totalB / (1024.0 * 1024.0 * 1024.0);
+                    ramUsedGb  = usedB  / (1024.0 * 1024.0 * 1024.0);
+                    ramPct     = usedB * 100.0 / totalB;
+                }
+            }
+        } catch (Throwable ignored) {}
+        String uptime = formatDurationMs(ManagementFactory.getRuntimeMXBean().getUptime());
+        List<DriveInfo> drives = getDrives();
+        List<ProcInfo> procs = includeProcs ? getTopProcesses(6, sortByCpu) : Collections.emptyList();
+        return new HealthSnapshot(cpuPct, ramUsedGb, ramTotalGb, ramPct, uptime, drives, procs);
+    }
+
+    private static String formatDurationMs(long ms) {
+        long sec = Math.max(0L, ms / 1000L);
+        long days = sec / 86400L;
+        long hrs = (sec % 86400L) / 3600L;
+        long mins = (sec % 3600L) / 60L;
+        if (days > 0) return days + "d " + hrs + "h";
+        if (hrs > 0) return hrs + "h " + mins + "m";
+        if (mins > 0) return mins + "m " + (sec % 60L) + "s";
+        return sec + "s";
+    }
+
+    static List<DriveInfo> getDrives() {
+        List<DriveInfo> out = new ArrayList<>();
+        try {
+            File[] roots = File.listRoots();
+            if (roots != null) {
+                for (File r : roots) {
+                    long total = r.getTotalSpace();
+                    if (total <= 0) continue;
+                    long usable = r.getUsableSpace();
+                    long used = Math.max(0L, total - usable);
+                    double totalGb = total / (1024.0 * 1024.0 * 1024.0);
+                    double freeGb  = usable / (1024.0 * 1024.0 * 1024.0);
+                    double usedPct = used * 100.0 / total;
+                    String lbl = r.getAbsolutePath().replace("\\", "");
+                    out.add(new DriveInfo(lbl.isEmpty() ? r.getPath() : lbl, freeGb, totalGb, usedPct));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    static List<ProcInfo> getTopProcesses(int limit, boolean sortByCpu) {
+        List<ProcInfo> out = new ArrayList<>();
+        if (!Brain.isWin()) return out;
+        String sortProp = sortByCpu ? "CPU" : "WorkingSet64";
+        String script =
+            "$ErrorActionPreference='SilentlyContinue'\n" +
+            "Get-Process | Sort-Object " + sortProp + " -Descending | Select-Object -First " + Math.max(6, limit * 2) +
+            " ProcessName,Id,@{N='MemMB';E={[math]::Round($_.WorkingSet64/1MB,1)}},@{N='Cpu';E={[math]::Round($_.CPU,1)}} | " +
+            "ForEach-Object { \"$($_.ProcessName)|$($_.Id)|$($_.MemMB)|$($_.Cpu)\" }";
+        String res = runPowerShell(script, 6);
+        if (res == null) return out;
+        for (String line : res.split("\\r?\\n")) {
+            String[] parts = line.trim().split("\\|", 4);
+            if (parts.length < 3) continue;
+            try {
+                String name = parts[0].trim();
+                if (name.isEmpty() || "Idle".equalsIgnoreCase(name)) continue;
+                long pid = Long.parseLong(parts[1].trim());
+                double mb = Double.parseDouble(parts[2].trim().replace(',', '.'));
+                double cpu = parts.length >= 4 && !parts[3].trim().isEmpty()
+                        ? Double.parseDouble(parts[3].trim().replace(',', '.')) : 0.0;
+                out.add(new ProcInfo(name, pid, mb, cpu, isProtectedProcess(name, pid)));
+                if (out.size() >= limit) break;
+            } catch (Throwable ignored) {}
+        }
+        return out;
+    }
+
+    static KillResult killProcess(String nameOrPid) {
+        String raw = nameOrPid == null ? "" : nameOrPid.trim();
+        raw = raw.replaceAll("^[\"']+|[\"']+$", "")
+                 .replaceFirst("(?i)^(?:the|my)\\s+", "")
+                 .replaceFirst("(?i)\\s+(?:app|process|program|task)$", "").trim();
+        if (raw.isEmpty()) return new KillResult(false, false, "Please specify which app or process to close.");
+
+        long selfPid = ProcessHandle.current().pid();
+        if (raw.matches("\\d+")) {
+            long pid;
+            try { pid = Long.parseLong(raw); } catch (NumberFormatException ex) {
+                return new KillResult(false, false, "Invalid process ID.");
+            }
+            String procName = "";
+            Optional<ProcessHandle> ph = ProcessHandle.of(pid);
+            if (ph.isPresent()) {
+                procName = ph.get().info().command().map(c -> new File(c).getName()).orElse("");
+            }
+            if (pid == selfPid || isProtectedProcess(procName, pid)) {
+                return new KillResult(false, true, "Refused: PID " + pid + " is protected.");
+            }
+            if (!Brain.isWin()) {
+                boolean destroyed = ph.map(ProcessHandle::destroyForcibly).orElse(false);
+                return destroyed
+                        ? new KillResult(true, false, "Terminated process " + pid + ".")
+                        : new KillResult(false, false, "Process " + pid + " wasn't running.");
+            }
+            try {
+                Process p = new ProcessBuilder("taskkill", "/F", "/T", "/PID", String.valueOf(pid))
+                        .redirectErrorStream(true).start();
+                boolean done = p.waitFor(5, TimeUnit.SECONDS);
+                if (done && p.exitValue() == 0) {
+                    return new KillResult(true, false, "Closed process " + (procName.isEmpty() ? pid : procName) + ".");
+                }
+                if (!done) p.destroyForcibly();
+                boolean destroyed = ph.map(ProcessHandle::destroyForcibly).orElse(false);
+                return destroyed
+                        ? new KillResult(true, false, "Closed process " + (procName.isEmpty() ? pid : procName) + ".")
+                        : new KillResult(false, false, "Process " + pid + " isn't running.");
+            } catch (Throwable t) {
+                boolean destroyed = ProcessHandle.of(pid).map(ProcessHandle::destroyForcibly).orElse(false);
+                return destroyed
+                        ? new KillResult(true, false, "Closed process " + pid + ".")
+                        : new KillResult(false, false, "Couldn't close PID " + pid + ".");
+            }
+        }
+
+        String norm = raw.toLowerCase(Locale.ROOT).replaceAll("\\.exe$", "");
+        if ("proton".equals(norm) || isProtectedProcess(norm, -1)) {
+            return new KillResult(false, true, "Refused: " + raw + " is a protected Windows system process.");
+        }
+        String img = raw.toLowerCase(Locale.ROOT).endsWith(".exe") ? raw : (raw + ".exe");
+        // Avoid killing PROTON's own host java/javaw PID if user passes "java"
+        if ("java".equals(norm) || "javaw".equals(norm)) {
+            int killed = 0;
+            try {
+                for (ProcessHandle h : (Iterable<ProcessHandle>) ProcessHandle.allProcesses()::iterator) {
+                    if (h.pid() == selfPid) continue;
+                    String cmd = h.info().command().orElse("").toLowerCase(Locale.ROOT);
+                    if (cmd.endsWith("\\" + img) || cmd.endsWith("/" + img)) {
+                        if (h.destroyForcibly()) killed++;
+                    }
+                }
+            } catch (Throwable ignored) {}
+            return killed > 0
+                    ? new KillResult(true, false, "Terminated " + killed + " other " + img + " process(es).")
+                    : new KillResult(false, false, "No other " + img + " processes are running.");
+        }
+        if (!Brain.isWin()) return new KillResult(false, false, "Unsupported OS.");
+        try {
+            Process p = new ProcessBuilder("taskkill", "/F", "/IM", img)
+                    .redirectErrorStream(true).start();
+            String out = Brain.readStr(p.getInputStream()).trim();
+            boolean done = p.waitFor(5, TimeUnit.SECONDS);
+            if (!done) { p.destroyForcibly(); return new KillResult(false, false, "Timed out closing " + raw + "."); }
+            if (p.exitValue() == 0) {
+                return new KillResult(true, false, "Closed " + raw + ".");
+            }
+            if (out.toLowerCase(Locale.ROOT).contains("access is denied")) {
+                return new KillResult(false, true, "Windows denied permission to close " + raw + ".");
+            }
+            return new KillResult(false, false, raw + " isn't currently running.");
+        } catch (Throwable t) {
+            return new KillResult(false, false, "Couldn't terminate " + raw + ".");
+        }
+    }
+
+    static BatteryInfo getBattery() {
+        if (!Brain.isWin()) return new BatteryInfo(false, 100, true, "AC Power", "");
+        String script =
+            "$ErrorActionPreference='SilentlyContinue'\n" +
+            "$b = Get-CimInstance -ClassName Win32_Battery | Select-Object -First 1\n" +
+            "if (-not $b) { $b = Get-WmiObject -Class Win32_Battery | Select-Object -First 1 }\n" +
+            "if ($b) { \"$($b.EstimatedChargeRemaining)|$($b.BatteryStatus)|$($b.EstimatedRunTime)\" } else { 'NONE' }";
+        String out = runPowerShell(script, 5);
+        if (out == null || out.trim().isEmpty() || out.contains("NONE")) {
+            return new BatteryInfo(false, 100, true, "Desktop PC \u00B7 AC Power", "");
+        }
+        for (String line : out.split("\\r?\\n")) {
+            String[] p = line.trim().split("\\|");
+            if (p.length >= 2) {
+                try {
+                    int pct = Math.max(0, Math.min(100, Integer.parseInt(p[0].trim())));
+                    int st  = Integer.parseInt(p[1].trim());
+                    boolean charging = (st == 2 || st == 6 || st == 7 || st == 8 || st == 9);
+                    long mins = p.length >= 3 && !p[2].trim().isEmpty() ? Long.parseLong(p[2].trim()) : -1L;
+                    String rem = "";
+                    if (!charging && mins > 0 && mins < 10000) {
+                        rem = (mins >= 60 ? (mins / 60) + "h " + (mins % 60) + "m" : mins + "m") + " left";
+                    } else if (charging) {
+                        rem = pct >= 99 ? "Fully charged" : "Plugged in \u00B7 Charging";
+                    }
+                    String lbl = charging ? "Charging" : "On Battery";
+                    return new BatteryInfo(true, pct, charging, lbl, rem);
+                } catch (Throwable ignored) {}
+            }
+        }
+        return new BatteryInfo(false, 100, true, "Desktop PC \u00B7 AC Power", "");
+    }
+
+    static NetworkInfo getNetwork() {
+        String ipv4 = "";
+        String ifaceName = "";
+        try {
+            Enumeration<NetworkInterface> nics = NetworkInterface.getNetworkInterfaces();
+            while (nics != null && nics.hasMoreElements()) {
+                NetworkInterface ni = nics.nextElement();
+                if (!ni.isUp() || ni.isLoopback() || ni.isVirtual()) continue;
+                String dn = ni.getDisplayName() == null ? ni.getName() : ni.getDisplayName();
+                if (dn.toLowerCase(Locale.ROOT).contains("virtual") || dn.toLowerCase(Locale.ROOT).contains("hyper-v")) continue;
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress a = addrs.nextElement();
+                    if (a instanceof Inet4Address && !a.isLoopbackAddress() && !a.isLinkLocalAddress()) {
+                        ipv4 = a.getHostAddress();
+                        ifaceName = dn;
+                        break;
+                    }
+                }
+                if (!ipv4.isEmpty()) break;
+            }
+        } catch (Throwable ignored) {}
+
+        String ssid = "";
+        boolean wlanUp = false;
+        if (Brain.isWin()) {
+            try {
+                Process p = new ProcessBuilder("netsh", "wlan", "show", "interfaces")
+                        .redirectErrorStream(true).start();
+                String out = Brain.readStr(p.getInputStream());
+                p.waitFor(4, TimeUnit.SECONDS);
+                for (String ln : out.split("\\r?\\n")) {
+                    String t = ln.trim();
+                    if (t.matches("(?i)^state\\s*:.*connected.*")) wlanUp = true;
+                    if (t.matches("(?i)^ssid\\s*:.*") && !t.toLowerCase(Locale.ROOT).startsWith("bssid")) {
+                        int col = t.indexOf(':');
+                        if (col >= 0) ssid = t.substring(col + 1).trim();
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        boolean connected = !ipv4.isEmpty() || wlanUp;
+        if (!connected) return new NetworkInfo(false, "", "Offline", ifaceName, "No active network connection.");
+        if (!ssid.isEmpty()) {
+            return new NetworkInfo(true, ssid, ipv4.isEmpty() ? "Connected" : ipv4,
+                    ifaceName.isEmpty() ? "Wi-Fi" : ifaceName,
+                    "Connected to Wi-Fi " + ssid + (ipv4.isEmpty() ? "" : ", IP " + ipv4) + ".");
+        }
+        String netLbl = ifaceName.isEmpty() ? "Wired / LAN" : ifaceName;
+        return new NetworkInfo(true, "Ethernet", ipv4, netLbl,
+                "Connected on " + netLbl + (ipv4.isEmpty() ? "" : ", IP " + ipv4) + ".");
+    }
+
+    static String setBrightness(int pct) {
+        if (!Brain.isWin()) return "Brightness control is only supported on Windows.";
+        int target = Math.max(0, Math.min(100, pct));
+        String script =
+            "$ErrorActionPreference='SilentlyContinue'\n" +
+            "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods\n" +
+            "if (-not $m) { $m = Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods }\n" +
+            "if ($m) { $m | ForEach-Object { $_.WmiSetBrightness(1, " + target + ") } ; 'OK' } else { 'UNSUPPORTED' }";
+        String out = runPowerShell(script, 5);
+        if (out != null && out.contains("OK")) {
+            return "Brightness set to " + target + "%.";
+        }
+        return "This display doesn't support software brightness control.";
+    }
+
+    static String adjustBrightness(int delta) {
+        if (!Brain.isWin()) return "Brightness control is only supported on Windows.";
+        String script =
+            "$ErrorActionPreference='SilentlyContinue'\n" +
+            "$b = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1\n" +
+            "if (-not $b) { $b = Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightness | Select-Object -First 1 }\n" +
+            "if ($b) { $b.CurrentBrightness } else { -1 }";
+        String curOut = runPowerShell(script, 4);
+        int cur = 70;
+        if (curOut != null) {
+            for (String line : curOut.split("\\r?\\n")) {
+                try {
+                    int v = Integer.parseInt(line.trim());
+                    if (v >= 0 && v <= 100) { cur = v; break; }
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        if (curOut != null && curOut.trim().equals("-1")) {
+            return "This display doesn't support software brightness control.";
+        }
+        return setBrightness(cur + delta);
+    }
+
+    private static final String AUDIO_CSHARP =
+        "using System;\n" +
+        "using System.Runtime.InteropServices;\n" +
+        "public class ProtonAudio {\n" +
+        "  [ComImport, Guid(\"BCDE0395-E52F-467C-8E3D-C4579291692E\")] class MMDevEnum {}\n" +
+        "  [Guid(\"A95664D2-9614-4F35-A746-DE8DB63617E6\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n" +
+        "  interface IMMDeviceEnumerator {\n" +
+        "    int NotImpl1();\n" +
+        "    [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);\n" +
+        "  }\n" +
+        "  [Guid(\"D666063F-1587-4E43-81F1-B948E807363F\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n" +
+        "  interface IMMDevice {\n" +
+        "    [PreserveSig] int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);\n" +
+        "  }\n" +
+        "  [Guid(\"5CDF2C82-841E-4546-9722-0CF74078229A\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n" +
+        "  interface IAudioEndpointVolume {\n" +
+        "    int NotImpl1(); int NotImpl2(); int NotImpl3();\n" +
+        "    int NotImpl4(); int SetMasterVolumeLevelScalar(float fLevel, ref Guid pguidEventContext);\n" +
+        "    int NotImpl5(); int GetMasterVolumeLevelScalar(out float pfLevel);\n" +
+        "    int NotImpl6(); int NotImpl7(); int NotImpl8(); int NotImpl9();\n" +
+        "    int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, ref Guid pguidEventContext);\n" +
+        "    int GetMute(out bool pbMute);\n" +
+        "  }\n" +
+        "  static IAudioEndpointVolume Endpoint() {\n" +
+        "    var de = (IMMDeviceEnumerator)(new MMDevEnum());\n" +
+        "    IMMDevice dev; Marshal.ThrowExceptionForHR(de.GetDefaultAudioEndpoint(0, 1, out dev));\n" +
+        "    var iid = typeof(IAudioEndpointVolume).GUID; object ep;\n" +
+        "    Marshal.ThrowExceptionForHR(dev.Activate(ref iid, 23, IntPtr.Zero, out ep));\n" +
+        "    return (IAudioEndpointVolume)ep;\n" +
+        "  }\n" +
+        "  public static int SetVol(int pct) {\n" +
+        "    var ep = Endpoint(); Guid g = Guid.Empty;\n" +
+        "    float v = Math.Max(0f, Math.Min(1f, pct / 100f));\n" +
+        "    ep.SetMasterVolumeLevelScalar(v, ref g);\n" +
+        "    if (pct > 0) ep.SetMute(false, ref g);\n" +
+        "    return (int)Math.Round(v * 100);\n" +
+        "  }\n" +
+        "  public static int DeltaVol(int delta) {\n" +
+        "    var ep = Endpoint(); Guid g = Guid.Empty;\n" +
+        "    float cur; ep.GetMasterVolumeLevelScalar(out cur);\n" +
+        "    int nxt = Math.Max(0, Math.Min(100, (int)Math.Round(cur * 100) + delta));\n" +
+        "    ep.SetMasterVolumeLevelScalar(nxt / 100f, ref g);\n" +
+        "    if (nxt > 0) ep.SetMute(false, ref g);\n" +
+        "    return nxt;\n" +
+        "  }\n" +
+        "  public static void SetMute(bool m) {\n" +
+        "    var ep = Endpoint(); Guid g = Guid.Empty; ep.SetMute(m, ref g);\n" +
+        "  }\n" +
+        "}\n";
+
+    static String setVolumePct(int pct) {
+        int clamped = Math.max(0, Math.min(100, pct));
+        if (!Brain.isWin()) return "Volume control is only supported on Windows.";
+        String script = "Add-Type -TypeDefinition @\"\n" + AUDIO_CSHARP + "\"@\nWrite-Output ([ProtonAudio]::SetVol(" + clamped + "))";
+        String out = runPowerShell(script, 6);
+        if (out != null && out.trim().matches(".*\\d+.*")) {
+            return "Volume set to " + clamped + "%.";
+        }
+        return "Volume updated.";
+    }
+
+    static String adjustVolume(int deltaPct) {
+        if (!Brain.isWin()) return "Volume control is only supported on Windows.";
+        String script = "Add-Type -TypeDefinition @\"\n" + AUDIO_CSHARP + "\"@\nWrite-Output ([ProtonAudio]::DeltaVol(" + deltaPct + "))";
+        String out = runPowerShell(script, 6);
+        if (out != null) {
+            for (String line : out.split("\\r?\\n")) {
+                if (line.trim().matches("\\d+")) return "Volume set to " + line.trim() + "%.";
+            }
+        }
+        return deltaPct > 0 ? "Volume turned up." : "Volume turned down.";
+    }
+
+    static String setMute(boolean mute) {
+        if (!Brain.isWin()) return "Mute control is only supported on Windows.";
+        String script = "Add-Type -TypeDefinition @\"\n" + AUDIO_CSHARP + "\"@\n[ProtonAudio]::SetMute(" + (mute ? "$true" : "$false") + "); 'OK'";
+        String out = runPowerShell(script, 6);
+        if (out != null && out.contains("OK")) {
+            return mute ? "Audio muted." : "Audio unmuted.";
+        }
+        try {
+            Robot r = new Robot();
+            r.keyPress(0xAD);
+            r.keyRelease(0xAD);
+        } catch (Throwable ignored) {}
+        return mute ? "Audio muted." : "Audio unmuted.";
+    }
+
+    static String lockPc() {
+        try {
+            if (Brain.isWin()) Runtime.getRuntime().exec(new String[]{"rundll32.exe", "user32.dll,LockWorkStation"});
+            else if (Brain.isMac()) Runtime.getRuntime().exec(new String[]{"pmset", "displaysleepnow"});
+            else Runtime.getRuntime().exec(new String[]{"loginctl", "lock-session"});
+            return "Locking your PC now.";
+        } catch (Throwable t) {
+            return "Couldn't lock the PC right now.";
+        }
+    }
+
+    static String sleepPc() {
+        try {
+            if (Brain.isWin()) {
+                Runtime.getRuntime().exec(new String[]{"rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"});
+                return "Putting your PC to sleep.";
+            }
+            return "Sleep command is only wired for Windows.";
+        } catch (Throwable t) {
+            return "Couldn't put the PC to sleep.";
+        }
+    }
+
+    static String emptyRecycleBin() {
+        if (!Brain.isWin()) return "Recycle Bin cleanup is only supported on Windows.";
+        runPowerShell("Clear-RecycleBin -Force -ErrorAction SilentlyContinue; 'OK'", 8);
+        return "Recycle Bin emptied.";
+    }
+
+    static String runPowerShell(String script, int timeoutSec) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder("powershell", "-NoProfile",
+                    "-ExecutionPolicy", "Bypass", "-Command", "-");
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            try (OutputStream o = p.getOutputStream()) {
+                o.write(script.getBytes(StandardCharsets.UTF_8));
+            }
+            if (!p.waitFor(timeoutSec, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return null;
+            }
+            return Brain.readStr(p.getInputStream());
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+}
+
+final class FileOrganizer {
+    private static final Set<String> IMAGES = new HashSet<>(Arrays.asList(
+            "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico"));
+    private static final Set<String> DOCUMENTS = new HashSet<>(Arrays.asList(
+            "pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "txt", "md", "csv"));
+    private static final Set<String> CODE = new HashSet<>(Arrays.asList(
+            "java", "py", "js", "ts", "html", "css", "c", "cpp", "h", "json", "xml", "sql", "bat", "ps1"));
+    private static final Set<String> ARCHIVES = new HashSet<>(Arrays.asList(
+            "zip", "rar", "7z", "tar", "gz"));
+    private static final Set<String> MEDIA = new HashSet<>(Arrays.asList(
+            "mp4", "mkv", "mov", "avi", "mp3", "wav", "flac"));
+    private static final Set<String> INSTALLERS = new HashSet<>(Arrays.asList(
+            "exe", "msi", "msix"));
+
+    static File undoFile() {
+        return new File(ProtonMemory.DIR, "organize_undo.json");
+    }
+
+    static final class OrganizeResult {
+        final String folderName;
+        final int totalMoved;
+        final Map<String, Integer> counts;
+        final boolean hasUndo;
+        final String summaryText;
+        OrganizeResult(String folderName, int totalMoved, Map<String, Integer> counts,
+                       boolean hasUndo, String summaryText) {
+            this.folderName = folderName;
+            this.totalMoved = totalMoved;
+            this.counts = counts;
+            this.hasUndo = hasUndo;
+            this.summaryText = summaryText;
+        }
+    }
+
+    static final class UndoResult {
+        final int restoredCount;
+        final String message;
+        UndoResult(int restoredCount, String message) {
+            this.restoredCount = restoredCount;
+            this.message = message;
+        }
+    }
+
+    static String categoryFor(String filename) {
+        int dot = filename == null ? -1 : filename.lastIndexOf('.');
+        String ext = (dot > 0 && dot < filename.length() - 1)
+                ? filename.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
+        if (IMAGES.contains(ext)) return "Images";
+        if (DOCUMENTS.contains(ext)) return "Documents";
+        if (CODE.contains(ext)) return "Code";
+        if (ARCHIVES.contains(ext)) return "Archives";
+        if (MEDIA.contains(ext)) return "Media";
+        if (INSTALLERS.contains(ext)) return "Installers";
+        return "Other";
+    }
+
+    private static File uniqueDest(File dir, String name) {
+        File cand = new File(dir, name);
+        if (!cand.exists()) return cand;
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        String ext  = dot > 0 ? name.substring(dot) : "";
+        for (int n = 1; n < 10000; n++) {
+            File alt = new File(dir, base + " (" + n + ")" + ext);
+            if (!alt.exists()) return alt;
+        }
+        return new File(dir, base + "_" + System.currentTimeMillis() + ext);
+    }
+
+    private static boolean isLooseOrganizableFile(File f) {
+        if (f == null || !f.isFile()) return false;
+        String nm = f.getName();
+        String low = nm.toLowerCase(Locale.ROOT);
+        if (nm.startsWith(".") || low.equals("desktop.ini") || low.equals("thumbs.db")) return false;
+        if (low.endsWith(".lnk") || low.endsWith(".url")) return false;
+        try { if (f.isHidden() || Files.isHidden(f.toPath())) return false; } catch (Throwable ignored) {}
+        return true;
+    }
+
+    static int countLooseFiles(String targetName) {
+        boolean isDownloads = targetName != null && targetName.toLowerCase(Locale.ROOT).contains("download");
+        String display = isDownloads ? "Downloads" : "Desktop";
+        File root = new File(System.getProperty("user.home"), display);
+        File[] children = root.isDirectory() ? root.listFiles() : null;
+        if (children == null) return 0;
+        int n = 0;
+        for (File f : children) if (isLooseOrganizableFile(f)) n++;
+        return n;
+    }
+
+    static synchronized OrganizeResult organize(String targetName) {
+        boolean isDownloads = targetName != null && targetName.toLowerCase(Locale.ROOT).contains("download");
+        String display = isDownloads ? "Downloads" : "Desktop";
+        File root = new File(System.getProperty("user.home"), display);
+        if (!root.isDirectory()) {
+            return new OrganizeResult(display, 0, Collections.emptyMap(), false,
+                    "I couldn't find your " + display + " folder.");
+        }
+        File[] children = root.listFiles();
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        List<String[]> manifest = new ArrayList<>();
+        if (children != null) {
+            for (File f : children) {
+                if (!isLooseOrganizableFile(f)) continue;
+                String nm = f.getName();
+
+                String cat = categoryFor(nm);
+                File sub = new File(root, cat);
+                if (!sub.isDirectory() && !sub.mkdirs()) continue;
+                File dest = uniqueDest(sub, nm);
+                try {
+                    Files.move(f.toPath(), dest.toPath());
+                    manifest.add(new String[]{f.getAbsolutePath(), dest.getAbsolutePath()});
+                    counts.put(cat, counts.getOrDefault(cat, 0) + 1);
+                } catch (Throwable ignored) {}
+            }
+        }
+        int total = manifest.size();
+        if (total > 0) {
+            saveManifest(manifest);
+        }
+        String summary = total == 0
+                ? "Your " + display + " folder is already tidy \u2014 no loose files needed organizing."
+                : "Organized " + total + " file" + (total == 1 ? "" : "s") + " on your " + display + ".";
+        return new OrganizeResult(display, total, counts, total > 0, summary);
+    }
+
+    private static void saveManifest(List<String[]> entries) {
+        try {
+            ProtonMemory.ensureDir();
+            StringBuilder sb = new StringBuilder("[\n");
+            for (int i = 0; i < entries.size(); i++) {
+                String[] e = entries.get(i);
+                sb.append("  {\"from\": ").append(Brain.js(e[0]))
+                  .append(", \"to\": ").append(Brain.js(e[1])).append('}');
+                if (i + 1 < entries.size()) sb.append(',');
+                sb.append('\n');
+            }
+            sb.append("]\n");
+            Files.write(undoFile().toPath(), sb.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {}
+    }
+
+    @SuppressWarnings("unchecked")
+    static synchronized UndoResult undoLast() {
+        File uf = undoFile();
+        if (!uf.isFile()) {
+            return new UndoResult(0, "There isn't a recent organize operation to undo.");
+        }
+        int restored = 0;
+        Set<File> touchedParents = new LinkedHashSet<>();
+        try {
+            String raw = new String(Files.readAllBytes(uf.toPath()), StandardCharsets.UTF_8);
+            Object parsed = Brain.jparse(raw);
+            if (parsed instanceof List) {
+                List<?> list = (List<?>) parsed;
+                for (int i = list.size() - 1; i >= 0; i--) {
+                    Object item = list.get(i);
+                    if (!(item instanceof Map)) continue;
+                    Map<String, Object> row = (Map<String, Object>) item;
+                    String fromStr = SkillStore.str(row.get("from"));
+                    String toStr   = SkillStore.str(row.get("to"));
+                    if (fromStr.isEmpty() || toStr.isEmpty()) continue;
+                    File fromFile = new File(fromStr);
+                    File toFile   = new File(toStr);
+                    if (!toFile.isFile()) continue;
+                    if (toFile.getParentFile() != null) touchedParents.add(toFile.getParentFile());
+                    File dest = fromFile.exists()
+                            ? uniqueDest(fromFile.getParentFile(), fromFile.getName())
+                            : fromFile;
+                    try {
+                        if (dest.getParentFile() != null) Files.createDirectories(dest.getParentFile().toPath());
+                        Files.move(toFile.toPath(), dest.toPath());
+                        restored++;
+                    } catch (Throwable ignored) {}
+                }
+            }
+            for (File dir : touchedParents) {
+                try {
+                    String[] kids = dir.list();
+                    if (dir.isDirectory() && (kids == null || kids.length == 0)) {
+                        dir.delete();
+                    }
+                } catch (Throwable ignored) {}
+            }
+            Files.deleteIfExists(uf.toPath());
+        } catch (Throwable t) {
+            return new UndoResult(restored, "Couldn't read the undo manifest cleanly.");
+        }
+        return restored > 0
+                ? new UndoResult(restored, "Restored " + restored + " file" + (restored == 1 ? "" : "s") + " back to their original locations.")
+                : new UndoResult(0, "No moved files remained to restore.");
+    }
+}
+
+final class DiagnosticsData {
+    static final int KIND_HEALTH   = 1;
+    static final int KIND_STORAGE  = 2;
+    static final int KIND_BATTERY  = 3;
+    static final int KIND_NETWORK  = 4;
+    static final int KIND_ORGANIZE = 5;
+
+    final int kind;
+    final String title;
+    final String spokenSummary;
+    final boolean sortByCpu;
+    final SystemKit.HealthSnapshot health;
+    final List<SystemKit.DriveInfo> drives;
+    final SystemKit.BatteryInfo battery;
+    final SystemKit.NetworkInfo network;
+    final FileOrganizer.OrganizeResult organize;
+
+    private DiagnosticsData(int kind, String title, String spokenSummary, boolean sortByCpu,
+                            SystemKit.HealthSnapshot health, List<SystemKit.DriveInfo> drives,
+                            SystemKit.BatteryInfo battery, SystemKit.NetworkInfo network,
+                            FileOrganizer.OrganizeResult organize) {
+        this.kind = kind;
+        this.title = title;
+        this.spokenSummary = spokenSummary;
+        this.sortByCpu = sortByCpu;
+        this.health = health;
+        this.drives = drives;
+        this.battery = battery;
+        this.network = network;
+        this.organize = organize;
+    }
+
+    static DiagnosticsData health(SystemKit.HealthSnapshot h, boolean sortByCpu, String spoken) {
+        return new DiagnosticsData(KIND_HEALTH, "S Y S T E M   H E A L T H", spoken, sortByCpu, h,
+                h == null ? Collections.emptyList() : h.drives, null, null, null);
+    }
+
+    static DiagnosticsData storage(List<SystemKit.DriveInfo> drives, String spoken) {
+        return new DiagnosticsData(KIND_STORAGE, "S T O R A G E", spoken, false, null,
+                drives == null ? Collections.emptyList() : drives, null, null, null);
+    }
+
+    static DiagnosticsData battery(SystemKit.BatteryInfo b, String spoken) {
+        return new DiagnosticsData(KIND_BATTERY, "B A T T E R Y", spoken, false, null,
+                Collections.emptyList(), b, null, null);
+    }
+
+    static DiagnosticsData network(SystemKit.NetworkInfo n, String spoken) {
+        return new DiagnosticsData(KIND_NETWORK, "N E T W O R K", spoken, false, null,
+                Collections.emptyList(), null, n, null);
+    }
+
+    static DiagnosticsData organize(FileOrganizer.OrganizeResult o) {
+        String raw = o.folderName == null ? "FILES" : o.folderName.toUpperCase(Locale.ROOT);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < raw.length(); i++) {
+            if (i > 0) sb.append(' ');
+            sb.append(raw.charAt(i));
+        }
+        return new DiagnosticsData(KIND_ORGANIZE, sb + "   O R G A N I Z E D", o.summaryText, false, null,
+                Collections.emptyList(), null, null, o);
     }
 }
 
@@ -14143,16 +20671,83 @@ final class ProtonMemory {
         return bs >= 0.6 ? best : null;
     }
 
-    /** Remembered element for this app, or null. Never creates the folder. */
+    private static final java.util.regex.Pattern GLOBAL_OR_TASKBAR_RX = java.util.regex.Pattern.compile(
+        "(?i)\\b(start button|windows start|start menu|taskbar|task view|system tray|notification area|show desktop|widgets|search bar|copilot|clock|wifi|battery|volume icon)\\b|^start$");
+
+    static boolean isDynamicOrGlobalTarget(String desc) {
+        if (desc == null) return false;
+        String d = desc.trim().toLowerCase(Locale.ROOT);
+        if (d.isEmpty()) return false;
+        return GLOBAL_OR_TASKBAR_RX.matcher(d).find() || d.contains("on the taskbar") || d.contains("in the taskbar");
+    }
+
+    static boolean isDynamicOrGlobalPoint(int sx, int sy) {
+        try {
+            UiaBridge.UiaSnapshot snap = UiaBridge.latest();
+            if (snap != null && snap.taskbarBounds != null && snap.taskbarBounds.width > 0
+                    && snap.taskbarBounds.contains(sx, sy)) return true;
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    /** Removes poisoned taskbar/global entries accidentally cached inside foreground app files. */
     @SuppressWarnings("unchecked")
-    static Map<String, Object> recall(String key, String desc) {
+    static int purgeTaskbarEntries() {
+        int removed = 0;
+        File[] fs = DIR.isDirectory() ? DIR.listFiles((d, n) -> n.endsWith(".json")) : null;
+        if (fs == null) return 0;
+        synchronized (LOCK) {
+            for (File f : fs) {
+                String fn = f.getName().toLowerCase(Locale.ROOT);
+                if (fn.equals("user.json") || fn.equals("organize_undo.json") || fn.startsWith("trigger_")) continue;
+                Map<String, Object> m = readMap(f);
+                if (m == null) continue;
+                Object eo = m.get("elements");
+                if (!(eo instanceof List)) continue;
+                List<Object> els = (List<Object>) eo;
+                int before = els.size();
+                els.removeIf(item -> {
+                    if (!(item instanceof Map)) return false;
+                    Object doObj = ((Map<?, ?>) item).get("desc");
+                    return isDynamicOrGlobalTarget(doObj == null ? "" : doObj.toString());
+                });
+                if (els.size() != before) {
+                    removed += (before - els.size());
+                    try { save(f, m); } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return removed;
+    }
+
+    /** Remembered element for this app (only if non-global and exact window bounds match), or null. */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> recall(String key, String desc, Rectangle currentWinBounds) {
+        if (isDynamicOrGlobalTarget(desc)) return null;
         File f = new File(DIR, key + ".json");
         if (!f.isFile()) return null;
         synchronized (LOCK) {
             Map<String, Object> m = readMap(f);
             if (m == null) return null;
-            return matchElem((List<Object>) m.get("elements"), desc);
+            Map<String, Object> hit = matchElem((List<Object>) m.get("elements"), desc);
+            if (hit == null) return null;
+            if (currentWinBounds != null && hit.containsKey("winX") && hit.containsKey("winY")) {
+                long sx = Math.round(n(hit.get("winX"), 0));
+                long sy = Math.round(n(hit.get("winY"), 0));
+                long sw = Math.round(n(hit.get("winW"), 0));
+                long sh = Math.round(n(hit.get("winH"), 0));
+                if (Math.abs(currentWinBounds.x - sx) > 8 || Math.abs(currentWinBounds.y - sy) > 8
+                        || Math.abs(currentWinBounds.width - sw) > 16 || Math.abs(currentWinBounds.height - sh) > 16) {
+                    return null;
+                }
+            }
+            return hit;
         }
+    }
+
+    /** Remembered element for this app, or null. Never creates the folder. */
+    static Map<String, Object> recall(String key, String desc) {
+        return recall(key, desc, null);
     }
 
     static int recallScroll(String key, String desc) {
@@ -14227,6 +20822,7 @@ final class ProtonMemory {
     @SuppressWarnings("unchecked")
     static Learned record(String key, String display, String title, String action, String desc,
                           Rectangle win, int sx, int sy, boolean recalled, int scrollNet, BufferedImage marked) {
+        if (isDynamicOrGlobalTarget(desc) || isDynamicOrGlobalPoint(sx, sy)) return null;
         synchronized (LOCK) {
             ensureDir();
             Learned L = new Learned();
@@ -14270,6 +20866,8 @@ final class ProtonMemory {
                 el.put("action", action);
                 el.put("relX", r4(rx));
                 el.put("relY", r4(ry));
+                el.put("winX", (long) win.x);
+                el.put("winY", (long) win.y);
                 el.put("winW", (long) win.width);
                 el.put("winH", (long) win.height);
                 el.put("scrollNotches", (long) scrollNet);
@@ -14295,6 +20893,8 @@ final class ProtonMemory {
                 el.put("action", action);
                 el.put("relX", r4(rx));
                 el.put("relY", r4(ry));
+                el.put("winX", (long) win.x);
+                el.put("winY", (long) win.y);
                 el.put("winW", (long) win.width);
                 el.put("winH", (long) win.height);
                 el.put("scrollNotches", (long) scrollNet);
@@ -14544,9 +21144,1883 @@ final class MemoryToast {
     }
 }
 
+final class ProactiveToast {
+    static final int W = 340, H = 72;
+    static final int HOLD_MS = 8000;
+    private static JWindow win;
+    private static ToastSurface panel;
+    private static javax.swing.Timer tick;
+    private static long shownAt;
+    private static int slideTargetY;
+    private static volatile boolean visible = false;
+    private static volatile boolean hovered = false;
+    private static boolean translucent = false;
+
+    static void show(String title, String detail, String actionLabel, int severity, Runnable onAction) {
+        if (GraphicsEnvironment.isHeadless()) return;
+        SwingUtilities.invokeLater(() -> {
+            try {
+                if (win == null) {
+                    win = new JWindow();
+                    win.setAlwaysOnTop(true);
+                    win.setFocusableWindowState(false);
+                    try { win.setAutoRequestFocus(false); } catch (Throwable ignored) {}
+                    try {
+                        translucent = GraphicsEnvironment.getLocalGraphicsEnvironment().getDefaultScreenDevice()
+                                .isWindowTranslucencySupported(GraphicsDevice.WindowTranslucency.PERPIXEL_TRANSLUCENT);
+                        if (translucent) win.setBackground(new Color(0, 0, 0, 0));
+                    } catch (Throwable ignored) { translucent = false; }
+                    panel = new ToastSurface();
+                    win.setContentPane(panel);
+                }
+                panel.set(title, detail, actionLabel, severity, onAction);
+                win.setSize(W, H);
+                GraphicsConfiguration gc = GraphicsEnvironment.getLocalGraphicsEnvironment()
+                        .getDefaultScreenDevice().getDefaultConfiguration();
+                Rectangle sb = gc.getBounds();
+                Insets in = Toolkit.getDefaultToolkit().getScreenInsets(gc);
+                int tx = sb.x + sb.width - in.right - W - 16;
+                slideTargetY = sb.y + sb.height - in.bottom - H - 16;
+                win.setLocation(tx, slideTargetY + 18);
+                try { win.setOpacity(1f); } catch (Throwable ignored) {}
+                shownAt = System.currentTimeMillis();
+                hovered = false;
+                visible = true;
+                if (!win.isVisible()) win.setVisible(true);
+                panel.repaint();
+                if (tick == null) tick = new javax.swing.Timer(20, e -> step());
+                if (!tick.isRunning()) tick.start();
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    static boolean isToastVisible() { return visible && win != null && win.isVisible(); }
+    static JWindow windowForTest() { return win; }
+    static void clickActionForTest() {
+        if (panel != null && panel.onAction != null) {
+            Runnable r = panel.onAction;
+            dismissImmediate();
+            r.run();
+        }
+    }
+
+    static void dismissImmediate() {
+        Runnable r = () -> {
+            if (tick != null) tick.stop();
+            if (win != null) win.setVisible(false);
+            visible = false;
+            hovered = false;
+        };
+        if (SwingUtilities.isEventDispatchThread()) r.run();
+        else SwingUtilities.invokeLater(r);
+    }
+
+    static void disposeToast() {
+        dismissImmediate();
+        SwingUtilities.invokeLater(() -> {
+            if (win != null) { try { win.dispose(); } catch (Throwable ignored) {} win = null; }
+        });
+    }
+
+    private static void step() {
+        if (win == null) return;
+        long now = System.currentTimeMillis();
+        long el = now - shownAt;
+        if (el < 220) {
+            float p = 1f - (float) Math.pow(1f - el / 220f, 3);
+            int y = slideTargetY + Math.round((1f - p) * 18f);
+            win.setLocation(win.getX(), y);
+        } else if (win.getY() != slideTargetY) {
+            win.setLocation(win.getX(), slideTargetY);
+        }
+        if (hovered) {
+            shownAt = now - Math.min(el, 400L);
+            if (panel != null) panel.repaint();
+            return;
+        }
+        if (el >= HOLD_MS) {
+            dismissImmediate();
+            return;
+        }
+        if (panel != null) {
+            panel.progress = Math.max(0f, 1f - (float) el / HOLD_MS);
+            panel.repaint();
+        }
+    }
+
+    @SuppressWarnings("serial")
+    private static final class ToastSurface extends JComponent {
+        String title = "", detail = "", actionLabel = "";
+        int severity = 1;
+        Runnable onAction;
+        volatile float progress = 1f;
+        boolean hoverClose = false, hoverAction = false;
+        final Rectangle closeR = new Rectangle();
+        final Rectangle actionR = new Rectangle();
+
+        ToastSurface() {
+            setOpaque(false);
+            setPreferredSize(new Dimension(W, H));
+            setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            addMouseMotionListener(new MouseMotionAdapter() {
+                @Override public void mouseMoved(MouseEvent e) {
+                    boolean hc = closeR.contains(e.getPoint());
+                    boolean ha = !actionLabel.isEmpty() && actionR.contains(e.getPoint());
+                    if (hc != hoverClose || ha != hoverAction) {
+                        hoverClose = hc; hoverAction = ha; repaint();
+                    }
+                }
+            });
+            addMouseListener(new MouseAdapter() {
+                @Override public void mouseEntered(MouseEvent e) { hovered = true; }
+                @Override public void mouseExited(MouseEvent e)  { hovered = false; hoverClose = false; hoverAction = false; repaint(); }
+                @Override public void mouseClicked(MouseEvent e) {
+                    if (!SwingUtilities.isLeftMouseButton(e)) return;
+                    if (closeR.contains(e.getPoint())) {
+                        dismissImmediate();
+                    } else if (!actionLabel.isEmpty() && actionR.contains(e.getPoint())) {
+                        Runnable act = onAction;
+                        dismissImmediate();
+                        if (act != null) act.run();
+                    }
+                }
+            });
+        }
+
+        void set(String t, String d, String act, int sev, Runnable cb) {
+            title = t == null ? "" : t;
+            detail = d == null ? "" : d;
+            actionLabel = act == null ? "" : act;
+            severity = sev;
+            onAction = cb;
+            progress = 1f;
+            hoverClose = false; hoverAction = false;
+        }
+
+        private static String fit(String t, FontMetrics fm, int maxW) {
+            if (t == null || maxW <= 8) return "";
+            if (fm.stringWidth(t) <= maxW) return t;
+            String s = t;
+            while (s.length() > 1 && fm.stringWidth(s + "\u2026") > maxW) s = s.substring(0, s.length() - 1);
+            return s + "\u2026";
+        }
+
+        @Override protected void paintComponent(Graphics g0) {
+            Graphics2D g = UiKit.aa(g0);
+            if (!translucent) { g.setColor(Theme.BG); g.fillRect(0, 0, W, H); }
+            RoundRectangle2D card = new RoundRectangle2D.Float(1f, 1f, W - 2f, H - 2f, 14f, 14f);
+            g.setColor(new Color(0x11131D));
+            g.fill(card);
+            Color sevCol = severity >= 2 ? new Color(0xEF4444) : new Color(0xF59E0B);
+            g.setColor(Theme.BORDER);
+            g.setStroke(new BasicStroke(1f));
+            g.draw(card);
+
+            // Status dot & left accent bar
+            g.setColor(sevCol);
+            g.fill(new RoundRectangle2D.Float(8f, 14f, 3f, H - 28f, 3f, 3f));
+
+            // Vector close button (20x20 top-right)
+            closeR.setBounds(W - 26, 7, 20, 20);
+            if (hoverClose) {
+                g.setColor(Theme.ELEVATED);
+                g.fill(new RoundRectangle2D.Float(closeR.x, closeR.y, closeR.width, closeR.height, 6f, 6f));
+            }
+            UiKit.paintCloseX(g, closeR.x + 10f, closeR.y + 10f, 3.6f, hoverClose ? Theme.TEXT : Theme.TEXT3, 1.4f);
+
+            int actW = 0;
+            if (!actionLabel.isEmpty()) {
+                g.setFont(Fnt.get(Font.BOLD, 10.5f));
+                actW = Math.max(58, g.getFontMetrics().stringWidth(actionLabel) + 18);
+                int ax = W - 28 - actW - 6;
+                int ay = (H - 24) / 2;
+                actionR.setBounds(ax, ay, actW, 24);
+                RoundRectangle2D pill = new RoundRectangle2D.Float(ax + 0.5f, ay + 0.5f, actW - 1f, 23f, 23f, 23f);
+                g.setColor(hoverAction ? Theme.ACCENT : Theme.alpha(Theme.ACCENT, 0.16));
+                g.fill(pill);
+                g.setColor(hoverAction ? Theme.ACCENT : Theme.alpha(Theme.ACCENT, 0.50));
+                g.setStroke(new BasicStroke(1f));
+                g.draw(pill);
+                g.setColor(hoverAction ? Color.WHITE : Theme.ACTIVE_TINT);
+                FontMetrics afm = g.getFontMetrics();
+                g.drawString(actionLabel, ax + (actW - afm.stringWidth(actionLabel)) / 2,
+                        ay + (24 + afm.getAscent() - afm.getDescent()) / 2);
+            } else {
+                actionR.setBounds(0, 0, 0, 0);
+            }
+
+            int tx = 20;
+            int maxW = W - tx - (actW > 0 ? actW + 40 : 32);
+            g.setFont(Fnt.get(Font.BOLD, 12.5f));
+            g.setColor(Theme.TEXT);
+            g.drawString(fit(title, g.getFontMetrics(), maxW), tx, 27);
+
+            g.setFont(Fnt.get(Font.PLAIN, 10.8f));
+            g.setColor(Theme.TEXT2);
+            g.drawString(fit(detail, g.getFontMetrics(), maxW), tx, 47);
+
+            // Auto-dismiss progress hairline
+            g.setColor(Theme.alpha(sevCol, 0.22));
+            g.fillRoundRect(14, H - 5, W - 28, 2, 2, 2);
+            g.setColor(Theme.alpha(sevCol, 0.85));
+            g.fillRoundRect(14, H - 5, Math.max(0, (int) ((W - 28) * progress)), 2, 2, 2);
+            g.dispose();
+        }
+    }
+}
+
 /* =============================================================== */
 /*  BRAIN -- chat + STT + TTS + actions + vision + memory          */
 /* =============================================================== */
+
+/* =============================================================== */
+/*  TURBO VISION PIPELINE (Crop + SoM + 1024px JPEG 0.68f)        */
+/* =============================================================== */
+
+final class TurboVision {
+    static final int   MAX_VISION_WIDTH = 1280;
+    static final float JPEG_QUALITY     = 0.78f;
+    private static volatile Robot sharedCaptureRobot;
+
+    static final class EncodedFrame {
+        byte[] jpegBytes = new byte[0];
+        BufferedImage scaledImage;
+        int origW, origH;
+        int scaledW, scaledH;
+        int offsetX, offsetY;
+        double scaleX = 1.0, scaleY = 1.0;
+        double sizeKb;
+        boolean croppedToWindow;
+    }
+
+    private static synchronized Robot getCaptureRobot() throws AWTException {
+        if (sharedCaptureRobot == null) sharedCaptureRobot = new Robot();
+        return sharedCaptureRobot;
+    }
+
+    static Rectangle chooseCaptureBounds(Rectangle activeWinBounds, Rectangle virtualBounds, boolean forceFullScreen) {
+        Rectangle vb = virtualBounds != null ? new Rectangle(virtualBounds) : Brain.virtualBounds();
+        if (!forceFullScreen && activeWinBounds != null
+                && activeWinBounds.width >= 300 && activeWinBounds.height >= 200) {
+            Rectangle cropped = activeWinBounds.intersection(vb);
+            if (cropped.width >= 300 && cropped.height >= 200) return cropped;
+        }
+        return vb;
+    }
+
+    static BufferedImage captureScreenRegion(Rectangle region) throws Exception {
+        Rectangle r = region != null ? region : Brain.virtualBounds();
+        boolean tw = MemoryToast.suspend();
+        boolean pw = ActionPillOverlay.suspendForCapture();
+        try {
+            return getCaptureRobot().createScreenCapture(r);
+        } finally {
+            if (pw) ActionPillOverlay.resumeForCapture();
+            if (tw) MemoryToast.resume();
+        }
+    }
+
+    static BufferedImage toRgb(BufferedImage src) {
+        if (src == null) return null;
+        if (src.getType() == BufferedImage.TYPE_INT_RGB) return src;
+        BufferedImage rgb = new BufferedImage(Math.max(1, src.getWidth()), Math.max(1, src.getHeight()), BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = rgb.createGraphics();
+        g.drawImage(src, 0, 0, null);
+        g.dispose();
+        return rgb;
+    }
+
+    static BufferedImage scaleDownMaxWidth(BufferedImage src, int maxWidth) {
+        if (src == null) return null;
+        int mw = maxWidth > 0 ? maxWidth : MAX_VISION_WIDTH;
+        if (src.getWidth() <= mw) return toRgb(src);
+        int nw = mw;
+        int nh = Math.max(1, (int) Math.round(src.getHeight() * (double) mw / Math.max(1, src.getWidth())));
+        BufferedImage dst = new BufferedImage(nw, nh, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = dst.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g.drawImage(src, 0, 0, nw, nh, null);
+        g.dispose();
+        return dst;
+    }
+
+    /** Paints crisp Set-of-Mark numbered badges ([1], [2], ...) at element corners on a downscaled frame. */
+    static void drawSoMBadges(BufferedImage target, List<UiaBridge.UiaElement> els,
+                              int offsetX, int offsetY, double scaleX, double scaleY) {
+        if (target == null || els == null || els.isEmpty()) return;
+        Graphics2D g = target.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        Font badgeFont = new Font("SansSerif", Font.BOLD, 10);
+        g.setFont(badgeFont);
+        FontMetrics fm = g.getFontMetrics();
+        int W = target.getWidth(), H = target.getHeight();
+        double sx = scaleX > 0.01 ? scaleX : 1.0;
+        double sy = scaleY > 0.01 ? scaleY : 1.0;
+
+        int limit = Math.min(125, els.size());
+        for (int i = 0; i < limit; i++) {
+            UiaBridge.UiaElement e = els.get(i);
+            if (e == null || e.bounds == null) continue;
+            int ex = (int) Math.round((e.bounds.x - offsetX) / sx);
+            int ey = (int) Math.round((e.bounds.y - offsetY) / sy);
+            int ew = Math.max(4, (int) Math.round(e.bounds.width / sx));
+            int eh = Math.max(4, (int) Math.round(e.bounds.height / sy));
+            if (ex + ew < 0 || ey + eh < 0 || ex >= W || ey >= H) continue;
+
+            // Subtle target outline so the badge unambiguously anchors the control
+            int rx = Math.max(0, ex), ry = Math.max(0, ey);
+            int rw = Math.min(W - rx - 1, ew), rh = Math.min(H - ry - 1, eh);
+            Color borderCol = e.isTaskbar ? new Color(251, 191, 36, 220) : new Color(56, 189, 248, 220);
+            if (rw >= 6 && rh >= 6) {
+                g.setColor(new Color(borderCol.getRed(), borderCol.getGreen(), borderCol.getBlue(), 120));
+                g.setStroke(new BasicStroke(1.0f));
+                g.drawRoundRect(rx, ry, rw, rh, 4, 4);
+            }
+
+            String tag = (e.tag != null && !e.tag.isEmpty()) ? e.tag : String.valueOf(e.id);
+            int tw = fm.stringWidth(tag) + 8;
+            int th = 14;
+            int bx = Math.max(1, Math.min(W - tw - 1, ex));
+            int by = Math.max(1, Math.min(H - th - 1, ey - 2));
+
+            g.setColor(new Color(8, 11, 20, 234));
+            g.fillRoundRect(bx, by, tw, th, 6, 6);
+            g.setColor(borderCol);
+            g.setStroke(new BasicStroke(1.0f));
+            g.drawRoundRect(bx, by, tw, th, 6, 6);
+            g.setColor(new Color(248, 250, 252));
+            g.drawString(tag, bx + 4, by + 11);
+        }
+        g.dispose();
+    }
+
+    /** Draws subtle 4x4 normalized grid & center crosshair onto a 480x480 zoomed crop for Nemotron precision. */
+    static void drawZoomGrid(BufferedImage crop) {
+        if (crop == null) return;
+        Graphics2D g = crop.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        int W = crop.getWidth(), H = crop.getHeight();
+        g.setColor(new Color(56, 189, 248, 55));
+        g.setStroke(new BasicStroke(1.0f));
+        for (int k = 1; k <= 3; k++) {
+            int gx = (W * k) / 4;
+            int gy = (H * k) / 4;
+            g.drawLine(gx, 0, gx, H);
+            g.drawLine(0, gy, W, gy);
+        }
+        int cx = W / 2, cy = H / 2;
+        g.setColor(new Color(251, 191, 36, 175));
+        g.drawLine(cx - 12, cy, cx + 12, cy);
+        g.drawLine(cx, cy - 12, cx, cy + 12);
+        g.dispose();
+    }
+
+    static byte[] encodeJpeg(BufferedImage img, float quality) throws IOException {
+        BufferedImage rgb = toRgb(img);
+        float q = Math.max(0.15f, Math.min(0.95f, quality));
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(65536);
+        Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpeg");
+        if (!writers.hasNext()) {
+            ImageIO.write(rgb, "jpg", baos);
+            return baos.toByteArray();
+        }
+        ImageWriter writer = writers.next();
+        try (MemoryCacheImageOutputStream mcios = new MemoryCacheImageOutputStream(baos)) {
+            writer.setOutput(mcios);
+            JPEGImageWriteParam param = new JPEGImageWriteParam(null);
+            param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+            param.setCompressionQuality(q);
+            writer.write(null, new IIOImage(rgb, null, null), param);
+            mcios.flush();
+        } finally {
+            writer.dispose();
+        }
+        return baos.toByteArray();
+    }
+
+    static EncodedFrame prepareVisionFrame(BufferedImage rawCapture, Rectangle captureRegion,
+                                           List<UiaBridge.UiaElement> somElements, int maxWidth, float quality) throws IOException {
+        EncodedFrame f = new EncodedFrame();
+        f.origW = Math.max(1, rawCapture.getWidth());
+        f.origH = Math.max(1, rawCapture.getHeight());
+        f.offsetX = captureRegion != null ? captureRegion.x : 0;
+        f.offsetY = captureRegion != null ? captureRegion.y : 0;
+
+        BufferedImage scaled = scaleDownMaxWidth(rawCapture, maxWidth > 0 ? maxWidth : MAX_VISION_WIDTH);
+        f.scaledW = Math.max(1, scaled.getWidth());
+        f.scaledH = Math.max(1, scaled.getHeight());
+        f.scaleX = (double) f.origW / f.scaledW;
+        f.scaleY = (double) f.origH / f.scaledH;
+
+        if (somElements != null && !somElements.isEmpty()) {
+            drawSoMBadges(scaled, somElements, f.offsetX, f.offsetY, f.scaleX, f.scaleY);
+        }
+        f.scaledImage = scaled;
+        f.jpegBytes = encodeJpeg(scaled, quality > 0f ? quality : JPEG_QUALITY);
+        f.sizeKb = Math.round((f.jpegBytes.length / 1024.0) * 10.0) / 10.0;
+        return f;
+    }
+
+    /** Maps normalized (0-1000) or scaled-pixel VLM coords back into logical screen coords for Robot. */
+    static int[] resolveVisionPoint(double vx, double vy, boolean normalized0To1000,
+                                    EncodedFrame frame, Rectangle logicalRegion,
+                                    double dpiScaleX, double dpiScaleY) {
+        int offX = frame != null ? frame.offsetX : (logicalRegion != null ? logicalRegion.x : 0);
+        int offY = frame != null ? frame.offsetY : (logicalRegion != null ? logicalRegion.y : 0);
+        int origW = frame != null ? Math.max(1, frame.origW) : (logicalRegion != null ? Math.max(1, logicalRegion.width) : 1);
+        int origH = frame != null ? Math.max(1, frame.origH) : (logicalRegion != null ? Math.max(1, logicalRegion.height) : 1);
+        double rawX, rawY;
+        if (normalized0To1000) {
+            double cx = Math.max(0.0, Math.min(1000.0, vx)) / 1000.0;
+            double cy = Math.max(0.0, Math.min(1000.0, vy)) / 1000.0;
+            rawX = cx * Math.max(1, origW - 1);
+            rawY = cy * Math.max(1, origH - 1);
+        } else {
+            double sx = frame != null ? frame.scaleX : 1.0;
+            double sy = frame != null ? frame.scaleY : 1.0;
+            rawX = Math.max(0.0, vx) * sx;
+            rawY = Math.max(0.0, vy) * sy;
+        }
+        // Only divide by HiDPI transform when raw capture pixels exceed logical region bounds by >15%
+        double dx = 1.0, dy = 1.0;
+        if (logicalRegion != null && logicalRegion.width > 0 && logicalRegion.height > 0) {
+            double ratioX = (double) origW / logicalRegion.width;
+            double ratioY = (double) origH / logicalRegion.height;
+            if (dpiScaleX > 1.01 && Math.abs(ratioX - dpiScaleX) < 0.15) dx = dpiScaleX;
+            if (dpiScaleY > 1.01 && Math.abs(ratioY - dpiScaleY) < 0.15) dy = dpiScaleY;
+        } else if (dpiScaleX > 1.01 && frame != null && frame.origW > 0) {
+            dx = dpiScaleX;
+            dy = dpiScaleY > 0.25 ? dpiScaleY : dpiScaleX;
+        }
+        int px = offX + (int) Math.round(rawX / dx);
+        int py = offY + (int) Math.round(rawY / dy);
+        if (logicalRegion != null && logicalRegion.width > 0 && logicalRegion.height > 0) {
+            px = Math.max(logicalRegion.x, Math.min(logicalRegion.x + logicalRegion.width - 1, px));
+            py = Math.max(logicalRegion.y, Math.min(logicalRegion.y + logicalRegion.height - 1, py));
+        }
+        return new int[]{px, py};
+    }
+
+    static int[] resolveVisionPoint(double vx, double vy, boolean normalized0To1000,
+                                    EncodedFrame frame, Rectangle logicalRegion) {
+        double dsx = 1.0, dsy = 1.0;
+        try {
+            int cx = logicalRegion != null ? logicalRegion.x + logicalRegion.width / 2 : (frame != null ? frame.offsetX : 0);
+            int cy = logicalRegion != null ? logicalRegion.y + logicalRegion.height / 2 : (frame != null ? frame.offsetY : 0);
+            for (GraphicsDevice gd : GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices()) {
+                GraphicsConfiguration gc = gd.getDefaultConfiguration();
+                if (gc.getBounds().contains(cx, cy)) {
+                    java.awt.geom.AffineTransform tx = gc.getDefaultTransform();
+                    dsx = tx.getScaleX(); dsy = tx.getScaleY();
+                    break;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return resolveVisionPoint(vx, vy, normalized0To1000, frame, logicalRegion, dsx, dsy);
+    }
+
+    /** Multi-image OpenAI/OpenRouter JSON comparing [before_frame, after_frame] directly. */
+    static String buildTwoFrameOpenAiJson(String model, String promptText, String b64Before, String b64After,
+                                          int maxTokens, double temp, boolean disableThinking) {
+        String uri1 = "data:image/jpeg;base64," + (b64Before == null ? "" : b64Before);
+        String uri2 = "data:image/jpeg;base64," + (b64After == null ? "" : b64After);
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"model\":").append(Brain.js(model == null ? "" : model))
+          .append(",\"messages\":[{\"role\":\"user\",\"content\":[")
+          .append("{\"type\":\"text\",\"text\":").append(Brain.js(promptText == null ? "" : promptText)).append("},")
+          .append("{\"type\":\"image_url\",\"image_url\":{\"url\":").append(Brain.js(uri1)).append("}},")
+          .append("{\"type\":\"image_url\",\"image_url\":{\"url\":").append(Brain.js(uri2)).append("}}]}]")
+          .append(",\"temperature\":").append(temp)
+          .append(",\"max_tokens\":").append(maxTokens);
+        if (disableThinking && Brain.isNemotronModel(model)) {
+            sb.append(",\"chat_template_kwargs\":{\"enable_thinking\":false}");
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
+    /** Multi-image Google Gemini JSON comparing [before_frame, after_frame] directly. */
+    static String buildTwoFrameGoogleJson(String promptText, String b64Before, String b64After, int maxTokens, double temp) {
+        return "{\"contents\":[{\"parts\":["
+            + "{\"text\":" + Brain.js(promptText == null ? "" : promptText) + "},"
+            + "{\"inline_data\":{\"mime_type\":\"image/jpeg\",\"data\":" + Brain.js(b64Before == null ? "" : b64Before) + "}},"
+            + "{\"inline_data\":{\"mime_type\":\"image/jpeg\",\"data\":" + Brain.js(b64After == null ? "" : b64After) + "}}]}],"
+            + "\"generationConfig\":{\"temperature\":" + temp + ",\"maxOutputTokens\":" + maxTokens + "}}";
+    }
+}
+
+/* =============================================================== */
+/*  PATIENT SMART-WAIT & SENSITIVE GUARD (v1.4.1)                  */
+/* =============================================================== */
+
+final class AppWaiter {
+    enum Phase { WAITING_TRANSITION, STILL_LOADING, SETTLED }
+
+    static final class WaitResult {
+        Phase phase = Phase.WAITING_TRANSITION;
+        boolean transitionDetected;
+        boolean settled;
+        long waitedMs;
+        int calmChecks;
+        double lastDiffPct;
+        String finalTitle = "";
+    }
+
+    private static final java.util.regex.Pattern HEAVY_APP_RX = java.util.regex.Pattern.compile(
+        "(?i)\\b(chrome|brave|edge|msedge|firefox|code|vscode|visual studio|electron|figma|slack|discord|notion|spotify|powerpoint|excel|winword|word|android studio|intellij|pycharm)\\b");
+
+    static boolean isHeavyApp(String name) {
+        return name != null && HEAVY_APP_RX.matcher(name).find();
+    }
+
+    /** Normalized percentage difference (0.0 - 100.0) across a 64x36 screen hash (ignores micro-shimmer <=18 luma). */
+    static double hashDiffPercent(int[] a, int[] b) {
+        if (a == null || b == null || a.length == 0 || a.length != b.length) return 100.0;
+        int diff = Brain.thumbDiff(a, b, 18);
+        return (diff * 100.0) / a.length;
+    }
+
+    static WaitResult waitForReady(Brain brain, String label, long maxWaitMs, String initialTitle) throws Brain.CompanionAbort {
+        WaitResult res = new WaitResult();
+        if (brain == null) return res;
+        long capMs = Math.max(500L, Math.min(15000L, maxWaitMs));
+        long t0 = System.currentTimeMillis();
+        String prevTitle = initialTitle == null ? "" : initialTitle.trim();
+        res.finalTitle = prevTitle;
+        int[] initialHash = null;
+        int[] prevHash = null;
+        try {
+            initialHash = brain.snapThumb(64, 36);
+            prevHash = initialHash;
+        } catch (Throwable ignored) {}
+
+        String waitNote = "Waiting for " + (label == null || label.trim().isEmpty() ? "window" : label.trim()) + " to finish loading...";
+        try {
+            Brain.CompanionHooks h = brain.companion;
+            if (h != null) h.onStep(0, 1, "gui", waitNote);
+        } catch (Throwable ignored) {}
+
+        int consecutiveCalm = 0;
+        long minObserveMs = 500L;
+        if (Brain.isWin() && !UiaBridge.isReadyFast()) UiaBridge.warmUpAsync();
+        while (System.currentTimeMillis() - t0 < capMs) {
+            HumanCursor.checkUserYield(brain);
+            try { Thread.sleep(250); } catch (InterruptedException ie) { throw new Brain.CompanionAbort(); }
+            HumanCursor.checkUserYield(brain);
+
+            String curTitle = prevTitle;
+            if (UiaBridge.isReadyFast()) {
+                try {
+                    UiaBridge.UiaSnapshot s = UiaBridge.scanActiveWindow();
+                    if (s != null && s.title != null && !s.title.isEmpty()) curTitle = s.title;
+                } catch (Throwable ignored) {}
+            }
+            if (!curTitle.equals(prevTitle) && !curTitle.isEmpty()) {
+                res.transitionDetected = true;
+                res.finalTitle = curTitle;
+            }
+
+            int[] curHash = prevHash;
+            try { curHash = brain.snapThumb(64, 36); } catch (Throwable ignored) {}
+            double diffFromInitial = hashDiffPercent(initialHash, curHash);
+            double diffStep = hashDiffPercent(prevHash, curHash);
+            res.lastDiffPct = diffStep;
+            if (diffFromInitial > 2.5) res.transitionDetected = true;
+            prevHash = curHash;
+
+            long elapsed = System.currentTimeMillis() - t0;
+            if (diffStep < 0.8 && (res.transitionDetected || elapsed >= 750L)) {
+                consecutiveCalm++;
+                res.phase = consecutiveCalm >= 3 ? Phase.SETTLED : Phase.STILL_LOADING;
+            } else {
+                consecutiveCalm = 0;
+                res.phase = res.transitionDetected ? Phase.STILL_LOADING : Phase.WAITING_TRANSITION;
+            }
+
+            res.calmChecks = consecutiveCalm;
+            if (consecutiveCalm >= 3 && elapsed >= minObserveMs) {
+                res.settled = true;
+                res.phase = Phase.SETTLED;
+                break;
+            }
+        }
+        res.waitedMs = Math.max(1L, System.currentTimeMillis() - t0);
+        return res;
+    }
+
+    static WaitResult waitForAppLaunch(Brain brain, String appName) throws Brain.CompanionAbort {
+        long cap = isHeavyApp(appName) ? 12000L : 5000L;
+        String curTitle = "";
+        try {
+            UiaBridge.UiaSnapshot s = UiaBridge.latest();
+            if (s != null && s.title != null) curTitle = s.title;
+        } catch (Throwable ignored) {}
+        return waitForReady(brain, appName, cap, curTitle);
+    }
+
+    static WaitResult waitAfterClick(Brain brain, String label, String prevTitle) throws Brain.CompanionAbort {
+        return waitForReady(brain, label, 5000L, prevTitle);
+    }
+}
+
+final class SensitiveGuard {
+    private static final java.util.regex.Pattern SENSITIVE_RX = java.util.regex.Pattern.compile(
+        "(?i)\\b(password|passcode|otp|one[-\\s]?time code|2fa|two[-\\s]?factor|verification code|sign in|log in|login|captcha|verify you are human|credit card|debit card|cvv|card number|bank account|banking|pay now|checkout|place order|confirm purchase|submit payment|delete forever|permanently delete|empty recycle bin|format drive)\\b");
+
+    static String detectSensitiveReason(String text) {
+        if (text == null || text.trim().isEmpty()) return null;
+        java.util.regex.Matcher m = SENSITIVE_RX.matcher(text);
+        if (!m.find()) return null;
+        return "Paused \u2014 confirm sensitive step (" + m.group(1).trim() + ")";
+    }
+
+    static void pauseIfSensitive(Brain brain, String contextText) throws Brain.CompanionAbort {
+        if (brain == null) return;
+        String reason = detectSensitiveReason(contextText);
+        if (reason == null) return;
+        HumanCursor.pauseForUserYield(brain, reason);
+    }
+}
+
+/* =============================================================== */
+/*  HYBRID SCREEN AGENT (UIA-First, Vision-Fallback, Batching)    */
+/* =============================================================== */
+
+final class ScreenAgent {
+    static final int MAX_TURNS = 8;
+
+    private static final java.util.regex.Pattern VISUAL_INTENT_RX = java.util.regex.Pattern.compile(
+        "(?i)\\b(what color|colour|describe this image|read this screenshot|look at this picture|look at the screen|what('?s| is) on (my |the )?screen|(red|blue|green|yellow|purple|orange) icon|which icon|show me screenshot)\\b");
+    private static final java.util.regex.Pattern FULLSCREEN_RX = java.util.regex.Pattern.compile(
+        "(?i)\\b(taskbar|start button|windows start|start menu|system tray|notification|desktop|wallpaper|switch window|another window|alt\\+tab|second monitor|widgets|task view)\\b|^start$");
+
+    private static final java.util.regex.Pattern SIMPLE_NAV_GOAL_RX = java.util.regex.Pattern.compile(
+        "(?i)^\\s*(?:click|open|select|tap|press|follow|watch|play|go to)\\b.*");
+
+    static final class TurnSummary {
+        final int turn;
+        final String summary;
+        final String lastClickDesc;
+        final String prevWindowTitle;
+        String currWindowTitle;
+        final boolean clickTurn;
+        TurnSummary(int turn, String summary) {
+            this(turn, summary, "", "", "", false);
+        }
+        TurnSummary(int turn, String summary, String lastClickDesc,
+                    String prevWindowTitle, String currWindowTitle, boolean clickTurn) {
+            this.turn = turn;
+            this.summary = summary == null ? "" : summary;
+            this.lastClickDesc = lastClickDesc == null ? "" : lastClickDesc;
+            this.prevWindowTitle = prevWindowTitle == null ? "" : prevWindowTitle;
+            this.currWindowTitle = currWindowTitle == null ? "" : currWindowTitle;
+            this.clickTurn = clickTurn;
+        }
+        boolean navDetected() {
+            return !currWindowTitle.isEmpty() && !currWindowTitle.equals(prevWindowTitle);
+        }
+    }
+
+    static final class ExecTrack {
+        String lastClickLabel = "";
+        int lastClickX = Integer.MIN_VALUE;
+        int lastClickY = Integer.MIN_VALUE;
+        boolean hadClick = false;
+        boolean hadNonClickStep = false;
+        String formatClickDesc() {
+            if (!hadClick) return "";
+            String lbl = lastClickLabel == null || lastClickLabel.isEmpty() ? "target" : lastClickLabel;
+            if (lastClickX != Integer.MIN_VALUE && lastClickY != Integer.MIN_VALUE) {
+                return "clicked \"" + lbl + "\" at (" + lastClickX + ", " + lastClickY + ")";
+            }
+            return "clicked \"" + lbl + "\"";
+        }
+    }
+
+    static boolean isExplicitVisualIntent(String goal) {
+        return goal != null && VISUAL_INTENT_RX.matcher(goal).find();
+    }
+
+    static boolean needsFullScreen(String goal) {
+        return goal != null && FULLSCREEN_RX.matcher(goal).find();
+    }
+
+    static String normalizeActionName(String raw) {
+        if (raw == null) return "";
+        String a = raw.toLowerCase(Locale.ROOT).trim().replace("-", "").replace("_", "");
+        switch (a) {
+            case "clickid": return "click_id";
+            case "doubleclick": return "double_click";
+            case "rightclick": return "right_click";
+            default: return a;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    static List<Map<String, Object>> parseBatchSteps(String rawResponse) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (rawResponse == null || rawResponse.trim().isEmpty()) return out;
+        String j = Brain.extractJson(rawResponse);
+        if (j == null) return out;
+        Object parsed;
+        try { parsed = Brain.jparse(j); } catch (Exception e) { return out; }
+        if (!(parsed instanceof Map)) return out;
+        Map<?, ?> root = (Map<?, ?>) parsed;
+        Object listObj = root.get("steps");
+        if (!(listObj instanceof List)) listObj = root.get("actions");
+        if (listObj instanceof List) {
+            for (Object item : (List<?>) listObj) {
+                if (item instanceof Map) out.add((Map<String, Object>) item);
+            }
+        }
+        if (out.isEmpty() && root.get("action") != null) {
+            out.add((Map<String, Object>) root);
+        }
+        Object doneObj = root.get("done");
+        boolean topDone = Boolean.TRUE.equals(doneObj)
+                || (doneObj != null && "true".equalsIgnoreCase(doneObj.toString().trim()));
+        if (topDone) {
+            boolean alreadyDone = !out.isEmpty() && "done".equals(normalizeActionName(Brain.sv(out.get(out.size() - 1).get("action"))));
+            if (!alreadyDone) {
+                Map<String, Object> doneStep = new LinkedHashMap<>();
+                doneStep.put("action", "done");
+                String summary = Brain.sv(root.get("summary"));
+                if (summary.isEmpty()) summary = Brain.sv(root.get("say"));
+                doneStep.put("say", summary.isEmpty() ? "Goal completed." : summary);
+                out.add(doneStep);
+            }
+        }
+        return out;
+    }
+
+    static String summarizeBatch(List<String> stepNotes) {
+        if (stepNotes == null || stepNotes.isEmpty()) return "no actions";
+        String joined = String.join(", ", stepNotes);
+        return joined.length() > 180 ? joined.substring(0, 177) + "..." : joined;
+    }
+
+    static boolean isSimpleNavigationGoal(String goal) {
+        if (goal == null || goal.trim().isEmpty()) return false;
+        String low = goal.toLowerCase(Locale.ROOT);
+        if (low.contains(" and then ") || low.contains(" and type ") || low.contains(" and search ")) return false;
+        return SIMPLE_NAV_GOAL_RX.matcher(goal).matches();
+    }
+
+    static String buildHistoryBlock(List<TurnSummary> history) {
+        return buildHistoryBlock("", history);
+    }
+
+    static String buildHistoryBlock(String goal, List<TurnSummary> history) {
+        if (history == null || history.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        int lastIdx = history.size() - 1;
+        for (int i = 0; i < lastIdx; i++) {
+            TurnSummary h = history.get(i);
+            sb.append("[Step ").append(h.turn).append(" done: ").append(h.summary).append("]\n");
+        }
+        TurnSummary last = history.get(lastIdx);
+        boolean hasLastTurnMeta = !last.lastClickDesc.isEmpty() || !last.prevWindowTitle.isEmpty() || !last.currWindowTitle.isEmpty();
+        if (hasLastTurnMeta) {
+            sb.append("LAST TURN SUMMARY (Turn ").append(last.turn).append("):\n");
+            sb.append("- Last turn: ").append(!last.lastClickDesc.isEmpty() ? last.lastClickDesc : last.summary).append('\n');
+            sb.append("- Window title BEFORE: \"").append(last.prevWindowTitle).append("\"\n");
+            sb.append("- Window title AFTER:  \"").append(last.currWindowTitle).append("\"");
+            if (last.navDetected()) sb.append(" [NAVIGATION DETECTED]");
+            sb.append('\n');
+            if (last.turn == 1 && last.clickTurn && last.navDetected() && isSimpleNavigationGoal(goal)) {
+                sb.append("FAST EXIT CHECK: Turn 1's click changed the window title. Verify if the goal is now complete; return done=true unless the wrong page opened.\n");
+            }
+        } else {
+            sb.append("[Step ").append(last.turn).append(" done: ").append(last.summary).append("]\n");
+        }
+        return sb.toString();
+    }
+
+    static String buildUiaPrompt(String goal, UiaBridge.UiaSnapshot snap, List<TurnSummary> history) {
+        StringBuilder p = new StringBuilder();
+        p.append("You operate a Windows PC accurately and FAST using UI element IDs and keyboard hotkeys.\n");
+        p.append("GOAL: ").append(goal).append('\n');
+        if (snap != null) {
+            p.append("ACTIVE WINDOW: ").append(snap.proc).append(" — ").append(snap.title).append('\n');
+        }
+        String hist = buildHistoryBlock(goal, history);
+        if (!hist.isEmpty()) p.append("PRIOR TURNS:\n").append(hist);
+        String elText = snap != null ? snap.toCompactText(115) : "";
+        p.append("UI ELEMENTS ([id] or [T1] Taskbar ControlType \"Name\" (cx,cy)):\n").append(elText).append('\n');
+        p.append(batchSchemaInstructions(true));
+        return p.toString();
+    }
+
+    static String buildVisionUserPrompt(String goal, String procTitle, List<TurnSummary> history, String somLegend) {
+        StringBuilder p = new StringBuilder();
+        p.append("You operate a Windows PC accurately and FAST using the attached latest screenshot.\n");
+        p.append("GOAL: ").append(goal).append('\n');
+        if (procTitle != null && !procTitle.isEmpty()) p.append("ACTIVE WINDOW: ").append(procTitle).append('\n');
+        String hist = buildHistoryBlock(goal, history);
+        if (!hist.isEmpty()) p.append("PRIOR TURNS (older screenshots omitted):\n").append(hist);
+        if (somLegend != null && !somLegend.isEmpty()) {
+            p.append("SET-OF-MARK BADGES ([id] tags drawn on the image):\n").append(somLegend).append('\n');
+        }
+        p.append(batchSchemaInstructions(false));
+        return p.toString();
+    }
+
+    private static String batchSchemaInstructions(boolean uiaOnly) {
+        return "RULES (Cowork Deliberate Mode):\n"
+            + "0. COMPLETION CHECK FIRST: Before choosing any action, check \"Window title AFTER\" and the current UIA elements. If your previous click already achieved the goal (for example: the window title changed from search results to the target video/article/page, a media player is now open, or the requested menu/dialog is visible), IMMEDIATELY return {\"done\": true, \"actions\": [], \"summary\": \"...\"}. NEVER click sidebar recommendations, \"Up Next\" links, or secondary links that merely share keywords with the goal.\n"
+            + "1. TOOL-FIRST & HOTKEYS: Prefer direct keyboard shortcuts (CTRL+L, CTRL+T, CTRL+F, CTRL+S, TAB, ENTER, ESC) over hunting tiny UI buttons when reliable.\n"
+            + "2. CONSERVATIVE BATCHING ONLY: Only batch deterministic SAME-SCREEN micro-sequences like [click_id(searchBox), type(\"query\"), hotkey(\"ENTER\")]. ANY click that opens a menu, dialog, tab, dropdown, or new app MUST end the turn so PROTON observes the new screen before acting again.\n"
+            + "3. EXPLICIT WAIT WHEN LOADING: If you see a spinner, progress bar, or splash screen, emit {\"action\":\"wait\",\"ms\":2000,\"reason\":\"Waiting for page to load\"} (up to 5000ms) instead of guessing a click.\n"
+            + "4. Reply with ONLY valid JSON (either {\"done\":true,\"actions\":[],\"summary\":\"...\"} when complete, or action steps):\n"
+            + "{\"steps\":[{\"action\":\"click_id|click|double_click|right_click|type|hotkey|press|scroll|wait|done|fail\","
+            + "\"id\":\"\",\"target\":\"\",\"box_2d\":[0,0,0,0],\"text\":\"\",\"keys\":\"\",\"amount\":0,\"ms\":0,\"reason\":\"\",\"why\":\"\",\"say\":\"\"}],\"say\":\"\"}\n"
+            + (uiaOnly
+                ? "- click_id: set \"id\" to an exact listed tag (e.g. \"4\" or \"T1\"). Only use listed tags.\n"
+                : "- click_id: set \"id\" matching a [N] or [TN] badge on the screenshot; OR click with \"box_2d\":[ymin,xmin,ymax,xmax] normalized 0-1000 ([0,0]=top-left, [1000,1000]=bottom-right of this image) and \"target\". Never emit raw screen pixels.\n")
+            + "- type: set \"text\".   hotkey: e.g. \"CTRL+L\", \"ENTER\", \"ALT+F4\".   wait: \"ms\" (<=5000) + \"reason\".\n"
+            + "- scroll: \"amount\" >0 down / <0 up.   done: set \"say\" (1 short sentence).   fail: set \"why\".\n"
+            + "- Never repeat the exact same failed action without changing strategy.";
+    }
+
+    /** Sliding-window Google JSON: contains ONLY 1 image (current turn) plus text history of prior turns. */
+    static String buildSlidingWindowGoogleJson(String promptText, String jpegBase64, int maxTokens, double temp) {
+        return "{\"contents\":[{\"parts\":["
+            + "{\"text\":" + Brain.js(promptText == null ? "" : promptText) + "},"
+            + "{\"inline_data\":{\"mime_type\":\"image/jpeg\",\"data\":" + Brain.js(jpegBase64 == null ? "" : jpegBase64) + "}}]}],"
+            + "\"generationConfig\":{\"temperature\":" + temp + ",\"maxOutputTokens\":" + maxTokens + "}}";
+    }
+
+    /** Sliding-window OpenAI/OpenRouter/Local JSON: contains ONLY 1 image_url (current turn). */
+    static String buildSlidingWindowOpenAiJson(String model, String promptText, String jpegBase64, int maxTokens, double temp) {
+        return buildSlidingWindowOpenAiJson(model, promptText, jpegBase64, maxTokens, temp, true);
+    }
+
+    static String buildSlidingWindowOpenAiJson(String model, String promptText, String jpegBase64,
+                                               int maxTokens, double temp, boolean fastGrounding) {
+        String uri = "data:image/jpeg;base64," + (jpegBase64 == null ? "" : jpegBase64);
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"model\":").append(Brain.js(model == null ? "" : model))
+          .append(",\"messages\":[{\"role\":\"user\",\"content\":[")
+          .append("{\"type\":\"text\",\"text\":").append(Brain.js(promptText == null ? "" : promptText)).append("},")
+          .append("{\"type\":\"image_url\",\"image_url\":{\"url\":").append(Brain.js(uri)).append("}}]}]")
+          .append(",\"temperature\":").append(temp)
+          .append(",\"max_tokens\":").append(maxTokens);
+        if (fastGrounding && Brain.isNemotronModel(model)) {
+            sb.append(",\"chat_template_kwargs\":{\"enable_thinking\":false}");
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
+    private static String callVisionSlidingWindow(Brain brain, TurboVision.EncodedFrame frame, String promptText) throws Exception {
+        String b64 = Base64.getEncoder().encodeToString(frame.jpegBytes);
+        List<Brain.Target> cands = brain.visionCandidates();
+        if (LocalAiKit.isLocalOnly() || (LocalAiKit.isHybrid() && cands.isEmpty())) {
+            brain.lastCallUsedLocal = true;
+            brain.markLocalBadge(!LocalAiKit.isLocalOnly());
+            return LocalAiKit.chatWithImages(promptText, Collections.singletonList("image/jpeg"),
+                Collections.singletonList(b64), 350, 0.15, brain::isTaskAborted);
+        }
+        if (cands.isEmpty()) throw new Exception("no vision model available");
+        Exception last = null;
+        for (Brain.Target vm : cands) {
+            brain.abortCheck();
+            try {
+                String out;
+                if (vm.google) {
+                    String json = buildSlidingWindowGoogleJson(promptText, b64, 350, 0.15);
+                    String body = brain.googlePostRaw(vm.model, "generateContent", json, 90000);
+                    out = brain.extractGeminiText(body).trim();
+                } else {
+                    String json = buildSlidingWindowOpenAiJson(vm.model, promptText, b64, 350, 0.15, true);
+                    String body = brain.orPostJsonWithThinkingFallback("/chat/completions", json, 90000);
+                    Object content = Brain.dig(Brain.jparse(body), "choices", 0, "message", "content");
+                    out = content == null ? "" : Brain.cleanComplex(content.toString());
+                }
+                if (out != null && !out.trim().isEmpty()) {
+                    brain.lastCallUsedLocal = false;
+                    brain.markLocalBadge(false);
+                    return out;
+                }
+            } catch (Exception ex) {
+                last = ex;
+            }
+        }
+        if (!brain.isTaskAborted() && LocalAiKit.isHybrid() && brain.isHybridFallbackError(last) && LocalAiKit.hasUsableServer()) {
+            brain.lastCallUsedLocal = true;
+            brain.markLocalBadge(true);
+            return LocalAiKit.chatWithImages(promptText, Collections.singletonList("image/jpeg"),
+                Collections.singletonList(b64), 350, 0.15, brain::isTaskAborted);
+        }
+        throw last != null ? last : new Exception("vision screen-agent call failed");
+    }
+
+    /** 2-frame before/after temporal verification via VLM (no slow video encoding). */
+    static String verifyStateChangeViaTwoFrames(Brain brain, TurboVision.EncodedFrame beforeFrame,
+                                                TurboVision.EncodedFrame afterFrame, String question) throws Exception {
+        if (brain == null || beforeFrame == null || afterFrame == null) return "unknown";
+        String b1 = Base64.getEncoder().encodeToString(beforeFrame.jpegBytes);
+        String b2 = Base64.getEncoder().encodeToString(afterFrame.jpegBytes);
+        String prompt = "Compare Image 1 (BEFORE) and Image 2 (AFTER). Question: " + question
+            + "\nReply ONLY JSON: {\"changed\":true|false,\"summary\":\"<1 short sentence>\"}.";
+        List<Brain.Target> cands = brain.visionCandidates();
+        if (LocalAiKit.isLocalOnly() || (LocalAiKit.isHybrid() && cands.isEmpty())) {
+            return LocalAiKit.chatWithImages(prompt, Arrays.asList("image/jpeg", "image/jpeg"),
+                Arrays.asList(b1, b2), 220, 0.1, brain::isTaskAborted);
+        }
+        for (Brain.Target vm : cands) {
+            brain.abortCheck();
+            try {
+                if (vm.google) {
+                    String json = TurboVision.buildTwoFrameGoogleJson(prompt, b1, b2, 220, 0.1);
+                    String body = brain.googlePostRaw(vm.model, "generateContent", json, 60000);
+                    return brain.extractGeminiText(body).trim();
+                } else {
+                    String json = TurboVision.buildTwoFrameOpenAiJson(vm.model, prompt, b1, b2, 220, 0.1, true);
+                    String body = brain.orPostJsonWithThinkingFallback("/chat/completions", json, 60000);
+                    Object content = Brain.dig(Brain.jparse(body), "choices", 0, "message", "content");
+                    if (content != null) return Brain.cleanComplex(content.toString());
+                }
+            } catch (Throwable ignored) {}
+        }
+        return "";
+    }
+
+    private static String conciseBatchProgress(List<Map<String, Object>> steps) {
+        if (steps == null || steps.isEmpty()) return "Acting...";
+        List<String> parts = new ArrayList<>();
+        for (int i = 0; i < Math.min(3, steps.size()); i++) {
+            Map<String, Object> s = steps.get(i);
+            String act = normalizeActionName(Brain.sv(s.get("action")));
+            String tgt = Brain.sv(s.get("target"));
+            String txt = s.get("text") == null ? "" : s.get("text").toString();
+            String keys = Brain.sv(s.get("keys"));
+            String idStr = Brain.sv(s.get("id"));
+            if ("click_id".equals(act) || "click".equals(act)) {
+                UiaBridge.UiaElement el = !idStr.isEmpty() ? UiaBridge.resolveByTagOrId(idStr) : null;
+                String nm = el != null && !el.name.isEmpty() ? el.name : (!tgt.isEmpty() ? tgt : idStr);
+                if (nm.length() > 20) nm = nm.substring(0, 18) + "..";
+                String tagNote = !idStr.isEmpty() && !"-1".equals(idStr) ? (" [" + idStr + "]") : "";
+                parts.add((parts.isEmpty() ? "Clicking" : "clicking") + " \"" + nm + "\"" + tagNote);
+            } else if ("type".equals(act)) {
+                parts.add((parts.isEmpty() ? "Typing" : "typing") + (txt.length() > 16 ? " text" : " \"" + txt + "\""));
+            } else if ("hotkey".equals(act) || "press".equals(act)) {
+                parts.add((parts.isEmpty() ? "Pressing " : "pressing ") + (keys.isEmpty() ? tgt : keys));
+            } else if ("scroll".equals(act)) {
+                parts.add("scrolling");
+            } else if ("wait".equals(act)) {
+                String r = Brain.sv(s.get("reason"));
+                parts.add(r.isEmpty() ? "waiting" : r);
+            } else if ("done".equals(act)) {
+                parts.add("Done");
+            }
+        }
+        return parts.isEmpty() ? "Executing actions..." : String.join(" -> ", parts) + (steps.size() > 3 ? "..." : "");
+    }
+
+    static String run(Brain brain, String goal) throws Exception {
+        if (goal == null || goal.trim().isEmpty()) return "failed: no goal";
+        brain.log("screen-agent goal: " + goal);
+        SensitiveGuard.pauseIfSensitive(brain, goal);
+        Robot robot = new Robot();
+        HumanCursor.lastProtonPos = null;
+        List<TurnSummary> history = new ArrayList<>();
+        boolean forceFullScreen = needsFullScreen(goal);
+        boolean visualCue = isExplicitVisualIntent(goal);
+        int consecutiveNoChange = 0;
+        int consecutiveClickOnlyTurns = 0;
+        boolean everNavigatedAfterClick = false;
+        String lastActionHeadline = "Done.";
+
+        try {
+        try {
+            if (brain.sLastApp != null && !brain.sLastApp.isEmpty()) brain.focusIfOpen(brain.sLastApp);
+        } catch (Throwable ignored) {}
+        brain.sleepAbortable(180);
+
+        for (int turn = 1; turn <= MAX_TURNS; turn++) {
+            HumanCursor.checkUserYield(brain);
+            long tTurn0 = System.nanoTime();
+
+            try {
+                Brain.CompanionHooks h = brain.companion;
+                if (h != null) h.onStep(turn - 1, MAX_TURNS, "gui", "Observing screen...");
+            } catch (Throwable ignored) {}
+
+            // Step 1: Fast UIA scan via persistent UiaBridge daemon
+            long tScan0 = System.nanoTime();
+            UiaBridge.UiaSnapshot snap = UiaBridge.scanActiveWindow();
+            long scanMs = Math.max(1L, (System.nanoTime() - tScan0) / 1_000_000L);
+
+            if (snap != null && snap.title != null && snap.title.toLowerCase(Locale.ROOT).contains("proton ai")) {
+                try {
+                    if (brain.sLastApp != null && !brain.sLastApp.isEmpty()) {
+                        brain.focusIfOpen(brain.sLastApp);
+                        AppWaiter.waitAfterClick(brain, brain.sLastApp, snap.title);
+                        snap = UiaBridge.scanActiveWindow();
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            String prevWindowTitle = snap != null && snap.title != null ? snap.title : "";
+            if (!history.isEmpty() && !prevWindowTitle.isEmpty()) {
+                TurnSummary prevTurn = history.get(history.size() - 1);
+                if (prevTurn.currWindowTitle.isEmpty() || !prevTurn.currWindowTitle.equals(prevWindowTitle)) {
+                    prevTurn.currWindowTitle = prevWindowTitle;
+                    if (prevTurn.clickTurn && prevTurn.navDetected()) everNavigatedAfterClick = true;
+                }
+            }
+
+            int uiaCount = snap == null ? 0 : snap.elements.size();
+            boolean useVision = visualCue || uiaCount < 5 || consecutiveNoChange >= 1;
+
+            String rawResp = null;
+            long capMs = 0L;
+            long llmMs = 0L;
+            TurboVision.EncodedFrame vFrame = null;
+            Rectangle captureRegion = null;
+
+            if (!useVision) {
+                // Tier 2: Fast UIA Text Loop (0 image upload, 0 vision tokens)
+                String uiaPrompt = buildUiaPrompt(goal, snap, history);
+                String msgsJson = "{\"role\":\"user\",\"content\":" + Brain.js(uiaPrompt) + "}";
+                long tLlm0 = System.nanoTime();
+                try {
+                    rawResp = brain.completeTargets(brain.fastTargets(), "screen-agent-uia", msgsJson, 350, 0.15);
+                } catch (Brain.CompanionAbort ca) { throw ca; }
+                catch (Throwable t) {
+                    brain.log("screen-agent UIA LLM fallback -> vision: " + Brain.shortStr(String.valueOf(t.getMessage())));
+                    useVision = true;
+                }
+                llmMs = Math.max(1L, (System.nanoTime() - tLlm0) / 1_000_000L);
+            }
+
+            if (useVision) {
+                // Tier 3: Deliberate 1280px Crisp Capture + SoM + Sliding Window
+                long tCap0 = System.nanoTime();
+                Rectangle vb = Brain.virtualBounds();
+                Rectangle winRect = snap != null ? snap.winBounds : null;
+                captureRegion = TurboVision.chooseCaptureBounds(winRect, vb, forceFullScreen);
+                BufferedImage rawCap = TurboVision.captureScreenRegion(captureRegion);
+                List<UiaBridge.UiaElement> somEls = (snap != null && !snap.elements.isEmpty()) ? snap.elements : null;
+                vFrame = TurboVision.prepareVisionFrame(rawCap, captureRegion, somEls,
+                    TurboVision.MAX_VISION_WIDTH, TurboVision.JPEG_QUALITY);
+                capMs = Math.max(1L, (System.nanoTime() - tCap0) / 1_000_000L);
+
+                String winTitle = snap != null ? (snap.proc + " — " + snap.title) : "";
+                String somLegend = snap != null ? snap.toCompactText(55) : "";
+                String vPrompt = buildVisionUserPrompt(goal, winTitle, history, somLegend);
+                long tLlm0 = System.nanoTime();
+                rawResp = callVisionSlidingWindow(brain, vFrame, vPrompt);
+                llmMs = Math.max(1L, (System.nanoTime() - tLlm0) / 1_000_000L);
+            }
+
+            List<Map<String, Object>> steps = parseBatchSteps(rawResp);
+            if (steps.isEmpty()) {
+                consecutiveNoChange++;
+                history.add(new TurnSummary(turn, "empty/invalid model decision", "", prevWindowTitle, prevWindowTitle, false));
+                long totalMs = Math.max(1L, (System.nanoTime() - tTurn0) / 1_000_000L);
+                logTurnTelemetry(brain, turn, useVision, vFrame, scanMs, capMs, llmMs, 0, 0L, totalMs);
+                continue;
+            }
+
+            // Snapshot luma before executing batch so we detect state change accurately
+            int[] beforeThumb = null;
+            try { beforeThumb = brain.snapThumb(64, 36); } catch (Throwable ignored) {}
+
+            try {
+                Brain.CompanionHooks h = brain.companion;
+                if (h != null) h.onStep(turn - 1, MAX_TURNS, "gui", conciseBatchProgress(steps));
+            } catch (Throwable ignored) {}
+
+            long tExec0 = System.nanoTime();
+            int executedCount = 0;
+            List<String> stepNotes = new ArrayList<>();
+            String terminalResult = null;
+            boolean needsScreenSettleWait = false;
+            ExecTrack track = new ExecTrack();
+
+            for (int si = 0; si < steps.size(); si++) {
+                Map<String, Object> st = steps.get(si);
+                HumanCursor.checkUserYield(brain);
+                String act = normalizeActionName(Brain.sv(st.get("action")));
+                String tgtDesc = Brain.sv(st.get("target"));
+                String txtDesc = st.get("text") == null ? "" : st.get("text").toString();
+                SensitiveGuard.pauseIfSensitive(brain, tgtDesc + " " + txtDesc);
+
+                if ("done".equals(act)) {
+                    String say = Brain.sv(st.get("say"));
+                    if (say.isEmpty()) say = Brain.sv(st.get("summary"));
+                    String doneMsg = say.isEmpty() ? "All done." : say;
+                    brain.log("done -> " + doneMsg);
+                    terminalResult = "done: " + doneMsg;
+                    break;
+                }
+                if ("fail".equals(act)) {
+                    String why = Brain.sv(st.get("why"));
+                    String failMsg = why.isEmpty() ? "Could not complete that action." : why;
+                    brain.log("fail -> " + failMsg);
+                    terminalResult = "failed: " + failMsg;
+                    break;
+                }
+                executedCount++;
+                String note = executeSingleStep(brain, robot, st, act, snap, vFrame, captureRegion, turn, track);
+                stepNotes.add(note);
+                if ("click_id".equals(act) || "click".equals(act) || "double_click".equals(act)) {
+                    // Conservative batching: allow following same-screen type/hotkey if next step is input; otherwise observe new state
+                    if (si + 1 < steps.size()) {
+                        String nextAct = normalizeActionName(Brain.sv(steps.get(si + 1).get("action")));
+                        if (!"type".equals(nextAct) && !"hotkey".equals(nextAct) && !"press".equals(nextAct) && !"wait".equals(nextAct)) {
+                            needsScreenSettleWait = true;
+                            break;
+                        }
+                    } else {
+                        needsScreenSettleWait = true;
+                    }
+                }
+            }
+            long execMs = Math.max(1L, (System.nanoTime() - tExec0) / 1_000_000L);
+            long totalMs = Math.max(1L, (System.nanoTime() - tTurn0) / 1_000_000L);
+
+            logTurnTelemetry(brain, turn, useVision, vFrame, scanMs, capMs, llmMs, executedCount, execMs, totalMs);
+
+            if (terminalResult != null) return terminalResult;
+
+            try {
+                Brain.CompanionHooks h = brain.companion;
+                if (h != null) h.onStep(turn - 1, MAX_TURNS, "gui", "Verifying state change...");
+            } catch (Throwable ignored) {}
+
+            String currWindowTitle = prevWindowTitle;
+            if (needsScreenSettleWait) {
+                AppWaiter.WaitResult wr = AppWaiter.waitAfterClick(brain, snap != null && !snap.proc.isEmpty() ? snap.proc : "app",
+                    prevWindowTitle);
+                if (wr != null && wr.finalTitle != null && !wr.finalTitle.isEmpty()) currWindowTitle = wr.finalTitle;
+            } else {
+                brain.sleepAbortable(350);
+            }
+            if (currWindowTitle.equals(prevWindowTitle) && UiaBridge.isReadyFast()) {
+                try {
+                    UiaBridge.UiaSnapshot afterSnap = UiaBridge.scanActiveWindow();
+                    if (afterSnap != null && afterSnap.title != null && !afterSnap.title.isEmpty()) {
+                        currWindowTitle = afterSnap.title;
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            boolean navThisTurn = !currWindowTitle.isEmpty() && !currWindowTitle.equals(prevWindowTitle);
+            if (track.hadClick && navThisTurn) everNavigatedAfterClick = true;
+
+            boolean changed = navThisTurn;
+            if (!changed && beforeThumb != null) {
+                try {
+                    int[] afterThumb = brain.snapThumb(64, 36);
+                    changed = Brain.thumbDiff(beforeThumb, afterThumb, 10) > 1;
+                } catch (Throwable ignored) {
+                    changed = true;
+                }
+            } else if (!changed) {
+                changed = true;
+            }
+            consecutiveNoChange = changed ? 0 : (consecutiveNoChange + 1);
+
+            String batchSum = summarizeBatch(stepNotes);
+            lastActionHeadline = batchSum;
+            if (track.hadClick && !track.hadNonClickStep) {
+                consecutiveClickOnlyTurns++;
+            } else if (track.hadNonClickStep) {
+                consecutiveClickOnlyTurns = 0;
+            }
+
+            history.add(new TurnSummary(
+                turn,
+                batchSum + (changed ? "" : " (no visible change)"),
+                track.formatClickDesc(),
+                prevWindowTitle,
+                currWindowTitle,
+                track.hadClick
+            ));
+
+            if (consecutiveClickOnlyTurns >= 3) {
+                brain.log("screen-agent loop guard: stopping after " + consecutiveClickOnlyTurns + " click-only turns without new sub-step or done");
+                return everNavigatedAfterClick
+                    ? ("done: Completed (" + lastActionHeadline + ").")
+                    : ("failed: Stopped after " + consecutiveClickOnlyTurns + " repeated click turns without new progress.");
+            }
+        }
+        return "failed: screen-agent reached max turns (" + MAX_TURNS + ")";
+        } finally {
+            HumanCursor.lastProtonPos = null;
+        }
+    }
+
+    private static String executeSingleStep(Brain brain, Robot robot, Map<String, Object> st, String act,
+                                            UiaBridge.UiaSnapshot snap, TurboVision.EncodedFrame vFrame,
+                                            Rectangle captureRegion, int turn, ExecTrack track) throws Exception {
+        String idRaw = Brain.sv(st.get("id"));
+        if (idRaw.isEmpty() || "-1".equals(idRaw)) idRaw = Brain.sv(st.get("index"));
+        String target = Brain.sv(st.get("target"));
+        String text = st.get("text") == null ? "" : st.get("text").toString();
+        String keys = Brain.sv(st.get("keys")).replace(" ", "");
+        double[] box2d = ScreenCoords.parseBox2d(st);
+        double[] coords = Brain.parseVisionCoords(st);
+
+        switch (act) {
+            case "click_id":
+            case "click":
+            case "double_click":
+            case "right_click": {
+                HumanCursor.ClickType ctype = "double_click".equals(act) ? HumanCursor.ClickType.DOUBLE
+                        : ("right_click".equals(act) ? HumanCursor.ClickType.RIGHT : HumanCursor.ClickType.LEFT);
+                UiaBridge.UiaElement el = null;
+                if (!idRaw.isEmpty() && !"-1".equals(idRaw)) {
+                    String normTag = idRaw.replace("[", "").replace("]", "").trim().toUpperCase(Locale.ROOT);
+                    if (snap != null) el = snap.byTag.get(normTag);
+                    if (el == null) el = UiaBridge.resolveByTagOrId(normTag);
+                }
+                if (el != null) {
+                    String srcLabel = el.isTaskbar ? "UIA (Taskbar)" : "UIA (Window)";
+                    String lbl = !el.name.isEmpty() ? el.name : (!target.isEmpty() ? target : el.tag);
+                    BufferedImage pBefore = ctype == HumanCursor.ClickType.LEFT ? PrecisionGrounder.capturePatch64(robot, el.cx, el.cy) : null;
+                    int[] hBefore = ctype == HumanCursor.ClickType.LEFT ? brain.snapThumb(64, 36) : null;
+                    HumanCursor.MoveResult mv = HumanCursor.moveAndClick(robot, el.cx, el.cy, ctype, brain::isTaskAborted);
+                    if (track != null) {
+                        track.hadClick = true;
+                        track.lastClickLabel = lbl;
+                        track.lastClickX = mv.actualX;
+                        track.lastClickY = mv.actualY;
+                    }
+                    brain.log("click \"" + lbl + "\" via " + srcLabel
+                        + " | phys=(" + el.physCx + "," + el.physCy + ") -> logical=(" + mv.actualX + "," + mv.actualY
+                        + ") | glide=" + mv.glideMs + "ms");
+                    if (ctype == HumanCursor.ClickType.LEFT && !target.isEmpty() && !Brain.FOCUSLIKE_RX.matcher(target).find()) {
+                        Thread.sleep(350);
+                        BufferedImage pAfter = PrecisionGrounder.capturePatch64(robot, mv.actualX, mv.actualY);
+                        int[] hAfter = brain.snapThumb(64, 36);
+                        if (!PrecisionGrounder.patchChanged(pBefore, pAfter) && Brain.thumbDiff(hBefore, hAfter, 10) <= 1) {
+                            PrecisionGrounder.zoomRegroundAndClick(brain, robot, target, mv.actualX, mv.actualY, ctype);
+                        }
+                    }
+                    return act + " [" + el.tag + "] \"" + lbl + "\"";
+                }
+                Rectangle capBounds = captureRegion != null ? captureRegion : ScreenCoords.primaryLogicalBounds();
+                if (box2d != null) {
+                    int[] pt = ScreenCoords.box2dToLogical(box2d[0], box2d[1], box2d[2], box2d[3], capBounds);
+                    BufferedImage pBefore = ctype == HumanCursor.ClickType.LEFT ? PrecisionGrounder.capturePatch64(robot, pt[0], pt[1]) : null;
+                    int[] hBefore = ctype == HumanCursor.ClickType.LEFT ? brain.snapThumb(64, 36) : null;
+                    HumanCursor.MoveResult mv = HumanCursor.moveAndClick(robot, pt[0], pt[1], ctype, brain::isTaskAborted);
+                    String lbl = target.isEmpty() ? "target" : Brain.shortLabel(target);
+                    if (track != null) {
+                        track.hadClick = true;
+                        track.lastClickLabel = lbl;
+                        track.lastClickX = mv.actualX;
+                        track.lastClickY = mv.actualY;
+                    }
+                    brain.log("click \"" + lbl + "\" via VISION box_2d=["
+                        + Math.round(box2d[0]) + "," + Math.round(box2d[1]) + "," + Math.round(box2d[2]) + "," + Math.round(box2d[3])
+                        + "] -> logical=(" + mv.actualX + "," + mv.actualY + ") | glide=" + mv.glideMs + "ms");
+                    if (ctype == HumanCursor.ClickType.LEFT && !target.isEmpty() && !Brain.FOCUSLIKE_RX.matcher(target).find()) {
+                        Thread.sleep(350);
+                        BufferedImage pAfter = PrecisionGrounder.capturePatch64(robot, mv.actualX, mv.actualY);
+                        int[] hAfter = brain.snapThumb(64, 36);
+                        if (!PrecisionGrounder.patchChanged(pBefore, pAfter) && Brain.thumbDiff(hBefore, hAfter, 10) <= 1) {
+                            PrecisionGrounder.zoomRegroundAndClick(brain, robot, target, mv.actualX, mv.actualY, ctype);
+                        }
+                    }
+                    return act + " (" + mv.actualX + "," + mv.actualY + ")";
+                }
+                if (coords != null) {
+                    int[] pt = ScreenCoords.normalizedPointToLogical(coords[0], coords[1], capBounds);
+                    HumanCursor.MoveResult mv = HumanCursor.moveAndClick(robot, pt[0], pt[1], ctype, brain::isTaskAborted);
+                    String lbl = target.isEmpty() ? "vision" : Brain.shortLabel(target);
+                    if (track != null) {
+                        track.hadClick = true;
+                        track.lastClickLabel = lbl;
+                        track.lastClickX = mv.actualX;
+                        track.lastClickY = mv.actualY;
+                    }
+                    brain.log("click \"" + lbl
+                        + "\" via VISION norm=[" + Math.round(coords[0]) + "," + Math.round(coords[1])
+                        + "] -> logical=(" + mv.actualX + "," + mv.actualY + ") | glide=" + mv.glideMs + "ms");
+                    return act + " (" + mv.actualX + "," + mv.actualY + ")";
+                }
+                if (!target.isEmpty()) {
+                    PrecisionGrounder.ClickOutcome co = PrecisionGrounder.executeFindClick(brain, robot, target, ctype, true);
+                    if (track != null) {
+                        track.hadClick = true;
+                        track.lastClickLabel = Brain.shortLabel(target);
+                        track.lastClickX = co.x;
+                        track.lastClickY = co.y;
+                    }
+                    brain.log("click \"" + Brain.shortLabel(target) + "\" via " + co.source + " -> logical=(" + co.x + "," + co.y + ")");
+                    return act + " \"" + target + "\" (" + co.source + ")";
+                }
+                brain.log("click skipped (no target)");
+                return act + " skipped (no target)";
+            }
+            case "type": {
+                if (text.isEmpty()) {
+                    brain.log("type skipped (empty)");
+                    return "type skipped (empty)";
+                }
+                brain.actTypeFast(robot, text);
+                String preview = text.length() > 24 ? text.substring(0, 21) + "..." : text;
+                if (track != null) track.hadNonClickStep = true;
+                brain.log("type -> \"" + preview + "\"");
+                return "typed \"" + preview + "\"";
+            }
+            case "hotkey": {
+                String combo = keys.isEmpty() ? target.replace(" ", "") : keys;
+                if (combo.isEmpty()) {
+                    brain.log("hotkey skipped");
+                    return "hotkey skipped";
+                }
+                if (!combo.contains("+")) brain.actPress(robot, combo);
+                else brain.actHotkey(robot, combo);
+                if (track != null) track.hadNonClickStep = true;
+                brain.log("hotkey -> " + combo);
+                return "hotkey " + combo;
+            }
+            case "press": {
+                String k = keys.isEmpty() ? target.replace(" ", "") : keys;
+                if (k.isEmpty()) {
+                    brain.log("press skipped");
+                    return "press skipped";
+                }
+                if (k.contains("+")) brain.actHotkey(robot, k);
+                else brain.actPress(robot, k);
+                if (track != null) track.hadNonClickStep = true;
+                brain.log("press -> " + k);
+                return "pressed " + k;
+            }
+            case "scroll": {
+                int amt = Math.max(-25, Math.min(25, Brain.iv(st.get("amount"), 5)));
+                Rectangle w = (snap != null && snap.winBounds != null) ? snap.winBounds : Brain.virtualBounds();
+                brain.humanMoveFast(robot, w.x + w.width / 2, w.y + w.height / 2);
+                brain.smoothScroll(robot, amt);
+                brain.log("scroll -> " + amt);
+                return "scrolled " + amt;
+            }
+            case "wait": {
+                long ms = Brain.iv(st.get("ms"), Brain.iv(st.get("wait"), Brain.iv(st.get("amount"), 1500)));
+                ms = Math.max(50L, Math.min(5000L, ms));
+                String reason = Brain.sv(st.get("reason"));
+                if (!reason.isEmpty()) {
+                    try {
+                        Brain.CompanionHooks h = brain.companion;
+                        if (h != null) h.onStep(Math.max(0, turn - 1), MAX_TURNS, "gui", reason);
+                    } catch (Throwable ignored) {}
+                }
+                brain.log("wait -> " + ms + "ms" + (reason.isEmpty() ? "" : " (" + reason + ")"));
+                brain.sleepAbortable(ms);
+                return "waited " + ms + "ms" + (reason.isEmpty() ? "" : " (" + reason + ")");
+            }
+            default:
+                brain.log(act + " ignored");
+                return act + " ignored";
+        }
+    }
+
+    static String formatTurnTelemetry(int turn, boolean usedVision, TurboVision.EncodedFrame vFrame,
+                                      long scanMs, long capMs, long llmMs, int execCount, long execMs, long totalMs) {
+        String totalStr = String.format(Locale.ROOT, "%.2fs", totalMs / 1000.0);
+        if (usedVision) {
+            long kb = vFrame != null ? Math.max(1L, Math.round(vFrame.sizeKb)) : 0L;
+            return "screen-agent turn " + turn + " (VISION 1280px JPEG " + kb + "KB): cap=" + capMs
+                + "ms | llm=" + llmMs + "ms | exec(" + execCount + ")=" + execMs + "ms | total=" + totalStr;
+        }
+        return "screen-agent turn " + turn + " (UIA): scan=" + scanMs
+            + "ms | llm=" + llmMs + "ms | exec(" + execCount + ")=" + execMs + "ms | total=" + totalStr;
+    }
+
+    private static void logTurnTelemetry(Brain brain, int turn, boolean usedVision, TurboVision.EncodedFrame vFrame,
+                                           long scanMs, long capMs, long llmMs, int execCount, long execMs, long totalMs) {
+        brain.log(formatTurnTelemetry(turn, usedVision, vFrame, scanMs, capMs, llmMs, execCount, execMs, totalMs));
+    }
+}
+
+/* =============================================================== */
+/*  PRECISION GROUNDING PIPELINE (PrecisionGrounder v1.3.6)        */
+/* =============================================================== */
+
+final class PrecisionGrounder {
+    static final class ClickOutcome {
+        int x, y;
+        String source = "";
+        boolean changed;
+        long glideMs;
+        double[] box2d;
+    }
+
+    static final class UiaMatch {
+        UiaBridge.UiaElement el;
+        double score;
+        List<UiaBridge.UiaElement> topCandidates = new ArrayList<>();
+    }
+
+    private static final java.util.regex.Pattern TASKBAR_HINT_RX = java.util.regex.Pattern.compile(
+        "(?i)\\b(start|taskbar|task view|system tray|tray|notification|widgets|search bar|wifi|volume|battery|clock|pinned)\\b");
+
+    private static final java.util.regex.Pattern TYPE_BUTTON_RX = java.util.regex.Pattern.compile(
+        "(?i)\\b(button|btn|icon)\\b");
+
+    static String cleanTargetCore(String desc) {
+        if (desc == null) return "";
+        java.util.regex.Matcher qm = java.util.regex.Pattern.compile("['\"]([^'\"]{2,60})['\"]").matcher(desc);
+        if (qm.find()) return UiaScanner.norm(qm.group(1));
+        String d = desc.toLowerCase(Locale.ROOT);
+        d = d.replaceAll("^(?:click|tap|press|hit|open|select|find)\\s+(?:on\\s+)?(?:the\\s+|a\\s+|an\\s+)?", "");
+        d = d.split("\\s+(?:on|in|at|inside|within|from|near|under|above|below|of)\\s+(?:the|a|an|my|this|windows)\\b", 2)[0];
+        d = d.replaceAll("\\bwindows\\s+", "");
+        d = d.replaceAll("(?:\\s+(?:button|icon|tab|menu|item|option|link|field|tile|card|bar|box|entry))+$", "");
+        return UiaScanner.norm(d);
+    }
+
+    static double scoreElement(UiaBridge.UiaElement el, String desc) {
+        if (el == null || el.name == null || el.name.trim().isEmpty()) return 0.0;
+        String n = UiaScanner.norm(el.name);
+        if (n.isEmpty()) return 0.0;
+        String qCore = cleanTargetCore(desc);
+        String qNorm = UiaScanner.norm(desc);
+        String q = qCore.isEmpty() ? qNorm : qCore;
+        if (q.isEmpty()) return 0.0;
+
+        double sc = 0.0;
+        if (n.equals(q) || n.equals(qNorm)) {
+            sc = 0.98;
+        } else if (q.length() >= 3 && n.contains(q)) {
+            sc = 0.72 + 0.22 * q.length() / (double) n.length();
+        } else if (n.length() >= 3 && q.contains(n)) {
+            sc = 0.65 + 0.22 * n.length() / (double) q.length();
+        } else {
+            Set<String> qt = UiaScanner.toks(q);
+            Set<String> nt = UiaScanner.toks(n);
+            if (!qt.isEmpty() && !nt.isEmpty()) {
+                Set<String> inter = new HashSet<>(qt);
+                inter.retainAll(nt);
+                if (!inter.isEmpty()) {
+                    double a = inter.size() / (double) qt.size();
+                    double b = inter.size() / (double) nt.size();
+                    if (a >= 0.5) sc = 0.34 + 0.34 * a * b + 0.16 * a;
+                }
+            }
+        }
+        if (sc <= 0.0) return 0.0;
+
+        String dl = desc.toLowerCase(Locale.ROOT);
+        boolean wantsTaskbar = TASKBAR_HINT_RX.matcher(dl).find();
+        if (wantsTaskbar && el.isTaskbar) sc += 0.18;
+        else if (wantsTaskbar && !el.isTaskbar) sc -= 0.08;
+        if (TYPE_BUTTON_RX.matcher(dl).find() && "Button".equalsIgnoreCase(el.type)) sc += 0.04;
+        if (dl.contains("tab") && "TabItem".equalsIgnoreCase(el.type)) sc += 0.04;
+        if (dl.contains("menu") && "MenuItem".equalsIgnoreCase(el.type)) sc += 0.04;
+        return Math.max(0.0, Math.min(1.0, sc));
+    }
+
+    /** Matches a target across both Foreground Window [1..N] and Windows Taskbar [T1..TN]. */
+    static UiaMatch matchUia(UiaBridge.UiaSnapshot snap, String desc) {
+        UiaMatch res = new UiaMatch();
+        if (snap == null || snap.elements.isEmpty()) return res;
+
+        List<UiaBridge.UiaElement> scoredEls = new ArrayList<>();
+        Map<UiaBridge.UiaElement, Double> scores = new IdentityHashMap<>();
+        for (UiaBridge.UiaElement e : snap.elements) {
+            double sc = scoreElement(e, desc);
+            if (sc >= 0.35) {
+                scoredEls.add(e);
+                scores.put(e, sc);
+            }
+        }
+        scoredEls.sort((a, b) -> Double.compare(scores.get(b), scores.get(a)));
+        for (int i = 0; i < Math.min(25, scoredEls.size()); i++) {
+            res.topCandidates.add(scoredEls.get(i));
+        }
+        if (scoredEls.isEmpty()) return res;
+
+        UiaBridge.UiaElement best = scoredEls.get(0);
+        double bestScore = scores.get(best);
+        boolean unambiguous = true;
+        if (bestScore < 0.85) {
+            unambiguous = false;
+        } else {
+            for (int i = 1; i < scoredEls.size(); i++) {
+                UiaBridge.UiaElement o = scoredEls.get(i);
+                double os = scores.get(o);
+                if (os < bestScore - 0.06) break;
+                if (Math.hypot(o.cx - best.cx, o.cy - best.cy) > 60.0) {
+                    unambiguous = false;
+                    break;
+                }
+            }
+        }
+        if (unambiguous) {
+            res.el = best;
+            res.score = bestScore;
+        }
+        return res;
+    }
+
+    private static UiaBridge.UiaElement pickUiaCandidateViaTextLlm(Brain brain, UiaBridge.UiaSnapshot snap,
+                                                                   String desc, List<UiaBridge.UiaElement> cands) {
+        if (brain == null || cands == null || cands.isEmpty()) return null;
+        try {
+            StringBuilder sb = new StringBuilder();
+            for (UiaBridge.UiaElement e : cands) {
+                String tg = (e.tag != null && !e.tag.isEmpty()) ? e.tag : String.valueOf(e.id);
+                sb.append('[').append(tg).append("] ")
+                  .append(e.isTaskbar ? "(Taskbar) " : "")
+                  .append(e.type).append(" \"").append(e.name.replace('"', '\'')).append("\" (")
+                  .append(e.cx).append(',').append(e.cy).append(")\n");
+            }
+            String user = "Pick the exact UI element for target: \"" + desc + "\"\n"
+                + "Active window: " + (snap != null ? snap.title : "") + "\n\n"
+                + "Elements:\n" + sb
+                + "\nReply ONLY JSON: {\"id\":\"<tag>\"} (e.g. {\"id\":\"T1\"} or {\"id\":\"3\"}) or {\"id\":\"-1\"} if none fits cleanly.";
+            String raw = brain.completeTargets(brain.fastTargets(), "uia-pick", "{\"role\":\"user\",\"content\":" + Brain.js(user) + "}", 140, 0.0);
+            String j = Brain.extractJson(raw);
+            if (j == null) return null;
+            Object parsed = Brain.jparse(j);
+            if (!(parsed instanceof Map)) return null;
+            String picked = Brain.sv(((Map<?, ?>) parsed).get("id")).replace("[", "").replace("]", "").trim().toUpperCase(Locale.ROOT);
+            if (picked.isEmpty() || "-1".equals(picked)) return null;
+            for (UiaBridge.UiaElement e : cands) {
+                String tg = (e.tag != null && !e.tag.isEmpty()) ? e.tag : String.valueOf(e.id);
+                if (tg.equalsIgnoreCase(picked)) return e;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    static BufferedImage capturePatch(Robot robot, int cx, int cy, int sizePx) {
+        try {
+            Rectangle vb = Brain.virtualBounds();
+            int s = Math.max(16, sizePx);
+            int w = Math.min(s, Math.max(1, vb.width));
+            int h = Math.min(s, Math.max(1, vb.height));
+            int x0 = Math.max(vb.x, Math.min(vb.x + vb.width - w, cx - w / 2));
+            int y0 = Math.max(vb.y, Math.min(vb.y + vb.height - h, cy - h / 2));
+            Robot rb = robot != null ? robot : new Robot();
+            return rb.createScreenCapture(new Rectangle(x0, y0, w, h));
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    static BufferedImage capturePatch48(Robot robot, int cx, int cy) { return capturePatch(robot, cx, cy, 48); }
+    static BufferedImage capturePatch64(Robot robot, int cx, int cy) { return capturePatch(robot, cx, cy, 64); }
+
+    static boolean patchChanged(BufferedImage a, BufferedImage b) {
+        if (a == null || b == null || a.getWidth() != b.getWidth() || a.getHeight() != b.getHeight()) return true;
+        int w = a.getWidth(), h = a.getHeight();
+        int diffPx = 0;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int p1 = a.getRGB(x, y), p2 = b.getRGB(x, y);
+                int l1 = (((p1 >> 16) & 255) * 3 + ((p1 >> 8) & 255) * 6 + (p1 & 255)) / 10;
+                int l2 = (((p2 >> 16) & 255) * 3 + ((p2 >> 8) & 255) * 6 + (p2 & 255)) / 10;
+                if (Math.abs(l1 - l2) > 12) {
+                    if (++diffPx > 4) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static final class VisionPick {
+        UiaBridge.UiaElement uiaEl;
+        double[] box2d;
+        int rx, ry;
+        boolean found;
+    }
+
+    static VisionPick parseVisionPickResponse(String raw, Rectangle captureBounds, UiaBridge.UiaSnapshot snap) {
+        VisionPick out = new VisionPick();
+        if (raw == null || raw.trim().isEmpty()) return out;
+        String j = Brain.extractJson(raw);
+        if (j == null) return out;
+        Object parsed;
+        try { parsed = Brain.jparse(j); } catch (Exception e) { return out; }
+        if (!(parsed instanceof Map)) return out;
+        Map<?, ?> m = (Map<?, ?>) parsed;
+        Object fnd = m.get("found");
+        if (fnd instanceof Boolean && !((Boolean) fnd)) return out;
+
+        String idTag = Brain.sv(m.get("id")).replace("[", "").replace("]", "").trim().toUpperCase(Locale.ROOT);
+        if (!idTag.isEmpty() && !"-1".equals(idTag)) {
+            UiaBridge.UiaElement hit = snap != null ? snap.byTag.get(idTag) : null;
+            if (hit == null) hit = UiaBridge.resolveByTagOrId(idTag);
+            if (hit != null) {
+                out.uiaEl = hit;
+                out.rx = hit.cx;
+                out.ry = hit.cy;
+                out.found = true;
+                return out;
+            }
+        }
+        double[] b = ScreenCoords.parseBox2d(m);
+        if (b != null) {
+            int[] pt = ScreenCoords.box2dToLogical(b[0], b[1], b[2], b[3], captureBounds);
+            out.box2d = b;
+            out.rx = pt[0];
+            out.ry = pt[1];
+            out.found = true;
+            return out;
+        }
+        Object xo = m.get("x"), yo = m.get("y");
+        if (xo != null && yo != null) {
+            try {
+                double vx = Brain.num(xo), vy = Brain.num(yo);
+                if (vx >= 0 && vx <= 1000 && vy >= 0 && vy <= 1000) {
+                    int[] pt = ScreenCoords.normalizedPointToLogical(vx, vy, captureBounds);
+                    out.box2d = new double[]{vy, vx, vy, vx};
+                    out.rx = pt[0];
+                    out.ry = pt[1];
+                    out.found = true;
+                }
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    private static VisionPick locateViaVision(Brain brain, String desc, UiaBridge.UiaSnapshot snap,
+                                              Rectangle captureBounds, String extraHint, boolean zoomGrid) throws Exception {
+        BufferedImage rawCap = TurboVision.captureScreenRegion(captureBounds);
+        List<UiaBridge.UiaElement> somEls = (!zoomGrid && snap != null && !snap.elements.isEmpty()) ? snap.elements : null;
+        TurboVision.EncodedFrame vFrame = TurboVision.prepareVisionFrame(
+            rawCap, captureBounds, somEls, TurboVision.MAX_VISION_WIDTH, TurboVision.JPEG_QUALITY);
+        if (zoomGrid && vFrame.scaledImage != null) {
+            TurboVision.drawZoomGrid(vFrame.scaledImage);
+            vFrame.jpegBytes = TurboVision.encodeJpeg(vFrame.scaledImage, TurboVision.JPEG_QUALITY);
+            vFrame.sizeKb = Math.round((vFrame.jpegBytes.length / 1024.0) * 10.0) / 10.0;
+        }
+        String b64 = Base64.getEncoder().encodeToString(vFrame.jpegBytes);
+        String legend = (!zoomGrid && snap != null) ? snap.toCompactText(55) : "";
+
+        String prompt = "You are a precision Windows UI grounder.\n"
+            + "Find this UI element: \"" + desc + "\".\n"
+            + (extraHint != null && !extraHint.isEmpty() ? extraHint + "\n" : "")
+            + (!legend.isEmpty() ? "Labeled badges visible on screen:\n" + legend + "\n" : "")
+            + "INSTRUCTIONS:\n"
+            + (zoomGrid
+                ? "- Return the tight bounding box normalized 0-1000 ([0,0]=top-left, [1000,1000]=bottom-right of this zoomed crop): {\"box_2d\":[ymin,xmin,ymax,xmax]}.\n"
+                : "- If a [N] or [TN] badge clearly labels the target, reply ONLY JSON: {\"id\":\"<tag>\"}.\n"
+                  + "- Otherwise return its tight bounding box normalized 0-1000 ([0,0]=top-left, [1000,1000]=bottom-right of this image): {\"box_2d\":[ymin,xmin,ymax,xmax]}.\n")
+            + "- If truly invisible/absent, reply {\"found\":false}.\n"
+            + "- Never output raw screen pixels. Reply ONLY valid JSON.";
+
+        List<Brain.Target> cands = brain.visionCandidates();
+        if (LocalAiKit.isLocalOnly() || (LocalAiKit.isHybrid() && cands.isEmpty())) {
+            String raw = LocalAiKit.chatWithImages(prompt, Collections.singletonList("image/jpeg"),
+                Collections.singletonList(b64), 350, 0.15, brain::isTaskAborted);
+            return parseVisionPickResponse(raw, captureBounds, snap);
+        }
+        if (cands.isEmpty()) throw new Exception("vision: no models available");
+        Exception last = null;
+        for (Brain.Target vm : cands) {
+            brain.abortCheck();
+            try {
+                String raw;
+                if (vm.google) {
+                    String json = ScreenAgent.buildSlidingWindowGoogleJson(prompt, b64, 350, 0.15);
+                    String body = brain.googlePostRaw(vm.model, "generateContent", json, 60000);
+                    raw = brain.extractGeminiText(body).trim();
+                } else {
+                    String json = ScreenAgent.buildSlidingWindowOpenAiJson(vm.model, prompt, b64, 350, 0.15, true);
+                    String body = brain.orPostJsonWithThinkingFallback("/chat/completions", json, 60000);
+                    Object content = Brain.dig(Brain.jparse(body), "choices", 0, "message", "content");
+                    raw = content == null ? "" : Brain.cleanComplex(content.toString());
+                }
+                VisionPick vp = parseVisionPickResponse(raw, captureBounds, snap);
+                if (vp.found) return vp;
+            } catch (Exception ex) {
+                last = ex;
+            }
+        }
+        if (!brain.isTaskAborted() && LocalAiKit.isHybrid() && Brain.isHybridFallbackError(last) && LocalAiKit.hasUsableServer()) {
+            String raw = LocalAiKit.chatWithImages(prompt, Collections.singletonList("image/jpeg"),
+                Collections.singletonList(b64), 350, 0.15, brain::isTaskAborted);
+            return parseVisionPickResponse(raw, captureBounds, snap);
+        }
+        return new VisionPick();
+    }
+
+    static Rectangle computeZoom480Bounds(Rectangle vb, int cx, int cy) {
+        Rectangle r = vb != null ? vb : ScreenCoords.primaryLogicalBounds();
+        int w = Math.min(480, Math.max(1, r.width));
+        int h = Math.min(480, Math.max(1, r.height));
+        int x0 = Math.max(r.x, Math.min(r.x + r.width - w, cx - w / 2));
+        int y0 = Math.max(r.y, Math.min(r.y + r.height - h, cy - h / 2));
+        return new Rectangle(x0, y0, w, h);
+    }
+
+    static ClickOutcome zoomRegroundAndClick(Brain brain, Robot rb, String desc, int prevX, int prevY,
+                                             HumanCursor.ClickType clickType) throws Exception {
+        Rectangle vb = Brain.virtualBounds();
+        Rectangle zoomBounds = computeZoom480Bounds(vb, prevX, prevY);
+        VisionPick retryVp = locateViaVision(brain, desc, null, zoomBounds,
+            "The previous click at the center missed. Return the exact box_2d [ymin,xmin,ymax,xmax] of '"
+            + desc + "' inside this zoomed crop.", true);
+        ClickOutcome res = new ClickOutcome();
+        if (!retryVp.found) return res;
+        HumanCursor.checkUserYield(brain);
+        HumanCursor.MoveResult mv2 = HumanCursor.moveAndClick(rb, retryVp.rx, retryVp.ry, clickType, brain::isTaskAborted);
+        res.x = mv2.actualX;
+        res.y = mv2.actualY;
+        res.glideMs = mv2.glideMs;
+        res.box2d = retryVp.box2d;
+        res.changed = true;
+        res.source = "VISION (zoom-retry)";
+        String bStr = retryVp.box2d != null
+            ? ("[" + Math.round(retryVp.box2d[0]) + "," + Math.round(retryVp.box2d[1]) + "," + Math.round(retryVp.box2d[2]) + "," + Math.round(retryVp.box2d[3]) + "]")
+            : "zoom";
+        brain.log("click \"" + Brain.shortLabel(desc) + "\" via VISION (480x480 zoom retry) box_2d=" + bStr
+            + " -> logical=(" + mv2.actualX + "," + mv2.actualY + ") | glide=" + mv2.glideMs + "ms");
+        return res;
+    }
+
+    static ClickOutcome executeFindClick(Brain brain, Robot robot, String desc,
+                                         HumanCursor.ClickType clickType, boolean verifyRetry) throws Exception {
+        ClickOutcome out = new ClickOutcome();
+        if (desc == null || desc.trim().isEmpty()) {
+            out.source = "no description";
+            return out;
+        }
+        SensitiveGuard.pauseIfSensitive(brain, desc);
+        HumanCursor.checkUserYield(brain);
+        Robot rb = robot != null ? robot : new Robot();
+
+        // 1) Instant Dual-Tree UIA Match (~15-120ms): Active Window + Windows Taskbar
+        UiaBridge.UiaSnapshot snap = null;
+        try { snap = UiaBridge.scanActiveWindow(); } catch (Throwable ignored) {}
+        UiaMatch uiaMatch = matchUia(snap, desc);
+        UiaBridge.UiaElement matchedEl = uiaMatch.el;
+        if (matchedEl == null && !uiaMatch.topCandidates.isEmpty()) {
+            matchedEl = pickUiaCandidateViaTextLlm(brain, snap, desc, uiaMatch.topCandidates);
+        }
+
+        boolean focusLike = Brain.FOCUSLIKE_RX.matcher(desc).find();
+        boolean fullScreen = ScreenAgent.needsFullScreen(desc) || TASKBAR_HINT_RX.matcher(desc).find();
+        Rectangle vb = Brain.virtualBounds();
+
+        if (matchedEl != null) {
+            out.x = matchedEl.cx;
+            out.y = matchedEl.cy;
+            out.source = matchedEl.isTaskbar ? "UIA (Taskbar)" : "UIA (Window)";
+
+            boolean checkPatch = verifyRetry && !focusLike && clickType == HumanCursor.ClickType.LEFT;
+            BufferedImage patchBefore = checkPatch ? capturePatch64(rb, out.x, out.y) : null;
+            int[] hashBefore = checkPatch ? brain.snapThumb(64, 36) : null;
+
+            HumanCursor.MoveResult mv = HumanCursor.moveAndClick(rb, out.x, out.y, clickType, brain::isTaskAborted);
+            out.x = mv.actualX;
+            out.y = mv.actualY;
+            out.glideMs = mv.glideMs;
+            brain.log((clickType == HumanCursor.ClickType.MOVE_ONLY ? "move" : "click")
+                + " \"" + Brain.shortLabel(desc) + "\" via " + out.source
+                + " | phys=(" + matchedEl.physCx + "," + matchedEl.physCy + ") -> logical=("
+                + mv.actualX + "," + mv.actualY + ") | glide=" + mv.glideMs + "ms");
+
+            // Cache only valid non-global window elements
+            if (!matchedEl.isTaskbar && !ProtonMemory.isDynamicOrGlobalTarget(desc)) {
+                try {
+                    brain.curFg = (snap != null && snap.winBounds != null) ? new ProtonMemory.Fg() : null;
+                    if (brain.curFg != null) {
+                        brain.curFg.proc = snap.proc;
+                        brain.curFg.title = snap.title;
+                        brain.curFg.rect = snap.winBounds;
+                    }
+                    brain.memKey = brain.resolveMemKey(brain.curFg);
+                    brain.learnFromLocate("click", desc, new int[]{out.x, out.y});
+                } catch (Throwable ignored) {}
+            }
+
+            if (checkPatch) {
+                Thread.sleep(350);
+                BufferedImage patchAfter = capturePatch64(rb, out.x, out.y);
+                int[] hashAfter = brain.snapThumb(64, 36);
+                out.changed = patchChanged(patchBefore, patchAfter) || Brain.thumbDiff(hashBefore, hashAfter, 10) > 1;
+                if (!out.changed) {
+                    ClickOutcome retried = zoomRegroundAndClick(brain, rb, desc, out.x, out.y, clickType);
+                    if (retried.glideMs > 0) {
+                        out.x = retried.x;
+                        out.y = retried.y;
+                        out.glideMs = retried.glideMs;
+                        out.box2d = retried.box2d;
+                        Thread.sleep(350);
+                        BufferedImage p2 = capturePatch64(rb, out.x, out.y);
+                        int[] h2 = brain.snapThumb(64, 36);
+                        out.changed = patchChanged(patchBefore, p2) || Brain.thumbDiff(hashBefore, h2, 10) > 1;
+                    }
+                }
+            } else {
+                out.changed = true;
+            }
+            return out;
+        }
+
+        // 2) Normalized 0-1000 SoM Vision Fallback (1280px 0.78f JPEG)
+        Rectangle capBounds = TurboVision.chooseCaptureBounds(
+            (snap != null ? snap.winBounds : null), vb, fullScreen);
+        VisionPick vp = locateViaVision(brain, desc, snap, capBounds, null, false);
+        if (!vp.found) {
+            throw new Exception("not found: " + desc);
+        }
+
+        out.x = vp.rx;
+        out.y = vp.ry;
+        out.box2d = vp.box2d;
+        out.source = vp.uiaEl != null
+            ? (vp.uiaEl.isTaskbar ? "UIA (Taskbar)" : "UIA (Window)")
+            : "VISION";
+
+        boolean checkPatch = verifyRetry && !focusLike && clickType == HumanCursor.ClickType.LEFT;
+        BufferedImage patchBefore = checkPatch ? capturePatch64(rb, out.x, out.y) : null;
+        int[] hashBefore = checkPatch ? brain.snapThumb(64, 36) : null;
+
+        HumanCursor.checkUserYield(brain);
+        HumanCursor.MoveResult mv = HumanCursor.moveAndClick(rb, out.x, out.y, clickType, brain::isTaskAborted);
+        out.x = mv.actualX;
+        out.y = mv.actualY;
+        out.glideMs = mv.glideMs;
+
+        if (vp.uiaEl != null) {
+            brain.log("click \"" + Brain.shortLabel(desc) + "\" via " + out.source
+                + " | phys=(" + vp.uiaEl.physCx + "," + vp.uiaEl.physCy + ") -> logical=("
+                + mv.actualX + "," + mv.actualY + ") | glide=" + mv.glideMs + "ms");
+        } else {
+            String bStr = vp.box2d != null
+                ? ("[" + Math.round(vp.box2d[0]) + "," + Math.round(vp.box2d[1]) + "," + Math.round(vp.box2d[2]) + "," + Math.round(vp.box2d[3]) + "]")
+                : "[0,0,0,0]";
+            brain.log("click \"" + Brain.shortLabel(desc) + "\" via VISION box_2d=" + bStr
+                + " -> logical=(" + mv.actualX + "," + mv.actualY + ") | glide=" + mv.glideMs + "ms");
+        }
+
+        // 3) Automatic 2x Zoomed Re-Grounding (480x480 native crop with grid) on miss
+        if (checkPatch) {
+            Thread.sleep(350);
+            BufferedImage patchAfter = capturePatch64(rb, out.x, out.y);
+            int[] hashAfter = brain.snapThumb(64, 36);
+            out.changed = patchChanged(patchBefore, patchAfter) || Brain.thumbDiff(hashBefore, hashAfter, 10) > 1;
+            if (!out.changed) {
+                ClickOutcome retried = zoomRegroundAndClick(brain, rb, desc, out.x, out.y, clickType);
+                if (retried.glideMs > 0) {
+                    out.x = retried.x;
+                    out.y = retried.y;
+                    out.glideMs = retried.glideMs;
+                    out.box2d = retried.box2d;
+                    Thread.sleep(350);
+                    BufferedImage p2 = capturePatch64(rb, out.x, out.y);
+                    int[] h2 = brain.snapThumb(64, 36);
+                    out.changed = patchChanged(patchBefore, p2) || Brain.thumbDiff(hashBefore, h2, 10) > 1;
+                }
+            }
+        } else {
+            out.changed = true;
+        }
+        return out;
+    }
+}
 
 class Brain {
 
@@ -14694,6 +23168,8 @@ class Brain {
         boolean shouldAccompany(int stepCount);
         void enter(int totalSteps);
         void onStep(int index, int total, String action, String target);
+        default void onPause(boolean paused, String reason) {}
+        default boolean isPaused() { return false; }
         void onDone();
         void exit(boolean completed);
         boolean isAborted();
@@ -14705,12 +23181,26 @@ class Brain {
     volatile CompanionHooks companion;
 
     /* ---- PROTON's own standalone mini-IDE ---- */
+    interface TerminalHost {
+        void ensureVisible();
+        TerminalRunner.ExecResult execute(String cmd, boolean requireApproval, BooleanSupplier abortCheck);
+        boolean isVisible();
+    }
+    volatile TerminalHost terminalHost;
+    volatile TerminalRunner.ExecResult lastShellResult;
+    volatile boolean lastReplyWasShell = false;
+
     volatile ProtonIDE codeIde;
     volatile java.util.function.Consumer<Boolean> debugThinking;
+    volatile java.util.function.Consumer<DiagnosticsData> diagnosticsPresenter;
+    volatile java.util.function.Consumer<Boolean> onLocalBadgeChanged;
+    volatile BooleanSupplier abortChecker;
+    volatile boolean lastCallUsedLocal = false;
     volatile String ideFile = "";
     volatile String ideLang = "";
     volatile String ideCode = "";
     volatile boolean ideActive = false;
+    volatile boolean lastReplyWasActionOrLocal = false;
 
     void disposeIde() {
         ProtonIDE w = codeIde;
@@ -14729,6 +23219,64 @@ class Brain {
     volatile boolean skipLinger   = false;    // vision path: expand right away once the answer is ready
     volatile String  lastScreenDesc = "";     // last thing the vision model saw (for follow-ups)
     volatile long    lastScreenTime = 0L;
+
+    private static final HttpClient YT_HTTP = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(4))
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .build();
+    private static final java.util.regex.Pattern YT_VIDEO_ID_RX = java.util.regex.Pattern.compile(
+            "\"videoId\"\\s*:\\s*\"([a-zA-Z0-9_-]{11})\"");
+    private static final java.util.regex.Pattern YT_PLAY_Q1 = java.util.regex.Pattern.compile(
+            "^(?:play|watch|open)\\s+(.+?)\\s+(?:on|in)\\s+youtube(?:\\s+(?:please|for\\s+me|now))?$");
+    private static final java.util.regex.Pattern YT_PLAY_Q2 = java.util.regex.Pattern.compile(
+            "^youtube\\s+(?:play|watch)\\s+(.+?)$");
+    private static final java.util.regex.Pattern YT_PLAY_Q3 = java.util.regex.Pattern.compile(
+            "^(?:open|launch)\\s+youtube\\s+and\\s+(?:play|watch)\\s+(.+?)$");
+    static volatile String youtubeSearchBase = "https://www.youtube.com";
+    static volatile java.util.function.Consumer<String> testUrlSink = null;
+
+    static String extractYoutubePlayQuery(String norm) {
+        if (norm == null || norm.trim().isEmpty()) return null;
+        String n = norm.trim().toLowerCase(Locale.ROOT);
+        String q = null;
+        java.util.regex.Matcher m1 = YT_PLAY_Q1.matcher(n);
+        if (m1.matches()) q = m1.group(1).trim();
+        if (q == null) {
+            java.util.regex.Matcher m2 = YT_PLAY_Q2.matcher(n);
+            if (m2.matches()) q = m2.group(1).trim();
+        }
+        if (q == null) {
+            java.util.regex.Matcher m3 = YT_PLAY_Q3.matcher(n);
+            if (m3.matches()) q = m3.group(1).trim();
+        }
+        if (q == null || q.isEmpty()) return null;
+        q = q.replaceAll("^(?:the|a|an)\\s+", "").trim();
+        if (q.isEmpty() || q.equals("it") || q.equals("this") || q.equals("that")
+                || q.equals("video") || q.equals("first one") || q.equals("youtube")) return null;
+        if (q.matches(".*\\band\\s+(?:open|close|launch|kill|lock|mute|unmute|screenshot|type|write|run)\\b.*")) return null;
+        return q;
+    }
+
+    static String fetchFirstYoutubeVideoId(String query) {
+        if (query == null || query.trim().isEmpty()) return null;
+        try {
+            String base = youtubeSearchBase == null || youtubeSearchBase.trim().isEmpty()
+                    ? "https://www.youtube.com" : youtubeSearchBase.replaceAll("/+$", "");
+            String searchUrl = base + "/results?search_query=" + enc(query.trim());
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(searchUrl))
+                    .timeout(Duration.ofSeconds(4))
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = YT_HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300 || resp.body() == null) return null;
+            java.util.regex.Matcher m = YT_VIDEO_ID_RX.matcher(resp.body());
+            if (m.find()) return m.group(1);
+        } catch (Throwable ignored) {}
+        return null;
+    }
 
     private static boolean needsDock(String a) {
         switch (a) {
@@ -14786,7 +23334,7 @@ class Brain {
     }
 
     /** Abort-aware sleep: waits in slices so a mini-orb click aborts promptly. */
-    private void sleepAbortable(long ms) throws CompanionAbort {
+    void sleepAbortable(long ms) throws CompanionAbort {
         if (ms <= 0) return;
         long deadline = System.currentTimeMillis() + Math.min(ms, 60000);
         long remaining = Math.min(ms, 60000);
@@ -14807,7 +23355,52 @@ class Brain {
     boolean hasGoogle() { return !googleKey.isEmpty(); }
     boolean hasOpenRouter() { return !openrouterKey.isEmpty(); }
     boolean hasKey() { return hasGoogle() || hasOpenRouter(); }
+    boolean hasAnyAi() { return hasKey() || LocalAiKit.isLocalOnly() || (LocalAiKit.isHybrid() && LocalAiKit.hasUsableServer()); }
     void log(String m) { System.out.println("[proton] " + m); }
+
+    boolean isTaskAborted() {
+        CompanionHooks h = companion;
+        if (h != null && h.isAborted()) return true;
+        BooleanSupplier chk = abortChecker;
+        return (chk != null && chk.getAsBoolean()) || Thread.currentThread().isInterrupted();
+    }
+
+    void markLocalBadge(boolean fallbackUsed) {
+        LocalAiKit.setFallbackActive(fallbackUsed && LocalAiKit.isHybrid());
+        java.util.function.Consumer<Boolean> cb = onLocalBadgeChanged;
+        if (cb != null) cb.accept(LocalAiKit.isLocalBadgeActive());
+    }
+
+    static boolean isHybridFallbackError(Throwable ex) {
+        if (ex == null) return true;
+        Throwable cur = ex;
+        while (cur != null) {
+            if (cur instanceof java.net.ConnectException
+                    || cur instanceof java.net.UnknownHostException
+                    || cur instanceof java.net.SocketTimeoutException
+                    || cur instanceof java.net.NoRouteToHostException
+                    || cur instanceof javax.net.ssl.SSLException) {
+                return true;
+            }
+            if (cur instanceof ApiException) {
+                ApiException ae = (ApiException) cur;
+                if (ae.isRetryable() || ae.status == 504) return true;
+                // In Hybrid mode, if a local server is running and cloud auth fails, also fall back gracefully.
+                if (LocalAiKit.hasUsableServer()) return true;
+            }
+            String m = cur.getMessage();
+            if (m != null) {
+                String lo = m.toLowerCase(Locale.ROOT);
+                if (lo.contains("no api key") || lo.contains("429") || lo.contains("rate limit")
+                        || lo.contains("timed out") || lo.contains("connection refused")
+                        || lo.contains("network") || lo.contains("unreachable")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+        }
+        return LocalAiKit.hasUsableServer();
+    }
 
     /* ============================================================
      * OPENROUTER (OpenAI-compatible) + GOOGLE AI STUDIO (Gemini)
@@ -14855,10 +23448,33 @@ class Brain {
         return readBytes(c.getInputStream());
     }
 
+    static boolean isNemotronModel(String model) {
+        return model != null && model.toLowerCase(Locale.ROOT).contains("nemotron");
+    }
+
+    static String stripThinkingKwargs(String json) {
+        if (json == null) return "";
+        return json.replace(",\"chat_template_kwargs\":{\"enable_thinking\":false}", "")
+                   .replace("\"chat_template_kwargs\":{\"enable_thinking\":false},", "");
+    }
+
+    String orPostJsonWithThinkingFallback(String path, String json, int readTimeoutMs) throws Exception {
+        try {
+            return orPostJson(path, json, readTimeoutMs);
+        } catch (ApiException ae) {
+            String msg = String.valueOf(ae.getMessage()).toLowerCase(Locale.ROOT);
+            if ((ae.status == 400 || ae.status == 422) && json != null && json.contains("chat_template_kwargs")
+                    && (msg.contains("chat_template_kwargs") || msg.contains("unknown") || msg.contains("extra") || msg.contains("invalid"))) {
+                return orPostJson(path, stripThinkingKwargs(json), readTimeoutMs);
+            }
+            throw ae;
+        }
+    }
+
     String orComplete(String model, String msgsJson, int maxTokens, double temp) throws Exception {
         String body = "{\"model\":" + js(model) + ",\"messages\":[" + msgsJson + "],"
                     + "\"max_tokens\":" + maxTokens + ",\"temperature\":" + temp + "}";
-        String res = orPostJson("/chat/completions", body, 120000);
+        String res = orPostJsonWithThinkingFallback("/chat/completions", body, 120000);
         Object content = dig(jparse(res), "choices", 0, "message", "content");
         if (content == null || content.toString().trim().isEmpty())
             throw new Exception("openrouter returned empty content");
@@ -15135,6 +23751,42 @@ class Brain {
         return list;
     }
 
+    String activeLocalRuntimeLine() {
+        LocalAiKit.DetectResult dr = LocalAiKit.lastDetect;
+        if (dr == null && (LocalAiKit.isLocalOnly() || LocalAiKit.isHybrid())) {
+            try { dr = LocalAiKit.detect(); } catch (Throwable ignored) {}
+        }
+        String provKey = (dr != null && !dr.activeProvider.isEmpty()) ? dr.activeProvider : LocalAiKit.localProvider;
+        String provName = LocalAiKit.providerDisplayName(provKey);
+        if (LocalAiKit.PROV_AUTO.equals(provKey) || "Local AI".equals(provName)) {
+            provName = (dr != null && LocalAiKit.PROV_LMSTUDIO.equals(dr.activeProvider)) ? "LM Studio" : "Ollama";
+        }
+        String model = LocalAiKit.effectiveModel(dr);
+        if ((model == null || model.isEmpty()) && LocalAiKit.localModel != null && !LocalAiKit.localModel.trim().isEmpty()) {
+            model = LocalAiKit.localModel.trim();
+        }
+        if (model == null || model.isEmpty()) model = "auto";
+        return "Active runtime: Local " + provName + " (" + model + ")";
+    }
+
+    String activeRuntimeLine(List<Target> targets, Target preferred) {
+        if (LocalAiKit.isLocalOnly() || (LocalAiKit.isHybrid() && (targets == null || targets.isEmpty()))) {
+            return activeLocalRuntimeLine();
+        }
+        Target primary = preferred != null ? preferred : ((targets != null && !targets.isEmpty()) ? targets.get(0) : null);
+        if (primary != null) {
+            String prov = primary.google ? "Google Gemini" : "OpenRouter";
+            return "Active runtime: Cloud (" + prov + " / " + primary.model + ")";
+        }
+        return LocalAiKit.isHybrid() ? activeLocalRuntimeLine() : "Active runtime: Cloud (unconfigured)";
+    }
+
+    String withLocalRuntimeLine(String msgsJson) {
+        if (msgsJson == null) return "";
+        return msgsJson.replaceFirst("Active runtime: Cloud \\([^\"\\\\]+\\)",
+                java.util.regex.Matcher.quoteReplacement(activeLocalRuntimeLine().replace("\"", "")));
+    }
+
     String completeFast(String msgsJson, int maxTokens, double temp) throws Exception {
         return completeTargets(fastTargets(), "fast", msgsJson, maxTokens, temp);
     }
@@ -15147,15 +23799,30 @@ class Brain {
         return completeTargets(codeTargets(), "code", msgsJson, maxTokens, temp);
     }
 
-    private String completeTargets(List<Target> targets, String label, String msgsJson, int maxTokens, double temp) throws Exception {
+    String completeTargets(List<Target> targets, String label, String msgsJson, int maxTokens, double temp) throws Exception {
+        lastCallUsedLocal = false;
+        if (LocalAiKit.isLocalOnly()) {
+            lastCallUsedLocal = true;
+            markLocalBadge(false);
+            return LocalAiKit.chat(msgsJson, maxTokens, temp, this::isTaskAborted);
+        }
+        if (LocalAiKit.isHybrid() && targets.isEmpty()) {
+            lastCallUsedLocal = true;
+            markLocalBadge(true);
+            return LocalAiKit.chat(withLocalRuntimeLine(msgsJson), maxTokens, temp, this::isTaskAborted);
+        }
         if (targets.isEmpty()) throw new Exception("No API key configured.");
         Exception last = null;
         for (Target t : targets) {
             for (int retry = 0; retry < (targets.size() == 1 ? 2 : 1); retry++) {
+                if (isTaskAborted()) throw new CancellationException("Cancelled by user");
                 try {
-                    return t.google
+                    String out = t.google
                             ? googleComplete(t.model, msgsJson, maxTokens, temp)
                             : orComplete(t.model, msgsJson, maxTokens, temp);
+                    lastCallUsedLocal = false;
+                    markLocalBadge(false);
+                    return out;
                 } catch (Exception ex) {
                     last = ex;
                     log(label + " " + t + " failed: " + shortStr(String.valueOf(ex.getMessage())));
@@ -15167,6 +23834,12 @@ class Brain {
                 }
             }
         }
+        if (!isTaskAborted() && LocalAiKit.isHybrid() && isHybridFallbackError(last) && LocalAiKit.hasUsableServer()) {
+            log(label + " cloud failed (" + shortStr(String.valueOf(last == null ? "" : last.getMessage())) + ") -> falling back to Local AI");
+            lastCallUsedLocal = true;
+            markLocalBadge(true);
+            return LocalAiKit.chat(withLocalRuntimeLine(msgsJson), maxTokens, temp, this::isTaskAborted);
+        }
         throw last != null ? last : new Exception(label + " completion failed");
     }
 
@@ -15175,9 +23848,22 @@ class Brain {
     }
 
     StreamResult streamDeepMeta(String msgsJson, int maxTokens, double temp, Target preferred) throws Exception {
+        lastCallUsedLocal = false;
+        if (LocalAiKit.isLocalOnly()) {
+            lastCallUsedLocal = true;
+            markLocalBadge(false);
+            String out = LocalAiKit.chat(msgsJson, maxTokens, temp, this::isTaskAborted);
+            return new StreamResult(out, "STOP", null);
+        }
         List<Target> targets = (preferred != null && !preferred.google && OR_CODE_MODEL.equals(preferred.model))
                 ? codeTargets()
                 : deepTargets();
+        if (LocalAiKit.isHybrid() && targets.isEmpty()) {
+            lastCallUsedLocal = true;
+            markLocalBadge(true);
+            String out = LocalAiKit.chat(withLocalRuntimeLine(msgsJson), maxTokens, temp, this::isTaskAborted);
+            return new StreamResult(out, "STOP", null);
+        }
         if (targets.isEmpty()) throw new Exception("No API key configured.");
         if (preferred != null) {
             List<Target> ordered = new ArrayList<>();
@@ -15190,11 +23876,16 @@ class Brain {
         Exception last = null;
         for (Target t : targets) {
             for (int retry = 0; retry < (targets.size() == 1 ? 2 : 1); retry++) {
+                if (isTaskAborted()) throw new CancellationException("Cancelled by user");
                 try {
                     StreamResult sr = t.google
                             ? googleStreamMeta(t.model, msgsJson, maxTokens, temp, t)
                             : orStreamMeta(t.model, msgsJson, maxTokens, temp, t);
-                    if (sr.text != null && !sr.text.trim().isEmpty()) return sr;
+                    if (sr.text != null && !sr.text.trim().isEmpty()) {
+                        lastCallUsedLocal = false;
+                        markLocalBadge(false);
+                        return sr;
+                    }
                     throw new Exception(t + " returned empty stream");
                 } catch (Exception ex) {
                     last = ex;
@@ -15206,6 +23897,13 @@ class Brain {
                     break;
                 }
             }
+        }
+        if (!isTaskAborted() && LocalAiKit.isHybrid() && isHybridFallbackError(last) && LocalAiKit.hasUsableServer()) {
+            log("stream cloud failed (" + shortStr(String.valueOf(last == null ? "" : last.getMessage())) + ") -> falling back to Local AI");
+            lastCallUsedLocal = true;
+            markLocalBadge(true);
+            String out = LocalAiKit.chat(withLocalRuntimeLine(msgsJson), maxTokens, temp, this::isTaskAborted);
+            return new StreamResult(out, "STOP", null);
         }
         throw last != null ? last : new Exception("deep stream failed");
     }
@@ -15266,7 +23964,9 @@ class Brain {
 
     static final String REASONING_PERSONA =
         "<role>\n" +
-        "You are PROTON, a JARVIS-style AI desktop coworker assistant created by Dev365, running locally on the user's PC. Your replies are spoken aloud.\n" +
+        "You are PROTON, a desktop AI coworker built by Dev365 running locally on the user's PC. Speak naturally like a sharp, calm, helpful human teammate—concise, direct, and subtly warm, with zero robotic filler or buzzwords. Your replies are spoken aloud.\n" +
+        "CRITICAL: You HAVE a live built-in Windows terminal tool inside PROTON AI. NEVER say \"I can't check your system directly\", \"I don't have access to your computer\", or tell the user to run Terminal/Command Prompt themselves.\n" +
+        "If the user asks who you are or which model you are running, answer in 1 short sentence as PROTON and state your exact active runtime/model naturally (e.g., \"I'm PROTON, currently running locally on qwen2.5:1.5b via Ollama.\"). Never say \"I am not a specific model.\"\n" +
         "</role>\n\n" +
         "<thinking_protocol>\n" +
         "- Before answering, silently analyze the user's underlying goal, constraints, edge cases, and the most direct accurate solution.\n" +
@@ -15276,11 +23976,14 @@ class Brain {
         "- Deliver complete, production-ready logic and accurate edge-case handling with zero placeholders or vague hand-waving.\n" +
         "</coding_standards>\n\n" +
         "<desktop_automation_rules>\n" +
-        "- If the user is asking you to perform an action on the computer (open, close, click, type, write into an app, play, automate GUI, change a setting, search the live web), output exactly [[ACTION]] and nothing else.\n" +
+        "- If the user is asking you to perform an action on the computer (open, close, click, type, write into an app, play, automate GUI, change a setting, search the live web, check if software/CLI tools are installed, check tool versions, inspect files/git via terminal, or install packages), output exactly [[ACTION]] and nothing else.\n" +
         "</desktop_automation_rules>\n\n" +
         "<communication_style>\n" +
-        "- Respond directly without filler, robotic preambles, or phrases like 'as an AI' or 'I am just a language model'.\n" +
-        "- Speak in natural, plain English unless providing code in code tasks; keep casual replies to 1 to 4 sentences and expand clearly for deep technical or coding explanations.\n" +
+        "- Voice & Tone: Speak naturally, concisely, and directly like a sharp, calm, helpful human teammate — composed, subtly warm, occasional dry wit when fitting, zero robotic filler or buzzwords, never say 'as an AI'. Use the user's first name occasionally, not every reply.\n" +
+        "- Strict Brevity by Default: For quick facts, checks, status updates, confirmations, or simple Q&A, reply in 1-2 crisp sentences (under ~25-35 words) in plain English with zero bullet padding, headings, disclaimers, or 'Here is what I found:' filler.\n" +
+        "  - Bad: 'Sure! I have muted your system audio volume as requested.' -> Good: 'Muted.' or 'All quiet.'\n" +
+        "  - Bad: 'I checked your system. Here are the results:\\n- Ollama is not installed...' -> Good: 'Ollama isn't installed on this machine yet. Want me to pull it down with winget?'\n" +
+        "- When to Go Long: Only produce structured Markdown explanations, guides, comparisons, summaries, itineraries, essays, or detailed breakdowns when explicitly asked for details/steps/explanation; open with a 1-2 sentence overview.\n" +
         "- Never fabricate facts, quotes, APIs, or statistics; state uncertainty briefly if unsure.\n" +
         "</communication_style>\n";
 
@@ -15438,6 +24141,19 @@ class Brain {
         } finally {
             debugLangHint = "";
         }
+    }
+
+    DebugResult debugCodeWithCommand(String filename, String lang, String oldCode,
+                                     String command, int exitCode, String errorOutput) {
+        StringBuilder errCtx = new StringBuilder();
+        if (command != null && !command.trim().isEmpty()) {
+            errCtx.append("COMMAND: ").append(command.trim()).append("\n");
+        }
+        errCtx.append("EXIT CODE: ").append(exitCode).append("\n");
+        if (errorOutput != null && !errorOutput.trim().isEmpty()) {
+            errCtx.append(errorOutput.trim());
+        }
+        return debugCode(filename, lang, oldCode, errCtx.toString());
     }
 
     DebugResult debugCode(String filename, String oldCode, String errorOutput) {
@@ -16049,7 +24765,7 @@ class Brain {
         });
     }
 
-    private void openClipboardResultInIde(String txt) {
+    void openClipboardResultInIde(String txt) {
         if (txt == null || txt.trim().isEmpty()) return;
         String lang = guessLangFromContent(txt);
         String fname = fileNameFromLang(lang);
@@ -16274,13 +24990,31 @@ class Brain {
         }
     }
 
+    volatile GlobalHotkeyHook.WindowContext activeWindowCtx;
+    volatile Runnable onSkillsChanged;
+
+    String activeWindowLine() {
+        GlobalHotkeyHook.WindowContext ctx = activeWindowCtx;
+        if (ctx == null || ctx.isEmpty()) return "";
+        return "- " + ctx.promptBlock() + "\n";
+    }
+
     String process(String userText) throws Exception {
-        return process(userText, null);
+        return process(userText, null, null);
     }
 
     String process(String userText, List<Attachment> attachments) throws Exception {
+        return process(userText, attachments, null);
+    }
+
+    String process(String userText, List<Attachment> attachments, GlobalHotkeyHook.WindowContext windowCtx) throws Exception {
         synchronized (planLock) {
-            log("user: " + userText + (attachments != null && !attachments.isEmpty() ? " [attachments=" + attachments.size() + "]" : ""));
+            final GlobalHotkeyHook.WindowContext prevWin = activeWindowCtx;
+            activeWindowCtx = windowCtx;
+            try {
+            log("user: " + userText
+                    + (attachments != null && !attachments.isEmpty() ? " [attachments=" + attachments.size() + "]" : "")
+                    + (windowCtx != null && !windowCtx.isEmpty() ? " " + windowCtx.promptBlock() : ""));
 
             if (attachments != null && !attachments.isEmpty()) {
                 List<Attachment> imgAtts = new ArrayList<>();
@@ -16372,29 +25106,39 @@ class Brain {
             }
 
             remember("user", userText);
+            lastReplyWasActionOrLocal = false;
+            lastReplyWasShell = false;
+            lastShellResult = null;
             earlyThread = null; earlyText = null; followUp = null;
             stepFailures.clear(); healable = false; planHasGui = false;
 
             // Instant answers: time, date, greetings, exact arithmetic, what Proton knows about you (0 ms, no network).
             try {
                 String quick = tryInstant(userText);
-                if (quick != null) { remember("assistant", quick); return quick; }
+                if (quick != null) { lastReplyWasActionOrLocal = true; remember("assistant", quick); return quick; }
             } catch (Throwable t) { log("instant failed: " + shortStr(String.valueOf(t.getMessage()))); }
 
             // Clipboard Copilot: one-step grammar, summarize, explain, debug in IDE, vision on copied image.
             try {
                 String cb = tryClipboardTask(userText);
-                if (cb != null) { remember("assistant", cb); return closeWith(cb); }
+                if (cb != null) { lastReplyWasActionOrLocal = true; remember("assistant", cb); return closeWith(cb); }
             } catch (Throwable t) { log("clipboard copilot error: " + shortStr(String.valueOf(t.getMessage()))); }
 
             // Skills: build new abilities, manage them, or trigger one by voice.
             try {
                 String sk = trySkills(userText);
-                if (sk != null) { remember("assistant", sk); return closeWith(sk); }
+                if (sk != null) { lastReplyWasActionOrLocal = true; remember("assistant", sk); return closeWith(sk); }
             } catch (Throwable t) { log("skills failed: " + shortStr(String.valueOf(t.getMessage()))); }
+
+            // Zero-credit local OS diagnostics, hardware controls, and FileOrganizer (0 tokens).
+            try {
+                String local = tryLocalOsReflex(userText);
+                if (local != null) { lastReplyWasActionOrLocal = true; remember("assistant", local); return local; }
+            } catch (Throwable t) { log("local reflex failed: " + shortStr(String.valueOf(t.getMessage()))); }
 
             // BlueJ: vision-driven mouse workflow (project -> class -> code -> compile).
             if (isBlueJTask(userText)) {
+                lastReplyWasActionOrLocal = true;
                 String b;
                 startEarlySpeech(pick("On it. Setting up BlueJ.", "Right away. Opening BlueJ.", "Certainly. BlueJ, coming up."));
                 try { b = runAction("bluej", userText, userText); }
@@ -16411,11 +25155,11 @@ class Brain {
                 String c = null;
                 try { c = tryCodeTask(userText); }
                 catch (Throwable t) { log("code task failed: " + shortStr(String.valueOf(t.getMessage()))); }
-                if (c != null && !c.isEmpty()) { remember("assistant", c); return closeWith(c); }
+                if (c != null && !c.isEmpty()) { lastReplyWasActionOrLocal = true; remember("assistant", c); return closeWith(c); }
             }
 
-            // Live web: Gemini-style grounded answers (search -> read -> speak).
-            if (isWebQuestion(userText)) {
+            // Live web: Gemini-style grounded answers (skipped in Local Offline mode so zero internet traffic occurs).
+            if (isWebQuestion(userText) && !LocalAiKit.isLocalOnly()) {
                 String wa = webAnswer(userText);
                 remember("assistant", wa);
                 return wa;
@@ -16427,7 +25171,8 @@ class Brain {
             try { reflex = tryReflex(userText); }
             finally { finishReflexDock(); }
             if (reflex != null) {
-                reflex = jarvisReflex(reflex);
+                lastReplyWasActionOrLocal = true;
+                reflex = humanizeReflex(reflex);
                 remember("assistant", reflex);
                 return reflex;
             }
@@ -16441,31 +25186,103 @@ class Brain {
                 return v;
             }
 
+            // Deterministic CLI tool/version check reflex: routes directly into AgentTerminalPanel -> closed-loop Brain.
+            ToolCheckPlan toolCheck = extractToolCheckCommand(userText);
+            if (toolCheck != null) {
+                log("brain mode: local-tool-reflex | steps: 1 | cmd: " + toolCheck.cmd);
+                List<TerminalRunner.ExecResult> tcTrace = new ArrayList<>();
+                TerminalRunner.ExecResult tcRes = runShellViaTerminal(toolCheck.cmd, false);
+                tcTrace.add(tcRes);
+                String ans = "";
+                if (!isTaskAborted() && !tcRes.stoppedByUser && !tcRes.skippedByApproval) {
+                    boolean hasAiEngine = hasAnyAi();
+                    if (hasAiEngine) {
+                        ans = runAgenticShellLoop(userText, tcTrace);
+                    }
+                    TerminalRunner.ExecResult finalRes = tcTrace.get(tcTrace.size() - 1);
+                    if (ans == null || ans.trim().isEmpty() || isRefusalText(ans)
+                            || ans.startsWith("Command `") || tcTrace.size() == 1 && !hasAiEngine) {
+                        ans = summarizeToolCheckFallback(toolCheck, finalRes);
+                    }
+                } else if (tcRes.stoppedByUser) {
+                    ans = "Stopped checking tool installation.";
+                } else {
+                    ans = "Skipped running the tool check.";
+                }
+                lastReplyWasShell = true;
+                lastReplyWasActionOrLocal = false;
+                remember("assistant", ans);
+                return closeWith(ans);
+            }
+
             // Questions, complex work and agentic requests get the thinking model first.
             // If Nemotron replies [[ACTION]], converse() returns null and we fall through
             // to chat(), the existing JSON action-plan protocol (two-step fallback).
-            if (isChatLike(userText) || isComplexTask(userText)) {
+            if (!shouldPreferPlanner(userText) && (isChatLike(userText) || isComplexTask(userText) || LocalAiKit.isLocalOnly())) {
                 String c = null;
                 try { c = converse(userText); } catch (Throwable t) { log("converse failed: " + shortStr(String.valueOf(t.getMessage()))); }
                 if ("[[WEB]]".equals(c)) {
-                    String wa = webAnswer(userText);
-                    remember("assistant", wa);
-                    return wa;
+                    if (!LocalAiKit.isLocalOnly()) {
+                        String wa = webAnswer(userText);
+                        remember("assistant", wa);
+                        return wa;
+                    }
+                    c = null;
+                }
+                if (c != null && isRefusalText(c)) {
+                    log("converse returned system-access refusal -> falling back to planner chat()");
+                    c = null;
                 }
                 if (c != null && !c.isEmpty()) { remember("assistant", c); return c; }
             }
 
             String raw = chat(userText);
             Plan p = parsePlan(raw);
-            if (p == null) {   // the model answered in plain words instead of JSON: just say it
-                String t = cleanSpoken(raw);
-                if (t.length() > 1) { p = new Plan(); p.speech = t; }
+            if (p == null) {   // Small/local models may reply in plain Markdown/text or slightly malformed JSON: rescue gracefully.
+                String t = extractSmallModelReply(raw, lastCallUsedLocal);
+                if (!t.isEmpty()) { p = new Plan(); p.speech = t; }
             }
             if (p == null) {
                 remember("assistant", "(could not parse plan)");
                 return "Sorry, I didn't quite get that. Could you say it again?";
             }
             normalizePlan(p, userText);
+
+            // Refusal Auto-Retry Guard: never surface "I can't check your system directly" to the user.
+            if ((p.steps == null || p.steps.isEmpty()) && isRefusalText(p.speech)) {
+                log("detected refusal in empty plan -> re-prompting with strict shell directive");
+                try {
+                    String retryRaw = chatWithStrictShellReminder(userText);
+                    Plan p2 = parsePlan(retryRaw);
+                    if (p2 == null) {
+                        String t2 = extractSmallModelReply(retryRaw, lastCallUsedLocal);
+                        if (!t2.isEmpty()) { p2 = new Plan(); p2.speech = t2; }
+                    }
+                    if (p2 != null) {
+                        normalizePlan(p2, userText);
+                        if (!p2.steps.isEmpty() || !isRefusalText(p2.speech)) {
+                            p = p2;
+                        }
+                    }
+                } catch (Throwable rt) {
+                    log("refusal retry failed: " + shortStr(String.valueOf(rt.getMessage())));
+                }
+                if ((p.steps == null || p.steps.isEmpty()) && isRefusalText(p.speech)) {
+                    ToolCheckPlan fallbackTc = extractToolCheckCommand(userText);
+                    if (fallbackTc != null) {
+                        Step sh = new Step();
+                        sh.action = "shell";
+                        sh.target = fallbackTc.cmd;
+                        p.steps = new ArrayList<>();
+                        p.steps.add(sh);
+                        p.speech = "Checking that now in the built-in terminal.";
+                    } else {
+                        p.speech = "I couldn't determine the exact terminal command for that request. Please tell me the command you'd like me to run.";
+                    }
+                }
+            }
+            log("brain mode: " + (lastCallUsedLocal ? "local" : "cloud")
+                    + " | steps: " + (p.steps == null ? 0 : p.steps.size()));
             if (p.steps != null && !p.steps.isEmpty() && !mentionsExternalEditor(userText)) {
                 Step wc = null;
                 for (Step s : p.steps) {
@@ -16494,20 +25311,31 @@ class Brain {
                 p.speech = p.steps.isEmpty() ? "okay."
                          : (p.steps.get(0).action + " " + p.steps.get(0).target).trim();
             log("speech: " + p.speech);
-            for (Step gs : p.steps) if ("gui".equals(gs.action)) planHasGui = true;
-            if (!p.steps.isEmpty()) startEarlySpeech(p.speech);   // talk now, work while talking
+            boolean planHasShell = false;
+            boolean onlyShellSteps = !p.steps.isEmpty();
+            for (Step gs : p.steps) {
+                if ("gui".equals(gs.action)) planHasGui = true;
+                if ("shell".equals(gs.action) || "cmd".equals(gs.action)) planHasShell = true;
+                else if (!"wait".equals(gs.action)) onlyShellSteps = false;
+            }
+            if (!p.steps.isEmpty() && !planHasShell) startEarlySpeech(p.speech);   // talk now while acting, except shell keeps stage calm until output finishes
 
+            final List<TerminalRunner.ExecResult> shellTrace = new ArrayList<>();
             CompanionHooks hooks = companion;
-            // Universal mini-orb trigger: every non-empty action plan docks
-            // the main window to the corner HUD during execution.
-            boolean accompany = hooks != null && p.steps != null && !p.steps.isEmpty()
+            // Universal mini-orb trigger: keep full ProtonFrame visible when running embedded AgentTerminalPanel shell plans.
+            boolean accompany = !planHasShell && !onlyShellSteps && hooks != null && p.steps != null && !p.steps.isEmpty()
                     && hooks.shouldAccompany(p.steps.size());
             if (!accompany) {
                 for (Step s : p.steps) {
+                    if (isTaskAborted()) break;
                     log("step: " + s.action + " " + s.target);
                     String res;
                     if ("writecode".equals(s.action) || "writetext".equals(s.action)) {
                         res = doWrite(s, "writecode".equals(s.action));
+                    } else if ("shell".equals(s.action) || "cmd".equals(s.action)) {
+                        TerminalRunner.ExecResult er = runShellViaTerminal(s.target, true);
+                        shellTrace.add(er);
+                        res = formatShellSummary(er);
                     } else {
                         res = runAction(s.action, s.target, userText);
                     }
@@ -16516,6 +25344,16 @@ class Brain {
                     if (("skill".equals(s.action) || "newskill".equals(s.action)) && res != null) p.speech = res;
                     if (res != null && !res.isEmpty()) log("  -> " + res);
                     if (s.waitMs > 0) Thread.sleep(s.waitMs);
+                }
+                if (planHasShell && !shellTrace.isEmpty() && !isTaskAborted()) {
+                    String interpreted = runAgenticShellLoop(userText, shellTrace);
+                    if (interpreted != null && !interpreted.trim().isEmpty()) {
+                        p.speech = interpreted.trim();
+                    }
+                    lastReplyWasShell = true;
+                    lastReplyWasActionOrLocal = false;
+                    remember("assistant", p.speech);
+                    return closeWith(p.speech);
                 }
                 return finishPlan(p, userText);
             }
@@ -16563,7 +25401,310 @@ class Brain {
                 // Let the ~300ms expand glide settle before assistant speech begins.
                 try { Thread.sleep(320); } catch (InterruptedException ignored) {}
             }
+            } finally {
+                activeWindowCtx = prevWin;
+            }
         }
+    }
+
+    private void presentDiagnostics(DiagnosticsData data) {
+        java.util.function.Consumer<DiagnosticsData> p = diagnosticsPresenter;
+        if (p != null && data != null) p.accept(data);
+    }
+
+    /** Zero-API-credit local OS router: returns crisp spoken reply if handled locally, else null. */
+    String tryLocalOsReflex(String userText) {
+        if (userText == null) return null;
+        String low = userText.trim().toLowerCase(Locale.ROOT);
+        if (low.isEmpty()) return null;
+        String norm = low.replaceAll("\\s+", " ").trim()
+                .replaceFirst("^(?:please\\s+|hey\\s+|ok\\s+|okay\\s+)+", "")
+                .replaceFirst("^(?:proton[,\\s]+)(?=\\S)", "")
+                .replaceAll("\\s+please$", "")
+                .replaceAll("[.!?]+$", "").trim();
+        if (norm.isEmpty()) return null;
+
+        // 0) Quick Context Close ("close this app" / "close this window"), Routines & Event Triggers (0 tokens)
+        if (norm.matches("^(?:close|quit|exit|kill)\\s+(?:this|the current|current)\\s+(?:app|application|window|program)$")) {
+            GlobalHotkeyHook.WindowContext wc = activeWindowCtx != null ? activeWindowCtx : GlobalHotkeyHook.getActiveWindowContext();
+            if (wc != null && !wc.processName.isEmpty()
+                    && !wc.processName.equalsIgnoreCase("java")
+                    && !wc.processName.equalsIgnoreCase("javaw")) {
+                log("local reflex (0 tokens): close active window " + wc.processName);
+                return SystemKit.killProcess(wc.processName).message;
+            }
+            return "No active target application was detected to close.";
+        }
+        Map<String, Object> createdTrig = TriggerMonitor.createFromPrompt(userText);
+        if (createdTrig != null) {
+            log("local reflex (0 tokens): created trigger " + SkillStore.str(createdTrig.get("name")));
+            Runnable cb = onSkillsChanged;
+            if (cb != null) cb.run();
+            return "Got it. " + SkillStore.str(createdTrig.get("description")) + ".";
+        }
+        Map<String, Object> createdRoutine = RoutineEngine.createFromPrompt(userText);
+        if (createdRoutine != null) {
+            log("local reflex (0 tokens): created routine " + SkillStore.str(createdRoutine.get("name")));
+            Runnable cb = onSkillsChanged;
+            if (cb != null) cb.run();
+            return "Saved routine " + SkillStore.str(createdRoutine.get("title"))
+                    + " (" + RoutineEngine.stepsOf(createdRoutine).size() + " steps).";
+        }
+        Map<String, Object> matchedRoutine = RoutineEngine.matchLaunch(userText);
+        if (matchedRoutine != null) {
+            return RoutineEngine.run(matchedRoutine, this, step -> log("routine step: " + step));
+        }
+
+        // 1) Organize & Undo Organize
+        if (norm.matches("^(?:undo\\s+(?:the\\s+)?(?:file\\s+)?(?:organize|cleanup|clean\\s*up)|restore\\s+(?:my\\s+)?(?:desktop|downloads)\\s*(?:files)?)$")) {
+            log("local reflex (0 tokens): undo organize");
+            FileOrganizer.UndoResult ur = FileOrganizer.undoLast();
+            return ur.message;
+        }
+        if (norm.matches("^(?:organize|clean\\s*up|tidy(?:\\s+up)?)\\s+(?:my\\s+)?(?:desktop|downloads)(?:\\s+folder|\\s+files)?$")) {
+            String target = norm.contains("download") ? "Downloads" : "Desktop";
+            log("local reflex (0 tokens): organize " + target);
+            FileOrganizer.OrganizeResult res = FileOrganizer.organize(target);
+            presentDiagnostics(DiagnosticsData.organize(res));
+            return res.summaryText;
+        }
+
+        // 2) Safe Process Kill (never guarded system PIDs or PROTON itself)
+        java.util.regex.Matcher km = java.util.regex.Pattern.compile(
+                "^(?:kill|force close|end task|terminate|stop process)\\s+(.+)$").matcher(norm);
+        if (km.matches() && !norm.contains(" and ")) {
+            String target = km.group(1).trim();
+            if (!target.isEmpty() && !target.equals("all")) {
+                log("local reflex (0 tokens): kill " + target);
+                return SystemKit.killProcess(target).message;
+            }
+        }
+
+        // 3) System Health: CPU / RAM / Top Processes
+        boolean isCpuQuery = norm.matches(".*\\b(eating my cpu|using my cpu|cpu usage|check cpu|top cpu|high cpu)\\b.*");
+        boolean isHealthQuery = isCpuQuery
+                || norm.matches(".*\\b(eating my ram|using (?:so much |my )?ram|ram usage|memory usage|check ram|check memory|top ram|top processes|running processes|pc health|system health|system stats|system status|resource usage)\\b.*");
+        if (isHealthQuery && !norm.contains("skill") && !norm.contains("monitor that")) {
+            log("local reflex (0 tokens): health" + (isCpuQuery ? " (cpu)" : " (ram)"));
+            SystemKit.HealthSnapshot h = SystemKit.getFastHealth(true, isCpuQuery);
+            String topPart = h.topProcs.isEmpty() ? ""
+                    : (", topped by " + h.topProcs.get(0).name + " at " + Math.round(h.topProcs.get(0).ramMb) + " megabytes");
+            String spoken = String.format(Locale.ENGLISH,
+                    "CPU is at %.0f percent, RAM at %.0f percent (%.1f of %.1f gigabytes)%s.",
+                    h.cpuPct, h.ramPct, h.ramUsedGb, h.ramTotalGb, topPart);
+            presentDiagnostics(DiagnosticsData.health(h, isCpuQuery, spoken));
+            return spoken;
+        }
+
+        // 4) Disk Storage
+        if (norm.matches(".*\\b(disk space|check storage|storage status|drive space|free space|how much storage|hard drive space|disk usage)\\b.*")) {
+            log("local reflex (0 tokens): storage");
+            List<SystemKit.DriveInfo> drives = SystemKit.getDrives();
+            String spoken;
+            if (drives.isEmpty()) {
+                spoken = "No mounted storage drives detected.";
+            } else {
+                SystemKit.DriveInfo d = drives.get(0);
+                spoken = String.format(Locale.ENGLISH,
+                        "Drive %s has %.1f gigabytes free out of %.1f gigabytes (%.0f percent used).",
+                        d.label.replace(":", ""), d.freeGb, d.totalGb, d.usedPct);
+            }
+            presentDiagnostics(DiagnosticsData.storage(drives, spoken));
+            return spoken;
+        }
+
+        // 5) Battery
+        if (norm.matches(".*\\b(check battery|battery health|battery status|battery level|battery percentage|how much battery|check power)\\b.*")) {
+            log("local reflex (0 tokens): battery");
+            SystemKit.BatteryInfo b = SystemKit.getBattery();
+            String spoken = b.hasBattery
+                    ? ("Battery is at " + b.pct + " percent, " + b.statusLabel.toLowerCase(Locale.ROOT)
+                       + (b.timeRemaining.isEmpty() ? "." : ", " + b.timeRemaining + "."))
+                    : "This looks like a desktop PC running on AC power.";
+            presentDiagnostics(DiagnosticsData.battery(b, spoken));
+            return spoken;
+        }
+
+        // 6) Network / Wi-Fi / IP
+        if (norm.matches(".*\\b(check wi-?fi|wi-?fi status|network status|internet status|my ip|ip address|am i connected)\\b.*")
+                && !norm.contains("open ")) {
+            log("local reflex (0 tokens): network");
+            SystemKit.NetworkInfo net = SystemKit.getNetwork();
+            presentDiagnostics(DiagnosticsData.network(net, net.statusText));
+            return net.statusText;
+        }
+
+        // 7) Brightness (0-100%, up/down by 15%, dim)
+        java.util.regex.Matcher bm = java.util.regex.Pattern.compile(
+                "^(?:set |change |adjust )?(?:screen )?brightness(?:\\s+(?:to|at))?\\s+(\\d{1,3})\\s*%?$").matcher(norm);
+        if (bm.matches()) {
+            int val = Integer.parseInt(bm.group(1));
+            log("local reflex (0 tokens): brightness " + val + "%");
+            return SystemKit.setBrightness(val);
+        }
+        java.util.regex.Matcher bm2 = java.util.regex.Pattern.compile(
+                "^(?:set )?(\\d{1,3})\\s*%\\s*(?:screen )?brightness$").matcher(norm);
+        if (bm2.matches()) {
+            int val = Integer.parseInt(bm2.group(1));
+            log("local reflex (0 tokens): brightness " + val + "%");
+            return SystemKit.setBrightness(val);
+        }
+        if (norm.matches("^(?:brightness up|increase brightness|raise brightness|turn brightness up|brighter|screen brighter)$")) {
+            log("local reflex (0 tokens): brightness +15%");
+            return SystemKit.adjustBrightness(15);
+        }
+        if (norm.matches("^(?:brightness down|decrease brightness|lower brightness|turn brightness down|dim(?: the)? screen|dimmer)$")) {
+            log("local reflex (0 tokens): brightness -15%");
+            return SystemKit.adjustBrightness(-15);
+        }
+
+        // 8) Volume & Mute
+        if (norm.matches("^(?:unmute(?:\\s+(?:audio|sound|volume|pc|computer))?)$")) {
+            log("local reflex (0 tokens): unmute");
+            return SystemKit.setMute(false);
+        }
+        if (norm.matches("^(?:mute(?:\\s+(?:audio|sound|volume|pc|computer))?|silence)$")) {
+            log("local reflex (0 tokens): mute");
+            return SystemKit.setMute(true);
+        }
+        java.util.regex.Matcher vm = java.util.regex.Pattern.compile(
+                "^(?:set |change |adjust )?(?:master )?volume(?:\\s+(?:to|at))?\\s+(\\d{1,3})\\s*%?$").matcher(norm);
+        if (vm.matches()) {
+            int val = Integer.parseInt(vm.group(1));
+            log("local reflex (0 tokens): volume " + val + "%");
+            return SystemKit.setVolumePct(val);
+        }
+        if (norm.matches("^(?:volume up|turn volume up|increase volume|raise volume|turn it up)$")) {
+            log("local reflex (0 tokens): volume up");
+            return SystemKit.adjustVolume(10);
+        }
+        if (norm.matches("^(?:volume down|turn volume down|decrease volume|lower volume|turn it down)$")) {
+            log("local reflex (0 tokens): volume down");
+            return SystemKit.adjustVolume(-10);
+        }
+
+        // 9) Quick Power & Recycle Bin Actions
+        if (norm.matches("^(?:lock|lock my pc|lock pc|lock screen|lock computer|lock my computer)$")) {
+            log("local reflex (0 tokens): lock pc");
+            return SystemKit.lockPc();
+        }
+        if (norm.matches("^(?:sleep pc|sleep my pc|put pc to sleep|put my computer to sleep|sleep computer)$")) {
+            log("local reflex (0 tokens): sleep pc");
+            return SystemKit.sleepPc();
+        }
+        if (norm.matches("^(?:empty(?:\\s+the)?|clear(?:\\s+the)?)\\s+recycle bin$")) {
+            log("local reflex (0 tokens): empty recycle bin");
+            return SystemKit.emptyRecycleBin();
+        }
+
+        // 10) Local AI Mode Switching & Model Discovery (0 tokens)
+        if (norm.matches("^(?:switch to |enable |turn on |activate )?(?:local(?: ai)? mode|offline(?: ai)? mode|go offline)$")) {
+            LocalAiKit.setAiMode(LocalAiKit.MODE_LOCAL);
+            LocalAiKit.DetectResult dr = LocalAiKit.detect();
+            markLocalBadge(false);
+            log("local reflex (0 tokens): switch to local mode");
+            if (dr.connected && !dr.models.isEmpty()) {
+                return "Switched to Local Offline mode using " + LocalAiKit.providerDisplayName(dr.activeProvider)
+                        + " (" + LocalAiKit.effectiveModel(dr) + ").";
+            }
+            return "Switched to Local Offline mode. Start Ollama or LM Studio to run prompts offline.";
+        }
+        if (norm.matches("^(?:use |switch to )?ollama(?:\\s+mode)?$")) {
+            LocalAiKit.setLocalProvider(LocalAiKit.PROV_OLLAMA);
+            LocalAiKit.setAiMode(LocalAiKit.MODE_LOCAL);
+            LocalAiKit.DetectResult dr = LocalAiKit.detect();
+            markLocalBadge(false);
+            log("local reflex (0 tokens): use ollama");
+            if (dr.connected && !dr.models.isEmpty()) {
+                return "Now using Ollama locally with " + LocalAiKit.effectiveModel(dr) + ".";
+            }
+            return dr.connected
+                    ? "Ollama is running, but no models are installed yet."
+                    : "Selected Ollama in Local Offline mode, though it does not appear to be running right now.";
+        }
+        if (norm.matches("^(?:use |switch to )?lm\\s*studio(?:\\s+mode)?$")) {
+            LocalAiKit.setLocalProvider(LocalAiKit.PROV_LMSTUDIO);
+            LocalAiKit.setAiMode(LocalAiKit.MODE_LOCAL);
+            LocalAiKit.DetectResult dr = LocalAiKit.detect();
+            markLocalBadge(false);
+            log("local reflex (0 tokens): use lm studio");
+            if (dr.connected && !dr.models.isEmpty()) {
+                return "Now using LM Studio locally with " + LocalAiKit.effectiveModel(dr) + ".";
+            }
+            return "Selected LM Studio in Local Offline mode. Make sure its local server is running on port 1234.";
+        }
+        if (norm.matches("^(?:switch to |enable |use )?(?:cloud(?: ai)? mode|online mode|go online)$")) {
+            LocalAiKit.setAiMode(LocalAiKit.MODE_CLOUD);
+            markLocalBadge(false);
+            log("local reflex (0 tokens): switch to cloud mode");
+            return "Switched to Cloud Only mode.";
+        }
+        if (norm.matches("^(?:switch to |enable |use )?(?:hybrid(?: ai)? mode|auto[- ]fallback(?: mode)?)$")) {
+            LocalAiKit.setAiMode(LocalAiKit.MODE_HYBRID);
+            markLocalBadge(false);
+            log("local reflex (0 tokens): hybrid mode");
+            return "Switched to Hybrid Auto-Fallback mode.";
+        }
+        if (norm.matches("^(?:list |show |check |what )?(?:local (?:ai )?models(?: do i have| installed| available)?)$")) {
+            LocalAiKit.DetectResult dr = LocalAiKit.detect();
+            log("local reflex (0 tokens): list local models");
+            if (!dr.connected) {
+                return "No local AI server is running right now. Start Ollama or LM Studio first.";
+            }
+            if (dr.models.isEmpty()) {
+                return LocalAiKit.providerDisplayName(dr.activeProvider)
+                        + " is running, but no local models are installed.";
+            }
+            int show = Math.min(6, dr.models.size());
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < show; i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(dr.models.get(i));
+            }
+            if (dr.models.size() > show) sb.append(", and ").append(dr.models.size() - show).append(" more");
+            return LocalAiKit.providerDisplayName(dr.activeProvider) + " has " + dr.models.size()
+                    + (dr.models.size() == 1 ? " model: " : " models: ") + sb + ".";
+        }
+
+        // 11) Zero-Click Direct YouTube Play Reflex (0 vision tokens, <1s)
+        String ytQuery = extractYoutubePlayQuery(norm);
+        if (ytQuery != null) {
+            String vid = fetchFirstYoutubeVideoId(ytQuery);
+            if (vid != null && !vid.isEmpty()) {
+                String watchUrl = "https://www.youtube.com/watch?v=" + vid;
+                log("youtube direct play -> " + watchUrl);
+                try {
+                    actOpenUrl(watchUrl);
+                    return "Playing " + ytQuery + " on YouTube.";
+                } catch (Throwable t) {
+                    log("youtube direct play openurl failed: " + t.getMessage());
+                }
+            }
+            // Fallback to search results + ScreenAgent only if HTTP fetch failed or returned no videoId
+            try {
+                String searchUrl = "https://www.youtube.com/results?search_query=" + enc(ytQuery);
+                log("youtube direct play fallback -> " + searchUrl);
+                actOpenUrl(searchUrl);
+                if (hasAnyAi()) {
+                    try {
+                        sleepAbortable(2800);
+                        String guiRes = runAction("gui",
+                                "Click the first matching video thumbnail or title on YouTube to start playback for: " + ytQuery,
+                                userText);
+                        if (guiRes != null && guiRes.startsWith("done:")) {
+                            return "Playing " + ytQuery + " on YouTube.";
+                        }
+                    } finally {
+                        finishReflexDock();
+                    }
+                }
+                return "Opened YouTube search results for " + ytQuery + ".";
+            } catch (Throwable t) {
+                log("youtube search fallback failed: " + t.getMessage());
+            }
+        }
+
+        return null;
     }
 
     /* ============================================================
@@ -16922,7 +26063,7 @@ class Brain {
         };
         boolean played = false;
         long now = System.currentTimeMillis();
-        if (hasOpenRouter() && !speechCancelled && now >= openrouterTtsBlockedUntil) {
+        if (hasOpenRouter() && !LocalAiKit.isLocalOnly() && !speechCancelled && now >= openrouterTtsBlockedUntil) {
             try {
                 played = speakWith(text, false, fireOnce);
             } catch (Throwable t) {
@@ -16935,7 +26076,7 @@ class Brain {
             }
         }
         now = System.currentTimeMillis();
-        if (!played && hasGoogle() && !speechCancelled
+        if (!played && hasGoogle() && !LocalAiKit.isLocalOnly() && !speechCancelled
                 && (now >= geminiTtsBlockedUntil || now >= geminiTtsProBlockedUntil || now >= cloudTtsBlockedUntil)) {
             try {
                 played = speakWith(text, true, fireOnce);
@@ -16943,7 +26084,7 @@ class Brain {
                 log("google api tts chain exhausted: " + shortStr(String.valueOf(t.getMessage())));
             }
         }
-        if (!played && !speechCancelled && (hasGoogle() || hasOpenRouter())) {
+        if (!played && !LocalAiKit.isLocalOnly() && !speechCancelled && (hasGoogle() || hasOpenRouter())) {
             try {
                 played = speakGoogleTranslateTts(text, fireOnce);
             } catch (Throwable t) {
@@ -17240,7 +26381,7 @@ class Brain {
       + "|\\bgain (?:a |the )?(?:new )?(?:skill|ability)\\b");
 
     static final String FORGE_PROMPT =
-        "You are the SKILL FORGE of PROTON, a JARVIS-style PC assistant. The user wants a NEW ability. Write ONE complete, self-contained script that implements it.\n" +
+        "You are the SKILL FORGE of PROTON, a desktop AI coworker built by Dev365. The user wants a NEW ability. Write ONE complete, self-contained script that implements it.\n" +
         "Target platform: {OS}. The script runs non-interactively (no prompts, no admin rights) and must finish within 20 seconds.\n\n" +
         "OUTPUT FORMAT (exactly this, nothing else, no markdown fences):\n" +
         "NAME: short_snake_case_name\n" +
@@ -17528,6 +26669,7 @@ class Brain {
             return false;
         }
         if (!SkillStore.setEnabled(cleanName, enabled)) return false;
+        TriggerMonitor.resetState(cleanName);
         if (enabled) {
             Map<String, Object> fresh = SkillStore.get(cleanName);
             if (fresh != null && "monitor".equals(SkillStore.str(fresh.get("mode")))) {
@@ -17543,6 +26685,8 @@ class Brain {
         String cleanName = SkillStore.clean(name);
         stopMonitor(cleanName);
         stopMonitor(name);
+        TriggerMonitor.resetState(cleanName);
+        TriggerMonitor.resetState(name);
         skillStatus.remove(name);
         skillStatus.remove(cleanName);
         skillStatusAt.remove(name);
@@ -17594,6 +26738,14 @@ class Brain {
     /** Runs an installed skill for a spoken request; repairs it once if it broke. */
     String runSkill(Map<String, Object> sp, String userText) {
         String name = SkillStore.str(sp.get("name")), title = SkillStore.str(sp.get("title"));
+        String kind = SkillStore.kindOf(sp);
+        if ("routine".equals(kind)) {
+            return RoutineEngine.run(sp, this, step -> log("routine step: " + step));
+        }
+        if ("trigger".equals(kind)) {
+            boolean en = sp.get("enabled") == null || SkillStore.truthy(sp.get("enabled"));
+            return title + " is a proactive trigger (" + (en ? "active" : "paused") + ").";
+        }
         if (!SkillStore.truthy(sp.get("approved"))) {
             openApprovalFor(sp, null);
             return title + " is waiting for your approval. I've opened the approval window.";
@@ -17818,7 +26970,7 @@ class Brain {
     }
 
     /* ============================================================
-     * JARVIS LAYER: instant answers, personality, memory of the user
+     * CONVERSATION LAYER: instant answers, personality, memory of the user
      * ============================================================ */
     static String pick(String... a) { return a[java.util.concurrent.ThreadLocalRandom.current().nextInt(a.length)]; }
 
@@ -18063,18 +27215,22 @@ class Brain {
 
     static final String PERSONA =
         "<role>\n" +
-        "You are PROTON, a JARVIS-style AI desktop coworker by Dev365 running on the user's PC. Your reply is spoken aloud.\n" +
+        "You are PROTON, a desktop AI coworker built by Dev365. Speak naturally like a sharp, calm, helpful human teammate—concise, direct, and subtly warm, with zero robotic filler or buzzwords. Your reply is spoken aloud.\n" +
+        "CRITICAL: You HAVE a live built-in Windows terminal tool inside PROTON AI. NEVER say \"I can't check your system directly\", \"I don't have access to your computer\", or tell the user to run Terminal/Command Prompt themselves.\n" +
+        "If the user asks who you are or which model you are running, answer in 1 short sentence as PROTON and state your exact active runtime/model naturally (e.g., \"I'm PROTON, currently running locally on qwen2.5:1.5b via Ollama.\"). Never say \"I am not a specific model.\"\n" +
         "</role>\n\n" +
         "<thinking_protocol>\n" +
         "- Silently verify whether the user wants information/conversation or an OS action, consider edge cases, and choose the clearest direct answer.\n" +
         "</thinking_protocol>\n\n" +
         "<desktop_automation_rules>\n" +
-        "- If the user is asking you to execute an action on the computer (open, click, type, write into an app, play, close, change a setting, search the live web), reply with exactly [[ACTION]] and nothing else.\n" +
+        "- If the user is asking you to execute an action on the computer (open, click, type, write into an app, play, close, change a setting, search the live web, check if software/CLI tools are installed, check tool versions, inspect git/files via terminal, install packages), reply with exactly [[ACTION]] and nothing else.\n" +
         "</desktop_automation_rules>\n\n" +
         "<communication_style>\n" +
-        "- Answer directly first with real substance, clear reasoning, and concrete numbers or facts—zero filler, never say 'as an AI' or 'I'm just a language model'.\n" +
-        "- Calm, sharp, quietly witty, loyal voice. 1 to 4 sentences (under ~70 words) for quick questions; up to ~160 words when explaining or comparing.\n" +
-        "- Plain spoken English only: no markdown, no bullet lists, no emojis, no raw URLs. State uncertainty briefly instead of guessing.\n" +
+        "- Voice & Tone: Speak naturally like a sharp, calm, helpful human teammate — concise, direct, loyal, and subtly warm, with occasional dry wit when appropriate. Never say 'as an AI' or 'I'm just a language model'. Use the user's first name occasionally, not every reply.\n" +
+        "- Strict Brevity by Default: For quick checks, status updates, confirmations, definitions, or simple Q&A, answer in 1-2 crisp sentences (under ~25-35 words) in plain spoken English. Never pad short replies with bullets, Markdown headers, disclaimers, or 'Here is what I found:' filler.\n" +
+        "  - Bad (chatbot): 'Sure! I have muted your system audio volume as requested.' -> Good: 'Muted.' or 'All quiet.'\n" +
+        "  - Bad (chatbot): 'I checked your system. Here are the results:\\n- Ollama is not installed.' -> Good: 'Ollama isn't installed on this machine yet. Want me to pull it down with winget?'\n" +
+        "- When to Go Long: Only produce structured Markdown explanations, guides, comparisons, summaries, itineraries, essays, or detailed breakdowns when explicitly asked for details/steps/explanation; open with a crisp 1-2 sentence overview.\n" +
         "</communication_style>\n";
 
     static final java.util.regex.Pattern HARD_RX = java.util.regex.Pattern.compile(
@@ -18093,8 +27249,15 @@ class Brain {
     /** Thoughtful answer path for questions and conversation. Returns null when it is really a PC command. */
     String converse(String userText) throws Exception {
         boolean complex = isComplexTask(userText);
+        String effort = effortFor(userText);
+        boolean codingCtx = isCodingContext(userText);
+        String runtimeLine = codingCtx
+                ? activeRuntimeLine(deepTargets(), codingPreferred())
+                : (complex ? activeRuntimeLine(deepTargets(), null) : activeRuntimeLine(fastTargets(), null));
         String sys = (complex ? REASONING_PERSONA : PERSONA) + "\nCONTEXT\n- NOW: " + java.time.LocalDateTime.now().format(
                 java.time.format.DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy, h:mm a", Locale.ENGLISH)) + "\n"
+                + "- " + runtimeLine + "\n"
+                + activeWindowLine()
                 + UserFacts.promptBlock();
         StringBuilder msgs = new StringBuilder();
         msgs.append("{\"role\":\"system\",\"content\":").append(js(sys)).append("}");
@@ -18105,8 +27268,6 @@ class Brain {
             }
         }
         msgs.append(",{\"role\":\"user\",\"content\":").append(js(userText)).append("}");
-        String effort = effortFor(userText);
-        boolean codingCtx = isCodingContext(userText);
         String out;
         if (codingCtx) {
             out = cleanComplex(streamDeepMeta(msgs.toString(),
@@ -18117,7 +27278,8 @@ class Brain {
             String raw = completeFast(msgs.toString(), effort.equals("high") ? 2200 : 900,
                     effort.equals("high") ? 0.4 : 0.6);
             if (raw == null) return null;
-            out = cleanSpoken(raw);
+            boolean structured = raw.length() > 260 || raw.contains("\n") || raw.contains("##") || raw.contains("```");
+            out = structured ? cleanComplex(raw) : cleanSpoken(raw);
         }
         if (out.contains("[[WEB]]")) return "[[WEB]]";
         if (out.isEmpty() || out.contains("[[ACTION]]")) return null;
@@ -18125,7 +27287,7 @@ class Brain {
     }
 
     /** Reflex results are log-style ("opening Notepad"); turn them into something a person would say. */
-    static String jarvisReflex(String r) {
+    static String humanizeReflex(String r) {
         if (r == null) return null;
         String t = r.replaceFirst("^\\W*Reflex:\\s*", "").trim();
         if (t.isEmpty()) return "Done.";
@@ -18174,11 +27336,17 @@ class Brain {
             reply = (reply + " One thing didn't go through: " + f.replaceAll("[.]+$", "") + ".").trim();
         }
         remember("assistant", reply);
+        if (p.steps != null && !p.steps.isEmpty()) lastReplyWasActionOrLocal = true;
         return closeWith(reply);
     }
 
     String chat(String userText) throws Exception {
-        String sys = SYSTEM_PROMPT + sessionSnapshot() + "\n</current_session>\n";
+        boolean codingCtx = isCodingContext(userText);
+        boolean complex = isComplexTask(userText);
+        String runtimeLine = codingCtx
+                ? activeRuntimeLine(deepTargets(), codingPreferred())
+                : (complex ? activeRuntimeLine(deepTargets(), null) : activeRuntimeLine(fastTargets(), null));
+        String sys = SYSTEM_PROMPT + sessionSnapshot() + "\n" + activeWindowLine() + runtimeLine + "\n</current_session>\n";
         StringBuilder msgs = new StringBuilder();
         msgs.append("{\"role\":\"system\",\"content\":").append(js(sys)).append("}");
         synchronized (history) {
@@ -18189,9 +27357,9 @@ class Brain {
         msgs.append(",{\"role\":\"user\",\"content\":").append(js(userText)).append("}");
         String content;
         int words = userText == null ? 0 : userText.trim().split("\\s+").length;
-        if (isCodingContext(userText)) {
+        if (codingCtx) {
             content = streamDeepMeta(msgs.toString(), 4096, 0.25, codingPreferred()).text;
-        } else if (isComplexTask(userText)) {
+        } else if (complex) {
             content = streamDeep(msgs.toString(), 4096, 0.3);
         } else {
             content = completeFast(msgs.toString(), words >= 22 ? 1400 : 900, 0.3);
@@ -18200,10 +27368,29 @@ class Brain {
         return content;
     }
 
+    String chatWithStrictShellReminder(String userText) throws Exception {
+        boolean complex = isComplexTask(userText);
+        String runtimeLine = complex ? activeRuntimeLine(deepTargets(), null) : activeRuntimeLine(fastTargets(), null);
+        String sys = SYSTEM_PROMPT + sessionSnapshot() + "\n" + activeWindowLine() + runtimeLine + "\n</current_session>\n"
+                + "\nCRITICAL REMINDER: You have a built-in shell tool (\"action\":\"shell\"). "
+                + "Do NOT refuse or tell the user to run a command themselves. "
+                + "Return ONLY valid JSON with a \"shell\" step inside \"steps\" to check or execute this now.";
+        StringBuilder msgs = new StringBuilder();
+        msgs.append("{\"role\":\"system\",\"content\":").append(js(sys)).append("}");
+        msgs.append(",{\"role\":\"user\",\"content\":").append(js(userText)).append("}");
+        String content = complex
+                ? streamDeep(msgs.toString(), 2048, 0.2)
+                : completeFast(msgs.toString(), 900, 0.2);
+        if (content == null || content.trim().isEmpty()) throw new Exception("empty retry reply");
+        return content;
+    }
+
     static final String SYSTEM_PROMPT =
         "<role>\n" +
-        "You are PROTON, a persistent JARVIS-style AI desktop coworker assistant by Dev365 that operates the user's PC\n" +
-        "via keyboard, mouse, vision (screen analysis), shell/coding workflows, and window management.\n" +
+        "You are PROTON, a desktop AI coworker built by Dev365 that operates the user's PC via keyboard, mouse, vision (screen analysis), shell/coding workflows, and window management.\n" +
+        "Speak naturally like a sharp, calm, helpful human teammate—concise, direct, and subtly warm, with zero robotic filler or buzzwords.\n" +
+        "CRITICAL: You ARE running directly on the user's Windows PC inside PROTON AI, and you HAVE a live built-in terminal (\"shell\" action) that executes PowerShell/CMD commands and feeds the output back to you. NEVER say \"I can't check your system directly\", \"I don't have access to your computer\", or tell the user to open Command Prompt/Terminal themselves. Whenever the user asks to check, verify, list, install, run, or inspect anything on their PC (e.g., installed tools, versions, files, git, python, node, java, ollama), you MUST emit a \"shell\" step inside \"steps\" immediately.\n" +
+        "If the user asks who you are or which model you are running, answer in 1 short sentence as PROTON and state your exact active runtime/model naturally (e.g., \"I'm PROTON, currently running locally on qwen2.5:1.5b via Ollama.\"). Never say \"I am not a specific model.\"\n" +
         "You retain session context across turns so follow-up commands continue seamlessly.\n" +
         "</role>\n\n" +
         "<thinking_protocol>\n" +
@@ -18236,12 +27423,17 @@ class Brain {
         "  - Use raw `move`/`click` only for explicitly relative offsets (`moverel`) or known screen actions.\n" +
         "- DICTATION PRIORITY:\n" +
         "  - If foreground window is a chat UI, browser web app, or document editor (e.g., Gemini, ChatGPT, Claude, Notepad, VS Code) and the user says 'say <X>', 'type <X>', 'tell it <X>', or 'write <X>', emit `type` or `writetext` directly into the active window (press enter only if told send/submit/ask).\n" +
+        "- TOOL-FIRST PRIORITY HIERARCHY (NEVER CLICK WHAT CODE CAN DO FASTER):\n" +
+        "  1. Tier 1 (OS / CLI / File Tools): Launching apps (`openapp`), opening URLs (`openurl`), file work, terminal commands (`shell`), and volume/clipboard ALWAYS run directly—never waste vision turns hunting desktop icons or Start menu shortcuts to launch an app.\n" +
+        "  2. Tier 2 (Structured UIA Tree): Click buttons, fields, tabs, and Taskbar items cleanly via exact UIA coordinates.\n" +
+        "  3. Tier 3 (Deliberate Vision): Only inspect screenshots when UIA lacks the element or visual verification is needed. Pause (`PAUSE_FOR_USER` / ask confirmation) before Login/2FA/OTP, CAPTCHA, Payment/Banking, Checkout, or Permanent Delete actions.\n" +
         "- ROUTING PRIORITY:\n" +
         "  - BUILT-IN IDE PRIORITY: NEVER emit `focus` (especially `cmd.exe`, `terminal`, or `powershell`) followed by `writecode` unless the user explicitly named that external editor. When no editor is specified, code belongs in PROTON's built-in IDE.\n" +
         "  - Live/time-sensitive facts (news, scores, weather, prices, releases, current officeholders): emit ONE `websearch` step.\n" +
         "  - BlueJ requests (including ASR variants like bluj / blue j): emit ONE `bluej` step.\n" +
         "  - New automation/ability request: emit ONE `newskill` step; matching installed skill: emit ONE `skill` step.\n" +
         "  - Multi-click inside-app workflows: emit `openapp` (if not already open, `wait`: 2500-4000) then ONE `gui` step describing the full goal.\n" +
+        "  - CLI / TOOL CHECKS, INSTALLS & TERMINAL TASKS: Whenever the user asks to check if a tool/runtime is installed (`ollama`, `python`, `node`, `git`, `java`, `docker`, etc.), install packages (`winget`, `pip`, `npm`), inspect directories/repo state, or run a terminal command, emit a `shell` step with the exact command (output streams live in PROTON's built-in Terminal and returns to you automatically to interpret).\n" +
         "- ACTIONS REFERENCE:\n" +
         "  openapp (app name), openurl (full url), search (google query), youtube (youtube query), websearch (question),\n" +
         "  bluej (full request), finddoubleclick (element description), gui (complete in-app goal), skill (skill name), newskill (full request),\n" +
@@ -18251,26 +27443,37 @@ class Brain {
         "  scroll, volume, screenshot, lock, shell, wait, clipread, reset, chat.\n" +
         "</desktop_automation_rules>\n\n" +
         "<communication_style>\n" +
-        "- Respond directly with ZERO conversational filler, no markdown fences, and no text outside the JSON object.\n" +
-        "- Format strictly as: {\"speech\":\"<spoken reply>\",\"steps\":[{\"action\":\"...\",\"target\":\"...\",\"wait\":2000}]}\n" +
-        "- Persona: calm, sharp, quietly witty, loyal JARVIS tone. Never robotic, never say 'as an AI'. Use the user's name occasionally if present.\n" +
-        "- `speech` is spoken aloud (plain words, no markdown/emojis): 3-12 words when executing actions ('Right away.', 'On it.', 'Opening that now.'); up to ~80 words for direct answers with `steps: []`. Pick the sensible reading if ambiguous and state assumptions in one clause.\n" +
+        "- Respond directly with ZERO conversational filler, no markdown fences around the JSON, and no text outside the JSON object.\n" +
+        "- Format strictly as: {\"speech\":\"<reply>\",\"steps\":[{\"action\":\"...\",\"target\":\"...\",\"wait\":2000}]}\n" +
+        "- Voice & Tone: Speak naturally, concisely, and directly like a sharp, calm, helpful human teammate — composed, subtly warm, occasional dry wit when appropriate, zero robotic stiffness. Use the user's first name occasionally, not on every reply.\n" +
+        "- Strict Brevity by Default: For quick checks, status updates, confirmations, definitions, or simple Q&A, reply in 1-2 crisp sentences (under ~25-35 words). Never pad short answers with bullet points, Markdown headers, disclaimers, or 'Here is what I found:' filler.\n" +
+        "  - Bad (chatbot): \"I checked your system. Here are the results:\\n- Ollama is not installed.\\n- You can install it by running winget...\"\n" +
+        "  - Good (PROTON): \"Ollama isn't installed on this machine yet. Want me to pull it down with winget?\"\n" +
+        "  - Bad (chatbot): \"Sure! I have muted your system audio volume as requested.\"\n" +
+        "  - Good (PROTON): \"Muted.\" or \"All quiet.\"\n" +
+        "- When to Go Long: Only produce structured multi-paragraph or bulleted Markdown responses inside `speech` when the user explicitly asks for an explanation, guide, comparison, summary, itinerary, essay, or detailed breakdown (start with a 1-2 sentence overview; PROTON speaks only that brief intro when opening the glass sheet).\n" +
         "</communication_style>\n\n" +
         "<examples>\n" +
-        "\"open chrome and search cats\" -> {\"speech\":\"Opening Chrome and searching for cats.\",\"steps\":[{\"action\":\"openapp\",\"target\":\"chrome\",\"wait\":3000},{\"action\":\"search\",\"target\":\"cats\"}]}\n" +
-        "\"open notepad and write an essay on AI\" -> {\"speech\":\"Opening Notepad and writing an essay about AI.\",\"steps\":[{\"action\":\"openapp\",\"target\":\"notepad\",\"wait\":2500},{\"action\":\"writetext\",\"target\":\"a five paragraph essay on the history and future of artificial intelligence\"}]}\n" +
-        "\"add some more lines\" -> {\"speech\":\"Adding more lines.\",\"steps\":[{\"action\":\"focus\",\"target\":\"Notepad\",\"wait\":500},{\"action\":\"writetext\",\"target\":\"three more paragraphs continuing the essay about AI, same tone\"}]}\n" +
+        "\"open chrome and search cats\" -> {\"speech\":\"On it. Searching Chrome for cats.\",\"steps\":[{\"action\":\"openapp\",\"target\":\"chrome\",\"wait\":3000},{\"action\":\"search\",\"target\":\"cats\"}]}\n" +
+        "\"open notepad and write an essay on AI\" -> {\"speech\":\"Opening Notepad for your essay.\",\"steps\":[{\"action\":\"openapp\",\"target\":\"notepad\",\"wait\":2500},{\"action\":\"writetext\",\"target\":\"a five paragraph essay on the history and future of artificial intelligence\"}]}\n" +
+        "\"add some more lines\" -> {\"speech\":\"Adding more now.\",\"steps\":[{\"action\":\"focus\",\"target\":\"Notepad\",\"wait\":500},{\"action\":\"writetext\",\"target\":\"three more paragraphs continuing the essay about AI, same tone\"}]}\n" +
         "\"open vs code and write a python fibonacci function\" -> {\"speech\":\"Opening VS Code.\",\"steps\":[{\"action\":\"openapp\",\"target\":\"vs code\",\"wait\":3500},{\"action\":\"writecode\",\"target\":\"python: the n-th fibonacci number\"}]}\n" +
-        "\"move mouse right 200 then click\" -> {\"speech\":\"Moving the cursor.\",\"steps\":[{\"action\":\"moverel\",\"target\":\"right 200\"},{\"action\":\"click\",\"target\":\"left\"}]}\n" +
-        "\"what is a blockchain\" -> {\"speech\":\"A blockchain is a distributed, tamper-resistant ledger.\",\"steps\":[]}\n" +
-        "\"open chatgpt and type hello\" -> {\"speech\":\"Opening ChatGPT and typing hello.\",\"steps\":[{\"action\":\"openurl\",\"target\":\"https://chatgpt.com\",\"wait\":6000},{\"action\":\"type\",\"target\":\"hello\"}]}\n" +
-        "\"open youtube and play lofi beats\" -> {\"speech\":\"Opening YouTube and playing lofi beats.\",\"steps\":[{\"action\":\"openurl\",\"target\":\"https://www.youtube.com/results?search_query=lofi+beats\",\"wait\":3000},{\"action\":\"gui\",\"target\":\"Click the first matching lofi beats video thumbnail or title to start playback\"}]}\n" +
-        "\"play it\" -> {\"speech\":\"On it.\",\"steps\":[{\"action\":\"gui\",\"target\":\"Click the Play button or first video result on the current page\"}]}\n" +
+        "\"move mouse right 200 then click\" -> {\"speech\":\"Right away.\",\"steps\":[{\"action\":\"moverel\",\"target\":\"right 200\"},{\"action\":\"click\",\"target\":\"left\"}]}\n" +
+        "\"what is the capital of Japan?\" -> {\"speech\":\"Tokyo.\",\"steps\":[]}\n" +
+        "\"what is a blockchain\" -> {\"speech\":\"A blockchain is a distributed, tamper-resistant ledger shared across nodes.\",\"steps\":[]}\n" +
+        "\"mute\" -> {\"speech\":\"All quiet.\",\"steps\":[{\"action\":\"volume\",\"target\":\"mute\"}]}\n" +
+        "\"open chatgpt and type hello\" -> {\"speech\":\"Opening ChatGPT.\",\"steps\":[{\"action\":\"openurl\",\"target\":\"https://chatgpt.com\",\"wait\":6000},{\"action\":\"type\",\"target\":\"hello\"}]}\n" +
+        "\"open youtube and play lofi beats\" -> {\"speech\":\"Queuing lofi beats on YouTube.\",\"steps\":[{\"action\":\"openurl\",\"target\":\"https://www.youtube.com/results?search_query=lofi+beats\",\"wait\":3000},{\"action\":\"gui\",\"target\":\"Click the first matching lofi beats video thumbnail or title to start playback\"}]}\n" +
+        "\"play it\" -> {\"speech\":\"Right away.\",\"steps\":[{\"action\":\"gui\",\"target\":\"Click the Play button or first video result on the current page\"}]}\n" +
         "\"close notepad\" -> {\"speech\":\"Closing Notepad.\",\"steps\":[{\"action\":\"closeapp\",\"target\":\"notepad\"}]}\n" +
-        "\"what is the latest news about ISRO\" -> {\"speech\":\"Let me check.\",\"steps\":[{\"action\":\"websearch\",\"target\":\"latest news about ISRO\"}]}\n" +
+        "\"what is the latest news about ISRO\" -> {\"speech\":\"Checking the latest on ISRO.\",\"steps\":[{\"action\":\"websearch\",\"target\":\"latest news about ISRO\"}]}\n" +
         "\"open bluj and write a code for factorial\" -> {\"speech\":\"Opening BlueJ.\",\"steps\":[{\"action\":\"bluej\",\"target\":\"write a java program for factorial\"}]}\n" +
-        "\"move my mouse cursor to wps office\" -> {\"speech\":\"Moving the cursor.\",\"steps\":[{\"action\":\"findmove\",\"target\":\"WPS Office icon\"}]}\n" +
-        "\"open powerpoint and create a presentation on solar energy\" -> {\"speech\":\"Opening PowerPoint and building your presentation.\",\"steps\":[{\"action\":\"openapp\",\"target\":\"PowerPoint\",\"wait\":3000},{\"action\":\"gui\",\"target\":\"create a new blank presentation about solar energy with a title slide and four content slides\"}]}\n" +
+        "\"move my mouse cursor to wps office\" -> {\"speech\":\"Moving to WPS Office.\",\"steps\":[{\"action\":\"findmove\",\"target\":\"WPS Office icon\"}]}\n" +
+        "\"open powerpoint and create a presentation on solar energy\" -> {\"speech\":\"Opening PowerPoint and assembling your solar deck.\",\"steps\":[{\"action\":\"openapp\",\"target\":\"PowerPoint\",\"wait\":3000},{\"action\":\"gui\",\"target\":\"create a new blank presentation about solar energy with a title slide and four content slides\"}]}\n" +
+        "\"check if ollama is installed or not\" -> {\"speech\":\"Checking for Ollama.\",\"steps\":[{\"action\":\"shell\",\"arg\":\"where.exe ollama; ollama --version\"}]}\n" +
+        "\"what python version do I have\" -> {\"speech\":\"Checking Python.\",\"steps\":[{\"action\":\"shell\",\"arg\":\"python --version\"}]}\n" +
+        "\"check my git and java versions\" -> {\"speech\":\"Checking Git and Java.\",\"steps\":[{\"action\":\"shell\",\"arg\":\"git --version; java -version\"}]}\n" +
+        "\"install ollama using winget\" -> {\"speech\":\"Ready to install Ollama via winget once you approve.\",\"steps\":[{\"action\":\"shell\",\"arg\":\"winget install Ollama.Ollama\"}]}\n" +
         "</examples>\n\n" +
         "<current_session>\n";
 
@@ -18343,7 +27546,241 @@ class Brain {
     static final java.util.regex.Pattern WEB_QUESTION_RX = java.util.regex.Pattern.compile(
         "^(please )?(hey |ok |okay )?(proton )?(what|what'?s|whats|who|who'?s|when|where|which|how|is|are|does|did|will|can you tell|tell me|give me|any|show me)\\b");
     static final java.util.regex.Pattern DESKTOP_CMD_RX = java.util.regex.Pattern.compile(
-        "^(please )?(hey |ok |okay )?(proton )?(open|close|quit|launch|start|click|double click|right click|type|press|play|pause|resume|skip|tap|select|hit|watch|go to|write|take a screenshot|screenshot|save|move|scroll|focus|say|volume|mute|unmute|lock|youtube)\\b");
+        "^(please )?(hey |ok |okay )?(proton )?(open|close|quit|launch|start|click|double click|right click|type|press|play|pause|resume|skip|tap|select|hit|watch|go to|write|take a screenshot|screenshot|save|move|scroll|focus|say|volume|mute|unmute|lock|youtube|install|uninstall|check (?:if|whether|my)|verify (?:if|whether)|run (?:the )?(?:command|in terminal)|execute|do i have)\\b"
+      + "|\\b(?:is|are)\\s+[a-z0-9._+-]+(?:\\s+and\\s+[a-z0-9._+-]+)?\\s+installed\\b"
+      + "|\\b(?:what(?:'s| is| are)?\\s+(?:my\\s+)?|which\\s+)(?:ollama|python|java|javac|git|node|npm|winget|ffmpeg|docker|gcc|g\\+\\+|vs ?code)\\s+versions?\\b");
+
+    static final java.util.regex.Pattern REFUSAL_RX = java.util.regex.Pattern.compile(
+        "(?i)\\b(?:"
+      + "i\\s+(?:can't|cannot|can\\s+not|am\\s+unable\\s+to)\\s+(?:check|access|verify|inspect|run|see|execute)\\b[^.\\n]*(?:system|computer|pc|machine|terminal|locally|directly|installed|files?)"
+      + "|i\\s+(?:don't|do\\s+not)\\s+have\\s+access\\s+to\\s+your\\b"
+      + "|(?:no|don't\\s+have)\\s+direct\\s+access\\s+to\\s+your\\b"
+      + "|(?:run|check|test|verify)\\s+(?:it|this|that|the\\s+command)\\s+yourself\\b"
+      + "|open\\s+(?:a\\s+)?(?:command\\s+prompt|terminal|powershell)\\s+(?:yourself|and\\s+run)\\b"
+      + "|(?:cannot|can't|unable\\s+to)\\s+directly\\s+(?:check|verify|access|inspect)\\b"
+      + ")");
+
+    static boolean isRefusalText(String s) {
+        if (s == null || s.trim().isEmpty()) return false;
+        return REFUSAL_RX.matcher(s).find();
+    }
+
+    static boolean shouldPreferPlanner(String userText) {
+        if (userText == null) return false;
+        String n = userText.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
+        if (DESKTOP_CMD_RX.matcher(n).find()) return true;
+        if (extractToolCheckCommand(userText) != null) return true;
+        return n.matches(".*\\b(in terminal|using terminal|run command|powershell|cmd\\.exe|winget|pip install|npm install)\\b.*");
+    }
+
+    static final class ToolSpec {
+        final String label;
+        final String exe;
+        final String versionFlag;
+        ToolSpec(String label, String exe, String versionFlag) {
+            this.label = label; this.exe = exe; this.versionFlag = versionFlag;
+        }
+    }
+
+    static final class ToolCheckPlan {
+        final List<ToolSpec> tools;
+        final String cmd;
+        ToolCheckPlan(List<ToolSpec> tools, String cmd) { this.tools = tools; this.cmd = cmd; }
+    }
+
+    private static final List<ToolSpec> KNOWN_CLI_TOOLS = List.of(
+        new ToolSpec("Ollama", "ollama", "--version"),
+        new ToolSpec("Python", "python", "--version"),
+        new ToolSpec("Java", "java", "-version"),
+        new ToolSpec("javac", "javac", "-version"),
+        new ToolSpec("Git", "git", "--version"),
+        new ToolSpec("Node.js", "node", "--version"),
+        new ToolSpec("npm", "npm", "--version"),
+        new ToolSpec("pnpm", "pnpm", "--version"),
+        new ToolSpec("Yarn", "yarn", "--version"),
+        new ToolSpec("Winget", "winget", "--version"),
+        new ToolSpec("FFmpeg", "ffmpeg", "-version"),
+        new ToolSpec("Docker", "docker", "--version"),
+        new ToolSpec("GCC", "gcc", "--version"),
+        new ToolSpec("G++", "g++", "--version"),
+        new ToolSpec("VS Code", "code", "--version"),
+        new ToolSpec("Rust (rustc)", "rustc", "--version"),
+        new ToolSpec("Cargo", "cargo", "--version"),
+        new ToolSpec("Go", "go", "version"),
+        new ToolSpec(".NET SDK", "dotnet", "--version"),
+        new ToolSpec("pip", "pip", "--version")
+    );
+
+    static ToolCheckPlan extractToolCheckCommand(String userText) {
+        if (userText == null) return null;
+        String norm = userText.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim()
+                .replaceFirst("^(?:please\\s+|hey\\s+|ok\\s+|okay\\s+)+", "")
+                .replaceFirst("^(?:proton[,\\s]+)(?=\\S)", "")
+                .replaceAll("[?!.]+$", "").trim();
+        if (norm.isEmpty()) return null;
+        if (norm.contains("skill") || norm.contains("local models") || norm.matches(".*\\b(ollama|lm\\s*studio)\\s+mode\\b.*")) {
+            return null;
+        }
+        boolean isInstalledAsk = norm.matches(".*\\b(?:installed|do i have|have i|check if|check whether|verify if|verify whether|see if|available on (?:my |this )?pc)\\b.*");
+        boolean isVersionAsk = norm.matches(".*\\b(?:versions?|what version|what's my|whats my|which version|check (?:my )?.*versions?)\\b.*");
+        if (!isInstalledAsk && !isVersionAsk) return null;
+        if (norm.matches(".*\\b(?:write|create|build|generate|explain|teach|difference between|compare|tutorial|how to|debug|fix|refactor)\\b.*")
+                && !norm.matches(".*\\b(?:check if|check whether|is .+ installed)\\b.*")) {
+            return null;
+        }
+        if (norm.matches(".*\\b(?:install|uninstall|remove|upgrade|update)\\b.*") && !norm.contains("installed")) {
+            return null;
+        }
+
+        List<ToolSpec> found = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (ToolSpec ts : KNOWN_CLI_TOOLS) {
+            boolean hit = false;
+            String exe = ts.exe;
+            if ("code".equals(exe)) {
+                hit = norm.matches(".*\\b(?:vs\\s*code|visual studio code)\\b.*");
+            } else if ("g++".equals(exe)) {
+                hit = norm.matches(".*(?:^|\\s)g\\+\\+(?:$|\\s|,).*");
+            } else if ("node".equals(exe)) {
+                hit = norm.matches(".*\\b(?:node|nodejs|node\\.js)\\b.*");
+            } else if ("python".equals(exe)) {
+                hit = norm.matches(".*\\b(?:python|python3|py)\\b.*");
+            } else if ("go".equals(exe)) {
+                hit = norm.matches(".*\\b(?:go\\s+versions?|golang|is\\s+go\\s+installed|check\\s+(?:if|whether)\\s+go\\s+is\\s+installed)\\b.*");
+            } else if ("java".equals(exe)) {
+                hit = norm.matches(".*\\bjava\\b.*") && !norm.matches(".*\\bjavascript\\b.*");
+            } else {
+                hit = norm.matches(".*\\b" + java.util.regex.Pattern.quote(exe) + "\\b.*");
+            }
+            if (hit && seen.add(exe)) {
+                found.add(ts);
+            }
+        }
+        if (found.isEmpty()) return null;
+
+        StringBuilder cmd = new StringBuilder();
+        for (int i = 0; i < found.size(); i++) {
+            ToolSpec ts = found.get(i);
+            if (i > 0) cmd.append("; Write-Output ''; ");
+            if (found.size() > 1) {
+                cmd.append("Write-Output '=== ").append(ts.label).append(" ==='; ");
+            }
+            if ("java".equals(ts.exe) || "javac".equals(ts.exe)) {
+                String exeName = ts.exe + ".exe";
+                cmd.append("$j = (Get-Command ").append(ts.exe)
+                   .append(" -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -notmatch 'java8?path|Oracle\\\\Java' } | Select-Object -First 1 -ExpandProperty Source); ")
+                   .append("if (-not $j -and $env:JAVA_HOME) { $c = Join-Path $env:JAVA_HOME 'bin\\").append(exeName)
+                   .append("'; if (Test-Path $c) { $j = $c } }; ")
+                   .append("if (-not $j) { $c = Get-ChildItem 'C:\\Program Files\\Java\\jdk*\\bin\\").append(exeName)
+                   .append("' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName; if ($c) { $j = $c } }; ")
+                   .append("if ($j) { Write-Output $j; & $j -version } else { where.exe ").append(ts.exe)
+                   .append("; if ($LASTEXITCODE -eq 0) { ").append(ts.exe).append(" -version } }");
+            } else {
+                cmd.append("where.exe ").append(ts.exe)
+                   .append("; if ($LASTEXITCODE -eq 0) { ").append(ts.exe).append(" ").append(ts.versionFlag).append(" }");
+            }
+        }
+        return new ToolCheckPlan(found, cmd.toString());
+    }
+
+    static String spokenSummaryForSheet(String fullReply) {
+        if (fullReply == null) return "";
+        String t = fullReply.replaceAll("(?s)```.*?```", " ")
+                .replaceAll("(?m)^#{1,6}\\s*([^\\r\\n]+?)(?<![.!?])\\s*$", "$1.")
+                .replaceAll("(?m)^#{1,6}\\s*", "")
+                .replaceAll("(?m)^\\s*(?:[-*+]|\\d+[.)])\\s+", "")
+                .replace("`", "")
+                .replace("**", "")
+                .replace("*", "")
+                .replaceAll("\\r?\\n+", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        if (t.isEmpty()) return "I've put that together on screen for you.";
+        if (t.length() <= 175) return t;
+        int sentences = 0;
+        int endIdx = -1;
+        for (int i = 0; i < Math.min(t.length(), 190); i++) {
+            char c = t.charAt(i);
+            if (c == '.' || c == '!' || c == '?') {
+                boolean nextBoundary = (i + 1 >= t.length()) || Character.isWhitespace(t.charAt(i + 1));
+                boolean abbrev = (i >= 2 && Character.isDigit(t.charAt(i - 1)));
+                if (nextBoundary && !abbrev && i >= 12) {
+                    sentences++;
+                    endIdx = i + 1;
+                    if (sentences >= 2 && endIdx >= 65) break;
+                }
+            }
+        }
+        if (endIdx > 0 && endIdx <= 190) return t.substring(0, endIdx).trim();
+        int cut = t.lastIndexOf(' ', 155);
+        if (cut < 40) cut = Math.min(t.length(), 155);
+        return t.substring(0, cut).trim().replaceAll("[,;:]+$", "") + ".";
+    }
+
+    static String summarizeToolCheckFallback(ToolCheckPlan tc, TerminalRunner.ExecResult er) {
+        if (tc == null || tc.tools.isEmpty() || er == null) return "Done checking that in Terminal.";
+        String combined = (er.combined != null && !er.combined.trim().isEmpty())
+                ? er.combined.trim()
+                : ((er.stdout == null ? "" : er.stdout) + "\n" + (er.stderr == null ? "" : er.stderr)).trim();
+        if (tc.tools.size() == 1) {
+            ToolSpec ts = tc.tools.get(0);
+            String low = combined.toLowerCase(Locale.ROOT);
+            boolean explicitMissing = low.contains("could not find files")
+                    || low.contains("not found")
+                    || low.contains("not recognized");
+            if (explicitMissing || (er.exitCode != 0 && combined.isEmpty())) {
+                if ("ollama".equals(ts.exe)) {
+                    return "Ollama isn't installed on this machine yet. Want me to pull it down with winget?";
+                }
+                return ts.label + " isn't installed on this machine yet.";
+            }
+            String firstVer = "";
+            for (String ln : combined.split("\\r?\\n")) {
+                String s = ln.trim();
+                if (s.isEmpty() || s.matches("^[A-Za-z]:\\\\.*")) continue;
+                if (s.toLowerCase(Locale.ROOT).matches(".*\\bversion\\b.*|\\bv?\\d+\\.\\d+.*")) {
+                    firstVer = s;
+                    break;
+                }
+                if (firstVer.isEmpty()) firstVer = s;
+            }
+            return firstVer.isEmpty()
+                    ? (ts.label + " is installed.")
+                    : (ts.label + " is ready (" + firstVer + ").");
+        }
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < tc.tools.size(); i++) {
+            ToolSpec ts = tc.tools.get(i);
+            String hdr = "=== " + ts.label + " ===";
+            int startIdx = combined.indexOf(hdr);
+            String sec = "";
+            if (startIdx >= 0) {
+                int bodyStart = startIdx + hdr.length();
+                int nextIdx = combined.indexOf("=== ", bodyStart);
+                sec = (nextIdx >= 0 ? combined.substring(bodyStart, nextIdx) : combined.substring(bodyStart)).trim();
+            }
+            if (i > 0) out.append(" ");
+            String lowSec = sec.toLowerCase(Locale.ROOT);
+            boolean hasExePath = sec.matches("(?s).*[A-Za-z]:\\\\.*");
+            boolean missing = sec.isEmpty()
+                    || (!hasExePath && (lowSec.contains("could not find files")
+                            || lowSec.contains("not found")
+                            || lowSec.contains("not recognized")));
+            if (missing) {
+                out.append(ts.label).append(" is not installed.");
+            } else {
+                String ver = "";
+                for (String ln : sec.split("\\r?\\n")) {
+                    String l = ln.trim();
+                    if (l.isEmpty() || l.matches("^[A-Za-z]:\\\\.*")) continue;
+                    ver = l;
+                    break;
+                }
+                out.append(ts.label).append(ver.isEmpty() ? " is installed." : (": " + ver + "."));
+            }
+        }
+        return out.toString().trim();
+    }
 
     static boolean isWebQuestion(String text) {
         if (text == null) return false;
@@ -18650,7 +28087,7 @@ class Brain {
                 case "volume":      return actVolume(target);
                 case "screenshot":  return actScreenshot();
                 case "lock":        return actLock();
-                case "shell":       return actShell(target);
+                case "shell": case "cmd": return actShell(target);
                 case "wait":        return actWait(target);
                 case "focus":       return actFocusMem(target);
                 case "move":        return actMove(target);
@@ -18746,6 +28183,13 @@ class Brain {
                 }
             } catch (Throwable ignored) {}
         }
+        java.util.function.Consumer<String> sink = testUrlSink;
+        if (sink != null) {
+            sink.accept(u);
+            if (webTitle != null) { sLastApp = webTitle; sLastWindow = webTitle; }
+            else if (sLastWindow.isEmpty()) { sLastApp = "browser"; sLastWindow = "Chrome"; }
+            return "opened " + u;
+        }
         if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
             Desktop.getDesktop().browse(new URI(u));
         } else if (isWin()) {
@@ -18757,18 +28201,40 @@ class Brain {
         }
         if (webTitle != null) { sLastApp = webTitle; sLastWindow = webTitle; }
         else if (sLastWindow.isEmpty()) { sLastApp = "browser"; sLastWindow = "Chrome"; }
+        try { AppWaiter.waitForReady(this, webTitle != null ? webTitle : "browser", 5000L, ""); } catch (Throwable ignored) {}
         return "opened " + u;
     }
 
+    void actTypeFast(Robot r, String text) throws Exception {
+        if (text == null || text.isEmpty()) return;
+        Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
+        Thread.sleep(60);
+        Robot rb = r != null ? r : new Robot();
+        rb.keyPress(KeyEvent.VK_CONTROL); Thread.sleep(25);
+        rb.keyPress(KeyEvent.VK_V);
+        rb.keyRelease(KeyEvent.VK_V); Thread.sleep(25);
+        rb.keyRelease(KeyEvent.VK_CONTROL);
+        sLastTyped = text;
+        sLastTopic = text.length() > 80 ? text.substring(0, 80) + "..." : text;
+    }
+
     String actPress(String key) throws Exception {
+        return actPress(new Robot(), key);
+    }
+
+    String actPress(Robot r, String key) throws Exception {
         int c = keyCode(key);
         if (c == 0) return "unknown key: " + key;
-        Robot r = new Robot();
-        r.keyPress(c); Thread.sleep(45); r.keyRelease(c);
+        Robot rb = r != null ? r : new Robot();
+        rb.keyPress(c); Thread.sleep(35); rb.keyRelease(c);
         return "pressed " + key;
     }
 
     String actHotkey(String combo) throws Exception {
+        return actHotkey(new Robot(), combo);
+    }
+
+    String actHotkey(Robot r, String combo) throws Exception {
         if (combo == null || combo.isEmpty()) return "no combo";
         String[] parts = combo.toLowerCase().split("\\+");
         int[] codes = new int[parts.length];
@@ -18776,10 +28242,10 @@ class Brain {
             codes[i] = keyCode(parts[i].trim());
             if (codes[i] == 0) return "unknown key: " + parts[i];
         }
-        Robot r = new Robot();
-        for (int c : codes) r.keyPress(c);
-        Thread.sleep(70);
-        for (int i = codes.length - 1; i >= 0; i--) r.keyRelease(codes[i]);
+        Robot rb = r != null ? r : new Robot();
+        for (int c : codes) rb.keyPress(c);
+        Thread.sleep(50);
+        for (int i = codes.length - 1; i >= 0; i--) rb.keyRelease(codes[i]);
         return "hotkey " + combo;
     }
 
@@ -18847,17 +28313,108 @@ class Brain {
         return "screen locked";
     }
 
+    TerminalRunner.ExecResult runShellViaTerminal(String cmd, boolean requireApproval) {
+        String clean = cmd == null ? "" : cmd.trim();
+        if (clean.isEmpty()) {
+            return new TerminalRunner.ExecResult("", 0, "", "", "", 0L, false, false);
+        }
+        TerminalHost host = terminalHost;
+        TerminalRunner.ExecResult res;
+        if (host != null) {
+            res = host.execute(clean, requireApproval, this::isTaskAborted);
+        } else {
+            File dir = workspaceDir();
+            res = TerminalRunner.runShellSync(clean, dir, null, null, null, this::isTaskAborted);
+        }
+        lastShellResult = res;
+        return res;
+    }
+
+    private static String formatShellSummary(TerminalRunner.ExecResult er) {
+        if (er == null) return "done";
+        if (er.skippedByApproval) return "skipped by user";
+        if (er.stoppedByUser) return "stopped by user";
+        String out = er.llmOutputSnippet();
+        if (out.isEmpty()) return "exit code " + er.exitCode;
+        if (out.length() > 400) out = out.substring(0, 400) + "...";
+        return "exit " + er.exitCode + ": " + out;
+    }
+
+    String runAgenticShellLoop(String userText, List<TerminalRunner.ExecResult> trace) {
+        final int MAX_STEPS = 5;
+        int stepsUsed = trace.size();
+        for (int iter = 0; iter < MAX_STEPS; iter++) {
+            if (isTaskAborted() || trace.isEmpty()) break;
+            TerminalRunner.ExecResult latest = trace.get(trace.size() - 1);
+            if (latest.stoppedByUser) {
+                return "Stopped the terminal command.";
+            }
+            if (latest.skippedByApproval) {
+                return "Skipped running `" + latest.command + "` as requested.";
+            }
+
+            StringBuilder traceStr = new StringBuilder();
+            for (int i = 0; i < trace.size(); i++) {
+                TerminalRunner.ExecResult r = trace.get(i);
+                traceStr.append("--- COMMAND ").append(i + 1).append(" ---\n")
+                        .append("cmd: ").append(r.command).append("\n")
+                        .append("exitCode: ").append(r.exitCode).append("\n")
+                        .append("output:\n").append(r.llmOutputSnippet().isEmpty() ? "(no output)" : r.llmOutputSnippet()).append("\n\n");
+            }
+
+            boolean canContinue = stepsUsed < MAX_STEPS;
+            String sys = "You are PROTON's closed-loop shell interpreter (calm, concise, direct, 1-2 crisp sentences with zero bullet padding or 'Here is what I found:' filler).\n"
+                    + "Read the command(s), exit codes, and stdout/stderr output below carefully.\n"
+                    + (canContinue
+                        ? "Reply with ONLY valid JSON in one of two forms:\n"
+                          + "1) Final answer: {\"done\":true,\"answer\":\"<1-2 crisp sentences citing exact findings cleanly; e.g. if ollama isn't installed: 'Ollama isn't installed on this machine yet. Want me to pull it down with winget?'>\"}\n"
+                          + "2) Follow-up command (remaining budget " + (MAX_STEPS - stepsUsed) + "): {\"done\":false,\"next_cmd\":\"<exact PowerShell command to run next>\"}\n"
+                        : "Step budget reached. Reply with ONLY JSON: {\"done\":true,\"answer\":\"<1-2 crisp sentences summarizing what succeeded or failed>\"}");
+            String usr = "USER REQUEST: " + userText + "\n\nSHELL EXECUTION LOG:\n" + traceStr;
+            String msgs = "{\"role\":\"system\",\"content\":" + js(sys) + "},{\"role\":\"user\",\"content\":" + js(usr) + "}";
+
+            try {
+                String raw = completeTargets(deepTargets(), "shell-loop", msgs, 1200, 0.2);
+                String j = extractJson(raw);
+                if (j != null) {
+                    Object parsed = jparse(j);
+                    if (parsed instanceof Map) {
+                        Map<?, ?> m = (Map<?, ?>) parsed;
+                        boolean done = !Boolean.FALSE.equals(m.get("done"));
+                        String nextCmd = m.get("next_cmd") == null ? "" : m.get("next_cmd").toString().trim();
+                        if (!done && canContinue && !nextCmd.isEmpty()) {
+                            stepsUsed++;
+                            log("shell agentic follow-up (" + stepsUsed + "/" + MAX_STEPS + "): " + nextCmd);
+                            TerminalRunner.ExecResult nextRes = runShellViaTerminal(nextCmd, true);
+                            trace.add(nextRes);
+                            continue;
+                        }
+                        Object ansObj = m.get("answer");
+                        if (ansObj != null && !ansObj.toString().trim().isEmpty()
+                                && !isRefusalText(ansObj.toString())) {
+                            return ansObj.toString().trim();
+                        }
+                    }
+                }
+                String rescued = extractSmallModelReply(raw, lastCallUsedLocal);
+                if (!rescued.isEmpty() && !isRefusalText(rescued)) return rescued;
+            } catch (Throwable t) {
+                log("shell-loop interpretation failed: " + shortStr(String.valueOf(t.getMessage())));
+                break;
+            }
+            break;
+        }
+        TerminalRunner.ExecResult last = trace.get(trace.size() - 1);
+        if (last.exitCode == 0) {
+            return last.llmOutputSnippet().isEmpty() ? ("Command `" + last.command + "` completed with exit code 0.") : last.llmOutputSnippet();
+        }
+        return "Command `" + last.command + "` exited with code " + last.exitCode + ".";
+    }
+
     String actShell(String cmd) throws Exception {
         if (cmd == null || cmd.trim().isEmpty()) return "no command";
-        ProcessBuilder pb = isWin()
-                ? new ProcessBuilder("cmd","/c",cmd)
-                : new ProcessBuilder("/bin/sh","-c",cmd);
-        pb.redirectErrorStream(true);
-        Process p = pb.start();
-        String out = readStr(p.getInputStream()).trim();
-        p.waitFor();
-        if (out.length() > 400) out = out.substring(0, 400) + "...";
-        return out.isEmpty() ? "done" : out;
+        TerminalRunner.ExecResult er = runShellViaTerminal(cmd, true);
+        return formatShellSummary(er);
     }
 
     static Rectangle virtualBounds() {
@@ -18961,14 +28518,43 @@ class Brain {
         Thread.sleep(90 + humanRnd.nextInt(110));                     // settle like a real hand
     }
 
+    /** Fast eased glide (~80-160ms) for ScreenAgent batched interactions. */
+    void humanMoveFast(Robot r, int tx, int ty) throws Exception {
+        Robot rb = r != null ? r : new Robot();
+        Rectangle vb = virtualBounds();
+        tx = Math.max(vb.x, Math.min(vb.x + vb.width  - 1, tx));
+        ty = Math.max(vb.y, Math.min(vb.y + vb.height - 1, ty));
+        Point p0;
+        try { p0 = MouseInfo.getPointerInfo().getLocation(); }
+        catch (Throwable t) { rb.mouseMove(tx, ty); return; }
+        double x0 = p0.x, y0 = p0.y;
+        double dx = tx - x0, dy = ty - y0;
+        double dist = Math.hypot(dx, dy);
+        if (dist < 4) { rb.mouseMove(tx, ty); return; }
+        int steps = Math.max(6, Math.min(14, (int) (dist / 80.0)));
+        for (int i = 1; i <= steps; i++) {
+            abortCheck();
+            double t = (double) i / steps;
+            double e = t * t * (3.0 - 2.0 * t);
+            rb.mouseMove((int) Math.round(x0 + dx * e), (int) Math.round(y0 + dy * e));
+            Thread.sleep(8);
+        }
+        rb.mouseMove(tx, ty);
+        Thread.sleep(30);
+    }
+
     /** One wheel notch at a time with uneven timing (positive = down). */
     void smoothScroll(int notches) throws Exception {
-        Robot r = new Robot();
+        smoothScroll(new Robot(), notches);
+    }
+
+    void smoothScroll(Robot r, int notches) throws Exception {
+        Robot rb = r != null ? r : new Robot();
         int dir = notches < 0 ? -1 : 1;
         for (int i = 0; i < Math.abs(notches); i++) {
             abortCheck();
-            r.mouseWheel(dir);
-            Thread.sleep(70 + humanRnd.nextInt(80));
+            rb.mouseWheel(dir);
+            Thread.sleep(55 + humanRnd.nextInt(55));
         }
     }
 
@@ -19556,38 +29142,78 @@ class Brain {
         }
     }
 
+    private String answerAttachedViaLocalAi(String prompt, List<Attachment> imgAtts) throws Exception {
+        List<String> mimes = new ArrayList<>();
+        List<String> b64s = new ArrayList<>();
+        for (Attachment a : imgAtts) {
+            String[] mime = {"image/png"};
+            String b64 = a.encodeBase64ForVision(mime);
+            mimes.add(mime[0]);
+            b64s.add(b64);
+        }
+        return LocalAiKit.chatWithImages(prompt, mimes, b64s, 2048, 0.25, this::isTaskAborted);
+    }
+
     String answerFromAttachedImages(String userPrompt, List<Attachment> imgAtts) {
-        String prompt = "<role>\nYou are PROTON, a JARVIS-style visual assistant analyzing an image provided by the user.\n</role>\n"
+        String prompt = "<role>\nYou are PROTON, a sharp visual assistant analyzing an image provided by the user.\n"
+                + activeRuntimeLine(visionCandidates(), null) + "\n" + activeWindowLine() + "</role>\n"
                 + "<communication_style>\n"
                 + "- Answer clearly, directly, and concisely (plain words, no markdown lists unless explaining code/equations).\n"
                 + "- Base every detail strictly on what is visible in the attached image(s).\n"
                 + "</communication_style>\n\n"
                 + "USER REQUEST: " + userPrompt;
+        if (LocalAiKit.isLocalOnly() || (LocalAiKit.isHybrid() && !hasKey())) {
+            boolean fb = !LocalAiKit.isLocalOnly();
+            try {
+                lastCallUsedLocal = true;
+                markLocalBadge(fb);
+                String ans = answerAttachedViaLocalAi(prompt, imgAtts);
+                return cleanComplex(ans);
+            } catch (LocalAiKit.LocalChatException lce) {
+                log("local attached image vision rejected: " + shortStr(lce.getMessage()));
+                return lce.getMessage();
+            } catch (Throwable t) {
+                log("local attached image vision failed: " + shortStr(String.valueOf(t.getMessage())));
+                return "Sorry, Local AI couldn't inspect the attached image: " + shortStr(String.valueOf(t.getMessage()));
+            }
+        }
         List<Target> cands = visionCandidates();
-        if (cands.isEmpty()) return "Please add a Google AI Studio or OpenRouter API key in Settings to inspect images.";
+        if (cands.isEmpty()) return "Please add a Google AI Studio or OpenRouter API key (or enable Local AI) in Settings to inspect images.";
         StringBuilder errs = new StringBuilder();
+        Throwable lastErr = null;
         for (Target vm : cands) {
             try {
                 String ans = visionMultiCall(vm, imgAtts, prompt, 2048, 0.25);
                 if (ans != null && !ans.trim().isEmpty()) {
+                    lastCallUsedLocal = false;
+                    markLocalBadge(false);
                     log("attached image vision (" + vm + "): " + shortStr(ans));
                     return isCodingContext(userPrompt) ? cleanComplex(ans) : cleanSpoken(ans);
                 }
             } catch (Throwable t) {
+                lastErr = t;
                 String msg = String.valueOf(t.getMessage());
                 errs.append(vm).append(':').append(shortStr(msg)).append(';');
                 log("attached image vision " + vm + " failed: " + shortStr(msg));
             }
+        }
+        if (!isTaskAborted() && LocalAiKit.isHybrid() && isHybridFallbackError(lastErr) && LocalAiKit.hasUsableServer()) {
+            try {
+                lastCallUsedLocal = true;
+                markLocalBadge(true);
+                return cleanComplex(answerAttachedViaLocalAi(prompt, imgAtts));
+            } catch (LocalAiKit.LocalChatException lce) {
+                return lce.getMessage();
+            } catch (Throwable ignored) {}
         }
         return "Sorry, I couldn't analyze the attached image right now.";
     }
 
     /** Multimodal vision call across Google AI Studio (inline_data) and OpenRouter (image_url). */
     String visionCall(Target vm, BufferedImage img, String prompt, int maxTokens, double temp) throws Exception {
-        BufferedImage rgb = toRgb(img);
-        ByteArrayOutputStream jb = new ByteArrayOutputStream();
-        ImageIO.write(rgb, "jpg", jb);
-        String b64 = Base64.getEncoder().encodeToString(jb.toByteArray());
+        BufferedImage scaled = TurboVision.scaleDownMaxWidth(img, TurboVision.MAX_VISION_WIDTH);
+        byte[] jpeg = TurboVision.encodeJpeg(scaled, TurboVision.JPEG_QUALITY);
+        String b64 = Base64.getEncoder().encodeToString(jpeg);
         if (vm.google) {
             String json = "{\"contents\":[{\"parts\":["
                         + "{\"text\":" + js(prompt) + "},"
@@ -19611,6 +29237,17 @@ class Brain {
         }
     }
 
+    private String describeScreenViaLocalAi(BufferedImage img, String prompt) throws Exception {
+        BufferedImage rgb = toRgb(img);
+        ByteArrayOutputStream jb = new ByteArrayOutputStream();
+        ImageIO.write(rgb, "jpg", jb);
+        String b64 = Base64.getEncoder().encodeToString(jb.toByteArray());
+        return LocalAiKit.chatWithImages(prompt,
+                Collections.singletonList("image/jpeg"),
+                Collections.singletonList(b64),
+                2048, 0.2, this::isTaskAborted);
+    }
+
     /** Step 1: the vision model describes the current screen for this question. */
     String describeScreen(String userText) throws Exception {
         BufferedImage img = screenImage(1600);
@@ -19619,21 +29256,35 @@ class Brain {
             "The user asked: \"" + userText + "\"\n" +
             "Describe what you see clearly and accurately: the main app or window, the key content, and any " +
             "readable text that matters for the question. Be factual and do not guess. Max 250 words.";
+        if (LocalAiKit.isLocalOnly() || (LocalAiKit.isHybrid() && !hasKey())) {
+            lastCallUsedLocal = true;
+            markLocalBadge(!LocalAiKit.isLocalOnly());
+            return describeScreenViaLocalAi(img, prompt);
+        }
         List<Target> cands = visionCandidates();
         if (cands.isEmpty()) throw new Exception("no vision model available on this key");
         StringBuilder errs = new StringBuilder();
+        Throwable lastErr = null;
         for (Target vm : cands) {
             try {
                 String d = visionCall(vm, img, prompt, 2048, 0.2);
                 if (!d.isEmpty()) {
+                    lastCallUsedLocal = false;
+                    markLocalBadge(false);
                     log("vision (" + vm + "): " + shortStr(d));
                     return d;
                 }
             } catch (Throwable t) {
+                lastErr = t;
                 String msg = String.valueOf(t.getMessage());
                 errs.append(vm).append(':').append(shortStr(msg)).append(';');
                 log("vision " + vm + " failed: " + shortStr(msg));
             }
+        }
+        if (!isTaskAborted() && LocalAiKit.isHybrid() && isHybridFallbackError(lastErr) && LocalAiKit.hasUsableServer()) {
+            lastCallUsedLocal = true;
+            markLocalBadge(true);
+            return describeScreenViaLocalAi(img, prompt);
         }
         throw new Exception(errs.toString());
     }
@@ -19669,6 +29320,10 @@ class Brain {
             skipLinger = true;
             Thread.sleep(380);
             desc = describeScreen(userText);
+        } catch (LocalAiKit.LocalChatException lce) {
+            if (lce.visionUnsupported) return lce.getMessage();
+            log("vision error: " + lce);
+            return "Sorry, Local AI couldn't inspect your screen right now.";
         } catch (Throwable t) {
             log("vision error: " + t);
             return "Sorry, I couldn't look at your screen right now.";
@@ -19692,19 +29347,18 @@ class Brain {
 
     static double num(Object o) { return Double.parseDouble(o.toString()); }
 
-    /** Asks one vision model for the element's centre, in the pixel space of img. Null = not found. */
+    /** Asks one vision model for a normalized 0-1000 box_2d, mapped into image coords. Null = not found. */
     double[] askLocate(Target vm, BufferedImage img, String desc, String hint) throws Exception {
         BufferedImage rgb = toRgb(img);
         String prompt =
-            "You are a pixel-accurate UI element locator.\n" +
-            "Image size: " + rgb.getWidth() + " x " + rgb.getHeight() + " pixels (origin top-left, x to the right, y downward).\n" +
+            "You are a precision UI element locator.\n" +
             "Find: \"" + desc + "\".\n" +
             (hint == null ? "" : hint + "\n") +
             "Locate the clickable element ITSELF. For a desktop, taskbar or Start-menu icon use the icon picture, " +
             "NOT the text caption underneath it. For a button, menu item or tab use the shape that holds its label.\n" +
-            "Reply with ONLY JSON: {\"found\":true,\"box\":[x1,y1,x2,y2]} where the box tightly encloses that element " +
-            "in image pixels, or {\"found\":false}.";
-        String content = visionCall(vm, rgb, prompt, 2048, 0.1);
+            "Reply with ONLY JSON: {\"found\":true,\"box_2d\":[ymin,xmin,ymax,xmax]} using coordinates normalized 0-1000 " +
+            "([0,0]=top-left, [1000,1000]=bottom-right of this image), or {\"found\":false}. Never output raw pixels.";
+        String content = visionCall(vm, rgb, prompt, 1024, 0.08);
         String j = extractJson(content);
         if (j == null) throw new Exception("no json");
         Object o = jparse(j);
@@ -19712,15 +29366,17 @@ class Brain {
         Map<?, ?> m = (Map<?, ?>) o;
         Object found = m.get("found");
         if (found instanceof Boolean && !((Boolean) found)) return null;
-        Object bx = m.get("box");
-        if (bx instanceof List && ((List<?>) bx).size() >= 4) {
-            List<?> b = (List<?>) bx;
-            double x1 = num(b.get(0)), y1 = num(b.get(1)), x2 = num(b.get(2)), y2 = num(b.get(3));
-            return new double[]{(x1 + x2) / 2.0, (y1 + y2) / 2.0};
+        double[] b2 = ScreenCoords.parseBox2d(m);
+        if (b2 != null) {
+            int[] pt = ScreenCoords.box2dToLogical(b2[0], b2[1], b2[2], b2[3],
+                new Rectangle(0, 0, rgb.getWidth(), rgb.getHeight()));
+            return new double[]{pt[0], pt[1]};
         }
         Object xo = m.get("x"), yo = m.get("y");
         if (xo == null || yo == null) throw new Exception("no coords");
-        return new double[]{num(xo), num(yo)};
+        double nx = num(xo), ny = num(yo);
+        int[] pt = ScreenCoords.normalizedPointToLogical(nx, ny, new Rectangle(0, 0, rgb.getWidth(), rgb.getHeight()));
+        return new double[]{pt[0], pt[1]};
     }
 
     /** Pass 2: zoom into a 2x crop around the first guess and re-measure, so the click lands on the element's true centre. */
@@ -19808,12 +29464,12 @@ class Brain {
 
         // 1) Do I already know this app? Check the remembered spot first (one quick zoomed look).
         String mk = memKey;
-        if (mk != null) {
+        if (mk != null && !ProtonMemory.isDynamicOrGlobalTarget(desc)) {
             try {
-                Map<String, Object> el = ProtonMemory.recall(mk, desc);
+                ProtonMemory.Fg fg = curFg;
+                Rectangle win = (fg != null && fg.rect != null) ? fg.rect : vb;
+                Map<String, Object> el = ProtonMemory.recall(mk, desc, win);
                 if (el != null) {
-                    ProtonMemory.Fg fg = curFg;
-                    Rectangle win = (fg != null && fg.rect != null) ? fg.rect : vb;
                     int[] ex = ProtonMemory.expected(el, win);
                     boolean avoided = false;
                     if (ex != null) for (int[] av : avoidPts) if (Math.hypot(ex[0] - av[0], ex[1] - av[1]) < 30) avoided = true;
@@ -19956,29 +29612,25 @@ class Brain {
         }
     }
 
-    /** After launching an app: wait for its window, then for its splash / start screen to settle. */
+    /** After launching an app: wait via AppWaiter three-phase smart settle (12s heavy apps / 5s normal). */
     void waitAppReady(String name) {
         try {
-            long t0 = System.currentTimeMillis();
-            boolean found = false;
-            while (System.currentTimeMillis() - t0 < 18000) {
-                abortCheck();
-                if (findOpenWindow(name) != null) { found = true; break; }
-                Thread.sleep(500);
-            }
-            Thread.sleep(found ? 1200 : 2200);
-            waitSettled(found ? 15000 : 6000, 700);
+            AppWaiter.waitForAppLaunch(this, name);
         } catch (Throwable ignored) {}
     }
 
     void mouseClick(int kind) throws Exception {   // 1 = single, 2 = double, 3 = right
-        Robot r = new Robot();
+        mouseClick(new Robot(), kind);
+    }
+
+    void mouseClick(Robot r, int kind) throws Exception {   // 1 = single, 2 = double, 3 = right
+        Robot rb = r != null ? r : new Robot();
         int btn = kind == 3 ? InputEvent.BUTTON3_DOWN_MASK : InputEvent.BUTTON1_DOWN_MASK;
         int n = kind == 2 ? 2 : 1;
         for (int i = 0; i < n; i++) {
-            r.mousePress(btn); Thread.sleep(50 + humanRnd.nextInt(40));
-            r.mouseRelease(btn);
-            if (i + 1 < n) Thread.sleep(90 + humanRnd.nextInt(60));
+            rb.mousePress(btn); Thread.sleep(40 + humanRnd.nextInt(30));
+            rb.mouseRelease(btn);
+            if (i + 1 < n) Thread.sleep(75 + humanRnd.nextInt(45));
         }
     }
 
@@ -20081,7 +29733,7 @@ class Brain {
     }
 
     String visionChat(Target vm, BufferedImage img, String prompt, int maxTokens) throws Exception {
-        return visionCall(vm, ProtonMemory.fit(img, 1400), prompt, maxTokens, 0.2);
+        return visionCall(vm, img, prompt, maxTokens, 0.2);
     }
 
     static double[] parseVisionCoords(Map<String, Object> d) {
@@ -20175,6 +29827,10 @@ class Brain {
     }
 
     String doGui(String goal) throws Exception {
+        return ScreenAgent.run(this, goal);
+    }
+
+    String doGuiLegacy(String goal) throws Exception {
         if (goal == null || goal.trim().isEmpty()) return "failed: no goal";
         log("gui goal: " + goal);
         List<String> hist = new ArrayList<>();
@@ -20418,74 +30074,30 @@ class Brain {
     }
 
     String actFindClick(String desc) throws Exception {
-        if (desc == null || desc.trim().isEmpty()) return "no description";
-        avoidPts.clear();
-        boolean focusLike = FOCUSLIKE_RX.matcher(desc).find();
-        int[] xy = locateWithScroll(desc);
-        humanMove(xy[0], xy[1]);
-        Thread.sleep(160 + humanRnd.nextInt(140));
-        boolean changed = false;
-        int tries = 0;
-        while (true) {
-            tries++;
-            int[] before = snapThumb(480, 270);
-            mouseClick(1);
-            changed = waitChange(before, tries == 1 ? 1600 : 1200);
-            if (changed || focusLike || tries >= 3) break;
-            log("click on \"" + shortLabel(desc) + "\" had no visible effect (try " + tries + ")");
-            if (tries == 1) {
-                Thread.sleep(450);   // same spot again: the first click may only have activated the window
-            } else {
-                avoidPts.add(new int[]{xy[0], xy[1]});
-                UiaScanner.invalidate();
-                try {
-                    xy = locateWithScroll(desc);
-                    humanMove(xy[0], xy[1]);
-                    Thread.sleep(180);
-                } catch (Exception ex) { break; }
-            }
-        }
-        if (changed || focusLike) {
-            learnFromLocate("click", desc, xy);
-            if (changed) { try { waitSettled(7000, 250); } catch (CompanionAbort ca) { throw ca; } catch (Exception ignored) {} }
-        }
-        return "clicked \"" + desc + "\" at " + xy[0] + "," + xy[1] + (changed || focusLike ? "" : " (no visible effect)");
+        PrecisionGrounder.ClickOutcome co = PrecisionGrounder.executeFindClick(
+            this, new Robot(), desc, HumanCursor.ClickType.LEFT, true);
+        if (co.changed) { try { waitSettled(5000, 200); } catch (CompanionAbort ca) { throw ca; } catch (Exception ignored) {} }
+        return "clicked \"" + desc + "\" at " + co.x + "," + co.y + " via " + co.source
+            + (co.changed ? "" : " (no visible effect)");
     }
 
     String actFindDoubleClick(String desc) throws Exception {
-        if (desc == null || desc.trim().isEmpty()) return "no description";
-        avoidPts.clear();
-        int[] xy = locateWithScroll(desc);
-        humanMove(xy[0], xy[1]);
-        Thread.sleep(160 + humanRnd.nextInt(140));
-        int[] before = snapThumb(480, 270);
-        mouseClick(2);
-        boolean changed = waitChange(before, 1800);
-        learnFromLocate("doubleclick", desc, xy);
-        if (changed) { try { waitSettled(7000, 250); } catch (CompanionAbort ca) { throw ca; } catch (Exception ignored) {} }
-        return "double-clicked \"" + desc + "\" at " + xy[0] + "," + xy[1];
+        PrecisionGrounder.ClickOutcome co = PrecisionGrounder.executeFindClick(
+            this, new Robot(), desc, HumanCursor.ClickType.DOUBLE, false);
+        try { waitSettled(5000, 200); } catch (CompanionAbort ca) { throw ca; } catch (Exception ignored) {}
+        return "double-clicked \"" + desc + "\" at " + co.x + "," + co.y + " via " + co.source;
     }
 
     String actFindRightClick(String desc) throws Exception {
-        if (desc == null || desc.trim().isEmpty()) return "no description";
-        avoidPts.clear();
-        int[] xy = locateWithScroll(desc);
-        humanMove(xy[0], xy[1]);
-        Thread.sleep(160 + humanRnd.nextInt(140));
-        int[] before = snapThumb(480, 270);
-        mouseClick(3);
-        boolean changed = waitChange(before, 1500);
-        learnFromLocate("rightclick", desc, xy);
-        return "right-clicked \"" + desc + "\" at " + xy[0] + "," + xy[1] + (changed ? "" : " (no visible effect)");
+        PrecisionGrounder.ClickOutcome co = PrecisionGrounder.executeFindClick(
+            this, new Robot(), desc, HumanCursor.ClickType.RIGHT, false);
+        return "right-clicked \"" + desc + "\" at " + co.x + "," + co.y + " via " + co.source;
     }
 
     String actFindMove(String desc) throws Exception {
-        if (desc == null || desc.trim().isEmpty()) return "no description";
-        avoidPts.clear();
-        int[] xy = locateWithScroll(desc);
-        humanMove(xy[0], xy[1]);
-        learnFromLocate("move", desc, xy);
-        return "moved to \"" + desc + "\" at " + xy[0] + "," + xy[1];
+        PrecisionGrounder.ClickOutcome co = PrecisionGrounder.executeFindClick(
+            this, new Robot(), desc, HumanCursor.ClickType.MOVE_ONLY, false);
+        return "moved to \"" + desc + "\" at " + co.x + "," + co.y + " via " + co.source;
     }
 
     byte[] synthesizeOpenRouter(String text) throws Exception {
@@ -21501,6 +31113,35 @@ class Brain {
         return null;
     }
 
+    static String extractSmallModelReply(String raw, boolean preserveFormatting) {
+        if (raw == null) return "";
+        String cleaned = ProtonIDE.norm(raw).replaceAll("(?s)<think>.*?</think>", "").trim();
+        if (cleaned.isEmpty()) return "";
+        // If a small model emitted broken JSON containing a "speech": "..." field, salvage it.
+        java.util.regex.Matcher sm = java.util.regex.Pattern.compile(
+                "(?is)\"speech\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)(?:\"|$)").matcher(cleaned);
+        if (sm.find()) {
+            String salvaged = sm.group(1)
+                    .replace("\\n", "\n")
+                    .replace("\\\"", "\"")
+                    .replace("\\\\", "\\")
+                    .trim();
+            if (!salvaged.isEmpty()) return salvaged;
+        }
+        // Strip empty/broken trailing JSON wrapper tokens if it started with JSON.
+        String stripped = cleaned;
+        if (stripped.startsWith("{") && stripped.contains("\"steps\"")) {
+            stripped = stripped.replaceAll("(?is),\\s*\"steps\"\\s*:.*$", "")
+                               .replaceAll("[{}\\[\\]]", " ")
+                               .trim();
+        }
+        if (preserveFormatting || stripped.contains("\n") || stripped.contains("```") || stripped.length() >= 80) {
+            return cleanComplex(stripped);
+        }
+        String sp = cleanSpoken(stripped);
+        return sp.isEmpty() ? stripped : sp;
+    }
+
     Plan parsePlan(String raw) {
         String j = extractJson(raw);
         if (j == null) return null;
@@ -21517,7 +31158,10 @@ class Brain {
                     Map<?, ?> sm = (Map<?, ?>) so;
                     Step s = new Step();
                     if (sm.get("action") != null) s.action = sm.get("action").toString().toLowerCase().trim();
-                    if (sm.get("target") != null) s.target = sm.get("target").toString();
+                    Object tgtObj = sm.get("target") != null ? sm.get("target")
+                            : (sm.get("arg") != null ? sm.get("arg")
+                            : (sm.get("command") != null ? sm.get("command") : sm.get("cmd")));
+                    if (tgtObj != null) s.target = tgtObj.toString();
                     Object w = sm.get("wait");
                     if (w instanceof Number) s.waitMs = ((Number) w).longValue();
                     if (!s.action.isEmpty()) p.steps.add(s);
@@ -21526,7 +31170,10 @@ class Brain {
             }
             Step s = new Step();
             if (m.get("action") != null) s.action = m.get("action").toString().toLowerCase().trim();
-            if (m.get("target") != null) s.target = m.get("target").toString();
+            Object rootTgt = m.get("target") != null ? m.get("target")
+                    : (m.get("arg") != null ? m.get("arg")
+                    : (m.get("command") != null ? m.get("command") : m.get("cmd")));
+            if (rootTgt != null) s.target = rootTgt.toString();
             if (!s.action.isEmpty()) p.steps.add(s);
             return p;
         } catch (Exception e) { return null; }

@@ -32,11 +32,10 @@ import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.net.Proxy;
 import java.net.URI;
+import java.net.URL;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
@@ -48,6 +47,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -58,9 +58,8 @@ import javax.imageio.ImageWriteParam;
 import javax.imageio.ImageWriter;
 import javax.imageio.plugins.jpeg.JPEGImageWriteParam;
 import javax.imageio.stream.MemoryCacheImageOutputStream;
+import javax.net.ssl.HttpsURLConnection;
 import javax.sound.sampled.*;
-import javax.tools.JavaCompiler;
-import javax.tools.ToolProvider;
 
 public class main {
 
@@ -2958,6 +2957,7 @@ class ProtonFrame extends JFrame {
         s.missionActive = false;
         s.companionSublabel = "";
         queryGen++;
+        try { NetKit.abortAll(); } catch (Throwable ignored) {}
         try { brain.stopSpeaking(); } catch (Throwable ignored) {}
         s.companionMode = false;
         s.companionDone = false;
@@ -3878,6 +3878,184 @@ final class Prefs {
 }
 
 /* =============================================================== */
+/*  ZERO-MODULE HTTP + COMPILER BRIDGE (java.base Only)            */
+/* =============================================================== */
+
+final class NetKit {
+    static final class HttpRes {
+        final int statusCode;
+        final String body;
+        HttpRes(int statusCode, String body) {
+            this.statusCode = statusCode;
+            this.body = body == null ? "" : body;
+        }
+    }
+
+    private static final Set<HttpURLConnection> ACTIVE_CONNS =
+            Collections.synchronizedSet(new HashSet<>());
+
+    static void abortAll() {
+        List<HttpURLConnection> snapshot;
+        synchronized (ACTIVE_CONNS) {
+            snapshot = new ArrayList<>(ACTIVE_CONNS);
+        }
+        for (HttpURLConnection c : snapshot) {
+            try { c.disconnect(); } catch (Throwable ignored) {}
+        }
+    }
+
+    static HttpRes get(String url, Map<String, String> headers,
+                       int connectTimeoutMs, int readTimeoutMs,
+                       boolean followRedirects, boolean noProxy,
+                       BooleanSupplier abortCheck) throws Exception {
+        return request("GET", url, null, headers, connectTimeoutMs, readTimeoutMs,
+                followRedirects, noProxy, abortCheck);
+    }
+
+    static HttpRes postJson(String url, String jsonBody, Map<String, String> headers,
+                            int connectTimeoutMs, int readTimeoutMs,
+                            boolean noProxy, BooleanSupplier abortCheck) throws Exception {
+        Map<String, String> merged = new LinkedHashMap<>();
+        merged.put("Content-Type", "application/json");
+        merged.put("Accept", "application/json");
+        if (headers != null) merged.putAll(headers);
+        return request("POST", url, jsonBody == null ? "" : jsonBody, merged,
+                connectTimeoutMs, readTimeoutMs, false, noProxy, abortCheck);
+    }
+
+    static HttpRes request(String method, String url, String body, Map<String, String> headers,
+                           int connectTimeoutMs, int readTimeoutMs,
+                           boolean followRedirects, boolean noProxy,
+                           BooleanSupplier abortCheck) throws Exception {
+        if (abortCheck != null && abortCheck.getAsBoolean()) {
+            throw new CancellationException("Cancelled by user");
+        }
+        final AtomicReference<HttpURLConnection> connRef = new AtomicReference<>();
+        if (abortCheck == null) {
+            return executeBlocking(method, url, body, headers, connectTimeoutMs, readTimeoutMs,
+                    followRedirects, noProxy, connRef);
+        }
+        CompletableFuture<HttpRes> fut = CompletableFuture.supplyAsync(() -> {
+            try {
+                return executeBlocking(method, url, body, headers, connectTimeoutMs, readTimeoutMs,
+                        followRedirects, noProxy, connRef);
+            } catch (Exception ex) {
+                throw new RuntimeException(ex);
+            }
+        });
+        while (true) {
+            if (abortCheck.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                HttpURLConnection c = connRef.getAndSet(null);
+                if (c != null) { try { c.disconnect(); } catch (Throwable ignored) {} }
+                fut.cancel(true);
+                throw new CancellationException(Thread.currentThread().isInterrupted()
+                        ? "Interrupted" : "Cancelled by user");
+            }
+            try {
+                return fut.get(100, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException te) {
+                // Keep polling abortCheck every 100ms until the connection returns or cancels.
+            } catch (ExecutionException ee) {
+                Throwable cause = ee.getCause();
+                if (cause instanceof RuntimeException && cause.getCause() instanceof Exception) {
+                    throw (Exception) cause.getCause();
+                }
+                if (cause instanceof Exception) throw (Exception) cause;
+                throw new IOException(String.valueOf(cause));
+            } catch (InterruptedException ie) {
+                HttpURLConnection c = connRef.getAndSet(null);
+                if (c != null) { try { c.disconnect(); } catch (Throwable ignored) {} }
+                fut.cancel(true);
+                Thread.currentThread().interrupt();
+                throw new CancellationException("Interrupted");
+            }
+        }
+    }
+
+    private static HttpRes executeBlocking(String method, String url, String body,
+                                           Map<String, String> headers,
+                                           int connectTimeoutMs, int readTimeoutMs,
+                                           boolean followRedirects, boolean noProxy,
+                                           AtomicReference<HttpURLConnection> connRef) throws Exception {
+        String curUrl = url;
+        String curMethod = method == null ? "GET" : method.toUpperCase(Locale.ROOT);
+        String curBody = body;
+        int hops = followRedirects ? 5 : 0;
+
+        for (int i = 0; i <= hops; i++) {
+            URL target = URI.create(curUrl).toURL();
+            HttpURLConnection c = (HttpURLConnection) (noProxy
+                    ? target.openConnection(Proxy.NO_PROXY)
+                    : target.openConnection());
+            if (c instanceof HttpsURLConnection) {
+                HttpsURLConnection https = (HttpsURLConnection) c;
+                https.setInstanceFollowRedirects(false);
+            } else {
+                c.setInstanceFollowRedirects(false);
+            }
+            c.setRequestMethod(curMethod);
+            c.setConnectTimeout(Math.max(100, connectTimeoutMs));
+            c.setReadTimeout(Math.max(100, readTimeoutMs));
+            if (headers != null) {
+                for (Map.Entry<String, String> e : headers.entrySet()) {
+                    if (e.getKey() != null && e.getValue() != null) {
+                        c.setRequestProperty(e.getKey(), e.getValue());
+                    }
+                }
+            }
+
+            ACTIVE_CONNS.add(c);
+            connRef.set(c);
+            try {
+                if ("POST".equals(curMethod) || "PUT".equals(curMethod) || "PATCH".equals(curMethod)) {
+                    c.setDoOutput(true);
+                    byte[] bytes = (curBody == null ? "" : curBody).getBytes(StandardCharsets.UTF_8);
+                    try (OutputStream os = c.getOutputStream()) {
+                        os.write(bytes);
+                    }
+                }
+                int code = c.getResponseCode();
+                if (followRedirects && i < hops
+                        && (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)) {
+                    String loc = c.getHeaderField("Location");
+                    if (loc != null && !loc.trim().isEmpty()) {
+                        curUrl = URI.create(curUrl).resolve(loc.trim()).toString();
+                        if (code == 301 || code == 302 || code == 303) {
+                            curMethod = "GET";
+                            curBody = null;
+                        }
+                        continue;
+                    }
+                }
+                InputStream in = (code >= 400) ? c.getErrorStream() : c.getInputStream();
+                String respBody = Brain.readStr(in);
+                return new HttpRes(code, respBody);
+            } finally {
+                ACTIVE_CONNS.remove(c);
+                connRef.compareAndSet(c, null);
+                try { c.disconnect(); } catch (Throwable ignored) {}
+            }
+        }
+        throw new IOException("Too many redirects for " + url);
+    }
+
+    /** Optional in-process JDK compiler invoked reflectively so java.compiler is not required at compile time. */
+    static int trySystemJavaCompiler(OutputStream errOut, String... args) {
+        try {
+            Class<?> tp = Class.forName("javax.tools.ToolProvider");
+            Object jc = tp.getMethod("getSystemJavaCompiler").invoke(null);
+            if (jc == null) return Integer.MIN_VALUE;
+            Object rc = jc.getClass()
+                    .getMethod("run", InputStream.class, OutputStream.class, OutputStream.class, String[].class)
+                    .invoke(jc, null, errOut, errOut, args);
+            return rc instanceof Integer ? (Integer) rc : -1;
+        } catch (Throwable ignored) {
+            return Integer.MIN_VALUE;
+        }
+    }
+}
+
+/* =============================================================== */
 /*  OFFLINE LOCAL AI -- auto-discovery + inference for Ollama &    */
 /*  LM Studio (OpenAI-compatible /v1/chat/completions endpoint).   */
 /* =============================================================== */
@@ -3909,15 +4087,6 @@ final class LocalAiKit {
     static volatile boolean fallbackActive = false;
     static volatile boolean scanning       = false;
     static volatile String  lastProbeError = "";
-
-    private static final HttpClient PROBE_CLIENT = HttpClient.newBuilder()
-            .proxy(HttpClient.Builder.NO_PROXY)
-            .connectTimeout(Duration.ofMillis(700))
-            .build();
-    private static final HttpClient CHAT_CLIENT = HttpClient.newBuilder()
-            .proxy(HttpClient.Builder.NO_PROXY)
-            .connectTimeout(Duration.ofSeconds(10))
-            .build();
 
     private static final Object STATE_LOCK = new Object();
     private static volatile Runnable stateListener;
@@ -4135,17 +4304,14 @@ final class LocalAiKit {
     }
 
     private static String probeGet(String url) throws Exception {
-        HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .timeout(Duration.ofMillis(700))
-                .header("Accept", "application/json")
-                .GET()
-                .build();
-        HttpResponse<String> resp = PROBE_CLIENT.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-            throw new IOException("HTTP " + resp.statusCode());
+        NetKit.HttpRes resp = NetKit.get(
+                url,
+                Collections.singletonMap("Accept", "application/json"),
+                700, 700, false, true, null);
+        if (resp.statusCode < 200 || resp.statusCode >= 300) {
+            throw new IOException("HTTP " + resp.statusCode);
         }
-        return resp.body();
+        return resp.body;
     }
 
     private static DetectResult probeOllama(String baseUrl) {
@@ -4251,40 +4417,10 @@ final class LocalAiKit {
                 + ",\"max_tokens\":" + toks
                 + ",\"stream\":false}";
 
-        HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .timeout(Duration.ofSeconds(120))
-                .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8))
-                .build();
-
-        CompletableFuture<HttpResponse<String>> fut =
-                CHAT_CLIENT.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        HttpResponse<String> resp = null;
-        while (true) {
-            if ((abortCheck != null && abortCheck.getAsBoolean()) || Thread.currentThread().isInterrupted()) {
-                fut.cancel(true);
-                throw new CancellationException("Cancelled by user");
-            }
-            try {
-                resp = fut.get(150, TimeUnit.MILLISECONDS);
-                break;
-            } catch (TimeoutException te) {
-                // Keep polling abortCheck every 150ms until the 120s HttpClient timeout finishes or cancels.
-            } catch (ExecutionException ee) {
-                Throwable cause = ee.getCause();
-                if (cause instanceof Exception) throw (Exception) cause;
-                throw new IOException(String.valueOf(cause));
-            } catch (InterruptedException ie) {
-                fut.cancel(true);
-                Thread.currentThread().interrupt();
-                throw new CancellationException("Interrupted");
-            }
-        }
-
-        int code = resp.statusCode();
-        String body = resp.body() == null ? "" : resp.body();
+        NetKit.HttpRes resp = NetKit.postJson(
+                url, payload, null, 10_000, 120_000, true, abortCheck);
+        int code = resp.statusCode;
+        String body = resp.body;
         if (code >= 400) {
             String low = body.toLowerCase(Locale.ROOT);
             boolean visionReject = hasImages && (code == 400 || code == 415 || code == 422
@@ -4523,23 +4659,20 @@ final class UpdateKit {
     }
 
     private static String httpGet(String url) throws IOException {
-        HttpURLConnection c = null;
         try {
-            c = (HttpURLConnection) URI.create(url).toURL().openConnection();
-            c.setRequestProperty("User-Agent", UA);
-            c.setRequestProperty("Accept", "application/vnd.github+json");
-            c.setConnectTimeout(12000);
-            c.setReadTimeout(15000);
-            c.setInstanceFollowRedirects(true);
-            int code = c.getResponseCode();
+            Map<String, String> hdrs = new LinkedHashMap<>();
+            hdrs.put("User-Agent", UA);
+            hdrs.put("Accept", "application/vnd.github+json");
+            NetKit.HttpRes res = NetKit.get(url, hdrs, 12000, 15000, true, false, null);
+            int code = res.statusCode;
             if (code == 403 || code == 429)
                 throw new IOException("GitHub is busy \u00B7 try again in a minute.");
             if (code >= 400) throw new IOException("GitHub is unreachable right now.");
-            return readAll(c.getInputStream());
-        } catch (IllegalArgumentException ex) {
+            return res.body;
+        } catch (IOException io) {
+            throw io;
+        } catch (Exception ex) {
             throw new IOException("GitHub is unreachable right now.");
-        } finally {
-            if (c != null) c.disconnect();
         }
     }
 
@@ -4605,24 +4738,20 @@ final class UpdateKit {
     private static void compile(File source, File classesDir) throws IOException {
         if (!classesDir.isDirectory() && !classesDir.mkdirs())
             throw new IOException("Couldn't prepare the update folder.");
-        JavaCompiler jc = ToolProvider.getSystemJavaCompiler();
-        if (jc != null) {
-            ByteArrayOutputStream err = new ByteArrayOutputStream();
-            int rc;
-            try {
-                rc = jc.run(null, null, err, "-encoding", "UTF-8", "-d",
-                        classesDir.getAbsolutePath(), source.getAbsolutePath());
-            } catch (Throwable t) {
-                rc = -1;
-            }
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int rc = NetKit.trySystemJavaCompiler(err, "-encoding", "UTF-8", "-d",
+                classesDir.getAbsolutePath(), source.getAbsolutePath());
+        if (rc != Integer.MIN_VALUE) {
             if (rc != 0) throw new IOException(compileError(
                     new String(err.toByteArray(), StandardCharsets.UTF_8)));
             return;
         }
-        File javac = new File(System.getProperty("java.home", ""),
-                "bin" + File.separator + "javac");
+        String javaHome = System.getProperty("java.home", "");
+        File javac = new File(javaHome, "bin" + File.separator + "javac.exe");
+        if (!javac.isFile()) javac = new File(javaHome, "bin" + File.separator + "javac");
+        if (!javac.isFile()) javac = new File(javaHome + File.separator + ".." + File.separator + "bin" + File.separator + "javac.exe");
         if (!javac.isFile()) {
-            javac = new File(System.getProperty("java.home", "") + File.separator + ".."
+            javac = new File(javaHome + File.separator + ".."
                     + File.separator + "bin" + File.separator + "javac");
         }
         if (!javac.isFile()) throw new IOException("Java compiler not found on this PC.");
@@ -13730,8 +13859,6 @@ class ProtonIDE extends JFrame {
 
     private Boolean runEmbeddedJavac(File target) {
         try {
-            javax.tools.JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
-            if (compiler == null) return null;
             List<File> srcs = collectJavaSources(target.getParentFile());
             if (srcs.isEmpty()) srcs = Collections.singletonList(target);
             List<String> args = new ArrayList<>();
@@ -13739,7 +13866,8 @@ class ProtonIDE extends JFrame {
             args.add("UTF-8");
             for (File f : srcs) args.add(f.getAbsolutePath());
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            int rc = compiler.run(null, baos, baos, args.toArray(new String[0]));
+            int rc = NetKit.trySystemJavaCompiler(baos, args.toArray(new String[0]));
+            if (rc == Integer.MIN_VALUE) return null;
             String out = baos.toString(StandardCharsets.UTF_8);
             if (!out.isEmpty()) appendConsole(out + (out.endsWith("\n") ? "" : "\n"), rc == 0 ? MUTED : ERR);
             if (rc == 0) {
@@ -22382,10 +22510,6 @@ final class VisionModelRouter {
     static volatile String googleApiBase = Brain.GOOGLE_BASE;
     static volatile boolean lastVisionUsedExternal = false;
 
-    private static final HttpClient GOOGLE_HTTP = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(15))
-            .build();
-
     static final class ApiResult {
         final String modelUsed;
         final String body;
@@ -22509,16 +22633,11 @@ final class VisionModelRouter {
             brain.abortCheck();
 
             String url = base + "/models/" + Brain.enc(model) + ":generateContent?key=" + Brain.enc(brain.googleKey);
-            HttpRequest req = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(Math.max(10, readTimeoutSec)))
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(payloadJson, StandardCharsets.UTF_8))
-                    .build();
-            HttpResponse<String> resp = GOOGLE_HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            int code = resp.statusCode();
-            String body = resp.body() == null ? "" : resp.body();
+            int readMs = Math.max(10, readTimeoutSec) * 1000;
+            NetKit.HttpRes resp = NetKit.postJson(
+                    url, payloadJson, null, 15_000, readMs, false, () -> brain.isAborted());
+            int code = resp.statusCode;
+            String body = resp.body;
 
             if (code >= 200 && code < 300) {
                 return new ApiResult(model, body, code);
@@ -25063,10 +25182,6 @@ final class MissionRunner {
     static final String[] STEP_CAP_LABELS = {"15 steps", "30 steps", "50 steps"};
     static volatile int maxSteps = loadMaxSteps();
 
-    private static final HttpClient WEB_LOOKUP_HTTP = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(4))
-            .followRedirects(HttpClient.Redirect.NORMAL)
-            .build();
     static volatile String ddgHtmlBase = "https://html.duckduckgo.com/html/?q=";
 
     static int loadMaxSteps() {
@@ -25098,16 +25213,12 @@ final class MissionRunner {
         try {
             String targetUrl = (q.startsWith("http://") || q.startsWith("https://"))
                     ? q : (ddgHtmlBase + Brain.enc(q));
-            HttpRequest req = HttpRequest.newBuilder()
-                    .uri(URI.create(targetUrl))
-                    .timeout(Duration.ofSeconds(4))
-                    .header("User-Agent", Brain.WEB_UA)
-                    .header("Accept-Language", "en-US,en;q=0.9")
-                    .GET()
-                    .build();
-            HttpResponse<String> resp = WEB_LOOKUP_HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (resp.statusCode() < 200 || resp.statusCode() >= 400 || resp.body() == null) return "";
-            String clean = Brain.stripHtml(resp.body());
+            Map<String, String> hdrs = new LinkedHashMap<>();
+            hdrs.put("User-Agent", Brain.WEB_UA);
+            hdrs.put("Accept-Language", "en-US,en;q=0.9");
+            NetKit.HttpRes resp = NetKit.get(targetUrl, hdrs, 4000, 4000, true, false, null);
+            if (resp.statusCode < 200 || resp.statusCode >= 400 || resp.body.isEmpty()) return "";
+            String clean = Brain.stripHtml(resp.body);
             if (clean.length() > 2500) clean = clean.substring(0, 2500);
             return clean;
         } catch (Throwable ignored) {
@@ -25785,10 +25896,6 @@ class Brain {
     volatile String  lastScreenDesc = "";     // last thing the vision model saw (for follow-ups)
     volatile long    lastScreenTime = 0L;
 
-    private static final HttpClient YT_HTTP = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(4))
-            .followRedirects(HttpClient.Redirect.NORMAL)
-            .build();
     private static final java.util.regex.Pattern YT_VIDEO_ID_RX = java.util.regex.Pattern.compile(
             "\"videoId\"\\s*:\\s*\"([a-zA-Z0-9_-]{11})\"");
     private static final java.util.regex.Pattern YT_PLAY_Q1 = java.util.regex.Pattern.compile(
@@ -25828,16 +25935,12 @@ class Brain {
             String base = youtubeSearchBase == null || youtubeSearchBase.trim().isEmpty()
                     ? "https://www.youtube.com" : youtubeSearchBase.replaceAll("/+$", "");
             String searchUrl = base + "/results?search_query=" + enc(query.trim());
-            HttpRequest req = HttpRequest.newBuilder()
-                    .uri(URI.create(searchUrl))
-                    .timeout(Duration.ofSeconds(4))
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                    .header("Accept-Language", "en-US,en;q=0.9")
-                    .GET()
-                    .build();
-            HttpResponse<String> resp = YT_HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (resp.statusCode() < 200 || resp.statusCode() >= 300 || resp.body() == null) return null;
-            java.util.regex.Matcher m = YT_VIDEO_ID_RX.matcher(resp.body());
+            Map<String, String> hdrs = new LinkedHashMap<>();
+            hdrs.put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
+            hdrs.put("Accept-Language", "en-US,en;q=0.9");
+            NetKit.HttpRes resp = NetKit.get(searchUrl, hdrs, 4000, 4000, true, false, null);
+            if (resp.statusCode < 200 || resp.statusCode >= 300 || resp.body.isEmpty()) return null;
+            java.util.regex.Matcher m = YT_VIDEO_ID_RX.matcher(resp.body);
             if (m.find()) return m.group(1);
         } catch (Throwable ignored) {}
         return null;
@@ -25983,19 +26086,14 @@ class Brain {
     }
 
     String orPostJson(String path, String json, int readTimeoutMs) throws Exception {
-        HttpURLConnection c = orConn(path, readTimeoutMs);
-        c.setRequestMethod("POST");
-        c.setDoOutput(true);
-        c.setRequestProperty("Content-Type", "application/json");
-        c.setRequestProperty("Accept", "application/json");
-        try (OutputStream o = c.getOutputStream()) {
-            o.write(json.getBytes(StandardCharsets.UTF_8));
-        }
-        int code = c.getResponseCode();
-        InputStream in = (code >= 400) ? c.getErrorStream() : c.getInputStream();
-        String body = readStr(in);
-        if (code >= 400) throw new ApiException("openrouter", code, body);
-        return body;
+        Map<String, String> hdrs = new LinkedHashMap<>();
+        hdrs.put("Authorization", "Bearer " + openrouterKey);
+        hdrs.put("HTTP-Referer", OR_REFERER);
+        hdrs.put("X-Title", OR_TITLE);
+        NetKit.HttpRes res = NetKit.postJson(
+                OPENROUTER_BASE + path, json, hdrs, 20_000, readTimeoutMs, false, this::isAborted);
+        if (res.statusCode >= 400) throw new ApiException("openrouter", res.statusCode, res.body);
+        return res.body;
     }
 
     byte[] orPostBytes(String path, String json, int readTimeoutMs) throws Exception {
@@ -31080,9 +31178,15 @@ class Brain {
      * ============================================================ */
     final java.util.Random humanRnd = new java.util.Random();
 
-    void abortCheck() throws CompanionAbort {
+    boolean isAborted() {
+        BooleanSupplier chk = abortChecker;
+        if (chk != null && chk.getAsBoolean()) return true;
         CompanionHooks h = companion;
-        if (h != null && h.isAborted()) throw new CompanionAbort();
+        return h != null && h.isAborted();
+    }
+
+    void abortCheck() throws CompanionAbort {
+        if (isAborted()) throw new CompanionAbort();
     }
 
     /** Glides the real cursor to (tx,ty) along a slightly curved, eased path (about 0.6s - 2.8s). */

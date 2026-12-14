@@ -69,7 +69,7 @@ public class main {
      *  VERSIONING & BRAND IDENTITY (Single Source of Truth)
      * ============================================================ */
     static final String APP_NAME            = "PROTON AI";
-    static final String APP_VERSION         = "v1.4.2"; // <-- Change version here
+    static final String APP_VERSION         = "v1.4.25"; // <-- Change version here
     static final String APP_COMPANY         = "Dev365";
     static final String APP_COPYRIGHT_SHORT = "\u00A9 2026 " + APP_COMPANY;
     static final String APP_COPYRIGHT       = APP_COPYRIGHT_SHORT + ". All rights reserved.";
@@ -1731,7 +1731,10 @@ final class S {
     volatile int     companionStep  = 0;     // 1-based active step
     volatile int     companionTotal = 0;
     volatile String  companionLabel = "";    // active action name
+    volatile String  companionSublabel = ""; // mission thought / AppWaiter subtitle
+    volatile boolean missionActive = false;  // true while MissionRunner owns the HUD
     volatile boolean companionPaused = false; // user-yield / sensitive-action pause
+    volatile boolean companionConfirmMode = false; // true during CUA safety_decision gate ("Confirm & Continue")
     volatile boolean abortTask       = false; // set by Stop button / Escape
     volatile boolean localActive     = LocalAiKit.isLocalBadgeActive();
 }
@@ -2813,17 +2816,46 @@ class ProtonFrame extends JFrame {
             }
             public void enter(int totalSteps) { self.enterCompanionMode(totalSteps); }
             public void onStep(int index, int total, String action, String target) {
-                s.companionStep = index + 1;
-                s.companionTotal = total;
-                s.companionLabel = formatPillLabel(action, target);
+                if (s.missionActive) {
+                    String msg = target == null ? "" : target.trim();
+                    if (!msg.isEmpty()) s.companionSublabel = formatPillLabel(action, msg);
+                } else {
+                    s.companionStep = index + 1;
+                    s.companionTotal = total;
+                    s.companionLabel = formatPillLabel(action, target);
+                }
+                ActionPillOverlay p = actionPill;
+                if (p != null) SwingUtilities.invokeLater(p::repaint);
+            }
+            public void onMissionHud(String headline, String subtitle) {
+                s.missionActive = true;
+                if (headline != null && !headline.trim().isEmpty()) s.companionLabel = headline.trim();
+                s.companionSublabel = subtitle == null ? "" : subtitle.trim();
                 ActionPillOverlay p = actionPill;
                 if (p != null) SwingUtilities.invokeLater(p::repaint);
             }
             public void onPause(boolean paused, String reason) {
                 s.companionPaused = paused;
-                if (reason != null && !reason.trim().isEmpty()) s.companionLabel = reason.trim();
+                if (!paused) s.companionConfirmMode = false;
+                if (reason != null && !reason.trim().isEmpty()) {
+                    if (s.missionActive) s.companionSublabel = reason.trim();
+                    else s.companionLabel = reason.trim();
+                }
                 ActionPillOverlay p = actionPill;
                 if (p != null) SwingUtilities.invokeLater(p::repaint);
+            }
+            public void onConfirmPause(String reason) {
+                s.companionConfirmMode = true;
+                s.companionPaused = true;
+                String msg = (reason == null || reason.trim().isEmpty())
+                        ? "Confirm sensitive action before continuing" : reason.trim();
+                if (!s.missionActive) s.companionLabel = "Confirm sensitive action";
+                s.companionSublabel = msg;
+                SwingUtilities.invokeLater(() -> {
+                    ActionPillOverlay p = ensureActionPill();
+                    if (!p.isVisible()) p.showOverlay();
+                    else p.repaint();
+                });
             }
             public boolean isPaused() { return s.companionPaused; }
             public void onDone() {
@@ -2847,7 +2879,9 @@ class ProtonFrame extends JFrame {
     void resumeCompanion() {
         HumanCursor.syncLastPointerFromScreen();
         s.companionPaused = false;
-        s.companionLabel = "Resuming...";
+        s.companionConfirmMode = false;
+        if (s.missionActive) s.companionSublabel = "Resuming...";
+        else s.companionLabel = "Resuming...";
         ActionPillOverlay p = actionPill;
         if (p != null) SwingUtilities.invokeLater(p::repaint);
     }
@@ -2874,11 +2908,14 @@ class ProtonFrame extends JFrame {
     void enterCompanionMode(int totalSteps) {
         s.abortTask = false;
         s.companionPaused = false;
+        s.companionConfirmMode = false;
         s.companionDone = false;
         s.companionMode = true;
+        s.missionActive = false;
         s.companionStep = 0;
         s.companionTotal = totalSteps;
         s.companionLabel = "Starting...";
+        s.companionSublabel = "";
         SwingUtilities.invokeLater(() -> {
             closeSettings();
             setThinking(true);
@@ -2893,7 +2930,9 @@ class ProtonFrame extends JFrame {
     /** Called when steps finish: flash emerald Done dot (~900ms) and hide without popping ProtonFrame. */
     void exitCompanionMode(boolean completed) {
         s.companionMode = false;
+        s.missionActive = false;
         s.companionPaused = false;
+        s.companionConfirmMode = false;
         s.abortTask = false;
         SwingUtilities.invokeLater(() -> {
             setThinking(false);
@@ -2901,9 +2940,11 @@ class ProtonFrame extends JFrame {
                 s.companionDone = true;
                 s.companionDoneTime = System.currentTimeMillis();
                 s.companionLabel = "Done";
+                s.companionSublabel = "";
                 if (actionPill != null) actionPill.showDoneThenHide();
             } else {
                 s.companionDone = false;
+                s.companionSublabel = "";
                 if (actionPill != null) actionPill.hideOverlay();
                 if (companionWasVisible) restoreFromCompanion();
             }
@@ -2914,6 +2955,9 @@ class ProtonFrame extends JFrame {
     void abortCompanion() {
         s.abortTask = true;
         s.companionPaused = false;
+        s.companionConfirmMode = false;
+        s.missionActive = false;
+        s.companionSublabel = "";
         queryGen++;
         try { brain.stopSpeaking(); } catch (Throwable ignored) {}
         s.companionMode = false;
@@ -2943,6 +2987,8 @@ class ProtonFrame extends JFrame {
         settingsPanel.setWake(Prefs.getBool("wake", false));
         settingsPanel.setNoise(NoiseSuppressor.level);
         settingsPanel.refreshLocalAiState();
+        settingsPanel.refreshMissionState();
+        settingsPanel.refreshVisionState();
         IconButton gear = rail.btns[3];
         Point p = SwingUtilities.convertPoint(gear, gear.getWidth() + 14, 0, getLayeredPane());
         Dimension d = settingsPanel.getPreferredSize();
@@ -5835,7 +5881,7 @@ final class WarmWinTts {
 @SuppressWarnings("serial")
 class SettingsPanel extends JComponent {
     private static final int PANEL_W = 396;
-    private static final int CONTENT_H = 886;
+    private static final int CONTENT_H = 1036;
 
     private final Runnable onClose;
     private final java.util.function.Consumer<Boolean> onWake;
@@ -5846,17 +5892,20 @@ class SettingsPanel extends JComponent {
     private float wakeAnim;
     private float autoAnim;
     private float summonAnim;
+    private float targetRingAnim;
     private javax.swing.Timer toggleTimer;
     private int scrollY = 0;
 
     private boolean hoverClose = false, hoverChange = false, hoverRefreshLocal = false, hoverUpdate = false;
-    private boolean hoverWake = false, hoverAuto = false, hoverSummon = false;
+    private boolean hoverWake = false, hoverAuto = false, hoverSummon = false, hoverTargetRing = false;
     private int hoverSeg = -1;
 
     private final Rectangle toggleR = new Rectangle();
     private final Rectangle wakeRowR = new Rectangle();
     private final Rectangle summonToggleR = new Rectangle();
     private final Rectangle summonRowR = new Rectangle();
+    private final Rectangle targetRingR = new Rectangle();
+    private final Rectangle targetRingRowR = new Rectangle();
     private final Rectangle closeR = new Rectangle();
     private final Rectangle keysR = new Rectangle();
     private final Rectangle localRefreshR = new Rectangle();
@@ -5871,9 +5920,13 @@ class SettingsPanel extends JComponent {
     final JComboBox<String> localProvCombo;
     final JComboBox<String> localModelCombo;
     final JTextField localUrlField;
+    final JComboBox<String> visionModelCombo;
+    final JComboBox<String> maxStepsCombo;
     private boolean syncingTheme = false;
     private boolean syncingLocalAi = false;
     private boolean syncingSummon = false;
+    private boolean syncingMission = false;
+    private boolean syncingVision = false;
     private static final String NO_MODELS_LABEL = "No models detected";
 
     SettingsPanel(boolean wakeOn, java.util.function.Consumer<Boolean> onWake, Runnable onClose,
@@ -5888,6 +5941,7 @@ class SettingsPanel extends JComponent {
         this.wakeAnim = wakeOn ? 1f : 0f;
         this.autoAnim = UpdateKit.auto ? 1f : 0f;
         this.summonAnim = GlobalHotkeyHook.enabled ? 1f : 0f;
+        this.targetRingAnim = TargetRingOverlay.enabled ? 1f : 0f;
         setOpaque(false);
         setLayout(null);
         setPreferredSize(new Dimension(PANEL_W, CONTENT_H));
@@ -5960,23 +6014,51 @@ class SettingsPanel extends JComponent {
 
         localUrlField = createUrlField();
         add(localUrlField);
+
+        visionModelCombo = createStringCombo(VisionModelRouter.MODEL_LABELS);
+        visionModelCombo.setSelectedIndex(VisionModelRouter.selectedIndex());
+        visionModelCombo.addActionListener(e -> {
+            if (syncingVision) return;
+            int idx = visionModelCombo.getSelectedIndex();
+            if (idx >= 0 && idx < VisionModelRouter.MODEL_KEYS.length) {
+                VisionModelRouter.setSelectedModelKey(VisionModelRouter.MODEL_KEYS[idx]);
+                repaint();
+            }
+        });
+        add(visionModelCombo);
+
+        maxStepsCombo = createStringCombo(MissionRunner.STEP_CAP_LABELS);
+        maxStepsCombo.setSelectedIndex(MissionRunner.stepCapIndex());
+        maxStepsCombo.addActionListener(e -> {
+            if (syncingMission) return;
+            int idx = maxStepsCombo.getSelectedIndex();
+            if (idx >= 0 && idx < MissionRunner.STEP_CAP_OPTIONS.length) {
+                MissionRunner.setMaxSteps(MissionRunner.STEP_CAP_OPTIONS[idx]);
+                repaint();
+            }
+        });
+        add(maxStepsCombo);
         refreshLocalAiState();
 
         toggleTimer = new javax.swing.Timer(16, e -> {
             float wt = SettingsPanel.this.wakeOn ? 1f : 0f;
             float at = UpdateKit.auto ? 1f : 0f;
             float st = GlobalHotkeyHook.enabled ? 1f : 0f;
+            float tr = TargetRingOverlay.enabled ? 1f : 0f;
             wakeAnim += (wt - wakeAnim) * 0.28f;
             autoAnim += (at - autoAnim) * 0.28f;
             summonAnim += (st - summonAnim) * 0.28f;
+            targetRingAnim += (tr - targetRingAnim) * 0.28f;
             boolean doneW = Math.abs(wt - wakeAnim) < 0.01f;
             boolean doneA = Math.abs(at - autoAnim) < 0.01f;
             boolean doneS = Math.abs(st - summonAnim) < 0.01f;
+            boolean doneT = Math.abs(tr - targetRingAnim) < 0.01f;
             if (doneW) wakeAnim = wt;
             if (doneA) autoAnim = at;
             if (doneS) summonAnim = st;
+            if (doneT) targetRingAnim = tr;
             repaint();
-            if (doneW && doneA && doneS) toggleTimer.stop();
+            if (doneW && doneA && doneS && doneT) toggleTimer.stop();
         });
         toggleTimer.setCoalesce(true);
 
@@ -5988,6 +6070,12 @@ class SettingsPanel extends JComponent {
                 if (keysR.contains(p)) { SettingsPanel.this.onChangeKeys.run(); return; }
                 if (localRefreshR.contains(p)) { LocalAiKit.detectAsync(null); repaint(); return; }
                 if (updateR.contains(p)) { UpdateKit.pressUpdate(); repaint(); return; }
+                if (targetRingR.contains(p) || targetRingRowR.contains(p)) {
+                    TargetRingOverlay.setEnabled(!TargetRingOverlay.enabled);
+                    toggleTimer.start();
+                    repaint();
+                    return;
+                }
                 if (summonToggleR.contains(p) || summonRowR.contains(p)) {
                     GlobalHotkeyHook.setEnabled(!GlobalHotkeyHook.enabled);
                     toggleTimer.start();
@@ -6016,8 +6104,8 @@ class SettingsPanel extends JComponent {
                 }
             }
             public void mouseExited(MouseEvent e) {
-                if (hoverClose || hoverChange || hoverRefreshLocal || hoverUpdate || hoverWake || hoverAuto || hoverSummon || hoverSeg != -1) {
-                    hoverClose = hoverChange = hoverRefreshLocal = hoverUpdate = hoverWake = hoverAuto = hoverSummon = false;
+                if (hoverClose || hoverChange || hoverRefreshLocal || hoverUpdate || hoverWake || hoverAuto || hoverSummon || hoverTargetRing || hoverSeg != -1) {
+                    hoverClose = hoverChange = hoverRefreshLocal = hoverUpdate = hoverWake = hoverAuto = hoverSummon = hoverTargetRing = false;
                     hoverSeg = -1;
                     repaint();
                 }
@@ -6033,6 +6121,7 @@ class SettingsPanel extends JComponent {
                 boolean hu = p.y >= 58 && updateR.contains(p);
                 boolean hw = p.y >= 58 && (toggleR.contains(p) || wakeRowR.contains(p));
                 boolean hsm = p.y >= 58 && (summonToggleR.contains(p) || summonRowR.contains(p));
+                boolean htr = p.y >= 58 && (targetRingR.contains(p) || targetRingRowR.contains(p));
                 boolean ha = p.y >= 58 && (autoR.contains(p) || autoRowR.contains(p));
                 int hs = -1;
                 if (p.y >= 58) {
@@ -6041,9 +6130,9 @@ class SettingsPanel extends JComponent {
                     }
                 }
                 if (hc != hoverClose || hch != hoverChange || hrl != hoverRefreshLocal || hu != hoverUpdate
-                        || hw != hoverWake || hsm != hoverSummon || ha != hoverAuto || hs != hoverSeg) {
+                        || hw != hoverWake || hsm != hoverSummon || htr != hoverTargetRing || ha != hoverAuto || hs != hoverSeg) {
                     hoverClose = hc; hoverChange = hch; hoverRefreshLocal = hrl; hoverUpdate = hu;
-                    hoverWake = hw; hoverSummon = hsm; hoverAuto = ha; hoverSeg = hs;
+                    hoverWake = hw; hoverSummon = hsm; hoverTargetRing = htr; hoverAuto = ha; hoverSeg = hs;
                     repaint();
                 }
                 String tip = null;
@@ -6297,6 +6386,11 @@ class SettingsPanel extends JComponent {
         syncFloatingComp(localProvCombo, lcbX, cLocalY + 86, lcbW, lcbH, h);
         syncFloatingComp(localModelCombo, lcbX, cLocalY + 120, lcbW, lcbH, h);
         syncFloatingComp(localUrlField, lcbX, cLocalY + 166, lcbW, 26, h);
+        int cVisY = cLocalY + 204 + 8;
+        int vcbW = 196;
+        syncFloatingComp(visionModelCombo, cardX + cardW - 14 - vcbW, cVisY + 28, vcbW, 28, h);
+        int c4y = cVisY + 104 + 8;
+        syncFloatingComp(maxStepsCombo, cardX + cardW - 14 - 124, c4y + 156, 124, 26, h);
     }
 
     @Override
@@ -6322,6 +6416,31 @@ class SettingsPanel extends JComponent {
             }
         } finally {
             syncingSummon = false;
+        }
+        repaint();
+    }
+
+    void refreshVisionState() {
+        syncingVision = true;
+        try {
+            targetRingAnim = TargetRingOverlay.enabled ? 1f : 0f;
+            if (visionModelCombo != null) {
+                visionModelCombo.setSelectedIndex(VisionModelRouter.selectedIndex());
+            }
+        } finally {
+            syncingVision = false;
+        }
+        repaint();
+    }
+
+    void refreshMissionState() {
+        syncingMission = true;
+        try {
+            if (maxStepsCombo != null) {
+                maxStepsCombo.setSelectedIndex(MissionRunner.stepCapIndex());
+            }
+        } finally {
+            syncingMission = false;
         }
         repaint();
     }
@@ -6687,8 +6806,30 @@ class SettingsPanel extends JComponent {
         g2.setColor(Theme.TEXT);
         g2.drawString("Custom URL", cardX + 16, cLocalY + 183);
 
+        // ---- Card 3c: VISION ENGINE ----
+        int cVisY = cLocalY + cLocalH + 8, cVisH = 104;
+        drawSubCard(g2, cardX, cVisY, cardW, cVisH);
+        g2.setFont(Fnt.get(Font.BOLD, 9.5f));
+        g2.setColor(Theme.TEXT3);
+        g2.drawString("VISION ENGINE", cardX + 16, cVisY + 18);
+
+        g2.setFont(Fnt.get(Font.BOLD, 11.5f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Vision Agent Model", cardX + 16, cVisY + 46);
+
+        g2.setColor(Theme.BORDER);
+        g2.drawLine(cardX + 16, cVisY + 62, cardX + cardW - 16, cVisY + 62);
+
+        targetRingRowR.setBounds(cardX + 8, cVisY + 65, cardW - 16, 36);
+        g2.setFont(Fnt.get(Font.BOLD, 12f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Show Vision Target Ring", cardX + 16, cVisY + 87);
+        int trX = cardX + cardW - 16 - 44, trY = cVisY + 71;
+        targetRingR.setBounds(trX, trY, 44, 24);
+        drawPillToggle(g2, trX, trY, targetRingAnim, hoverTargetRing);
+
         // ---- Card 4: SYSTEM & UPDATES ----
-        int c4y = cLocalY + cLocalH + 8, c4h = 154;
+        int c4y = cVisY + cVisH + 8, c4h = 192;
         updateCardR.setBounds(cardX, c4y, cardW, 98);
         drawSubCard(g2, cardX, c4y, cardW, c4h);
         g2.setFont(Fnt.get(Font.BOLD, 10f));
@@ -6766,6 +6907,13 @@ class SettingsPanel extends JComponent {
         int atx = cardX + cardW - 16 - 44, aty = c4y + 114;
         autoR.setBounds(atx, aty, 44, 24);
         drawPillToggle(g2, atx, aty, autoAnim, hoverAuto);
+
+        g2.setColor(Theme.BORDER);
+        g2.drawLine(cardX + 16, c4y + 148, cardX + cardW - 16, c4y + 148);
+
+        g2.setFont(Fnt.get(Font.BOLD, 12f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Max mission steps", cardX + 16, c4y + 173);
 
         String footer = main.APP_NAME + " " + main.APP_VERSION + " \u00B7 " + main.APP_COPYRIGHT_SHORT;
         g2.setFont(Fnt.get(Font.PLAIN, 11f));
@@ -15573,8 +15721,8 @@ class ProtonIDE extends JFrame {
 
 @SuppressWarnings("serial")
 class ActionPillOverlay extends JWindow {
-    static final int W = 410;
-    static final int H = 44;
+    static final int W = 436;
+    static final int H = 52;
     private static volatile ActionPillOverlay activeInstance;
     private static volatile boolean captureSuspended = false;
 
@@ -15586,9 +15734,11 @@ class ActionPillOverlay extends JWindow {
     private javax.swing.Timer hideTimer;
     private boolean hoverStop = false;
     private boolean hoverResume = false;
+    private boolean hoverPause = false;
     private boolean hoverPill = false;
     private final Rectangle stopR = new Rectangle();
     private final Rectangle resumeR = new Rectangle();
+    private final Rectangle pauseR = new Rectangle();
 
     ActionPillOverlay(S s, Runnable onAbort, Runnable onRestore) {
         this(s, onAbort, onRestore, null);
@@ -15616,14 +15766,15 @@ class ActionPillOverlay extends JWindow {
                     @Override public void mouseMoved(MouseEvent e) {
                         boolean hs = stopR.contains(e.getPoint());
                         boolean hr = s.companionPaused && resumeR.contains(e.getPoint());
-                        boolean hp = !hs && !hr;
-                        if (hs != hoverStop || hr != hoverResume || hp != hoverPill) {
-                            hoverStop = hs; hoverResume = hr; hoverPill = hp; repaint();
+                        boolean hpa = !s.companionDone && !s.companionPaused && s.missionActive && pauseR.contains(e.getPoint());
+                        boolean hp = !hs && !hr && !hpa;
+                        if (hs != hoverStop || hr != hoverResume || hpa != hoverPause || hp != hoverPill) {
+                            hoverStop = hs; hoverResume = hr; hoverPause = hpa; hoverPill = hp; repaint();
                         }
                     }
                     @Override public void mouseExited(MouseEvent e) {
-                        if (hoverStop || hoverResume || hoverPill) {
-                            hoverStop = false; hoverResume = false; hoverPill = false; repaint();
+                        if (hoverStop || hoverResume || hoverPause || hoverPill) {
+                            hoverStop = false; hoverResume = false; hoverPause = false; hoverPill = false; repaint();
                         }
                     }
                     @Override public void mouseClicked(MouseEvent e) {
@@ -15633,8 +15784,15 @@ class ActionPillOverlay extends JWindow {
                         } else if (s.companionPaused && resumeR.contains(e.getPoint())) {
                             HumanCursor.syncLastPointerFromScreen();
                             s.companionPaused = false;
+                            s.companionConfirmMode = false;
                             if (ActionPillOverlay.this.onResume != null) ActionPillOverlay.this.onResume.run();
                             else repaint();
+                        } else if (!s.companionDone && !s.companionPaused && s.missionActive && pauseR.contains(e.getPoint())) {
+                            s.companionPaused = true;
+                            if (s.companionSublabel == null || s.companionSublabel.trim().isEmpty()) {
+                                s.companionSublabel = "Paused by user \u2014 click Resume to continue";
+                            }
+                            repaint();
                         } else {
                             if (ActionPillOverlay.this.onRestore != null) ActionPillOverlay.this.onRestore.run();
                         }
@@ -15670,7 +15828,9 @@ class ActionPillOverlay extends JWindow {
                 int rightTextLimit = done ? (w - 16) : (sbX - 10);
 
                 if (paused) {
-                    int rw = 64;
+                    pauseR.setBounds(0, 0, 0, 0);
+                    String btnTxt = s.companionConfirmMode ? "Confirm & Continue" : "Resume";
+                    int rw = s.companionConfirmMode ? 126 : 64;
                     int rx = sbX - 6 - rw;
                     resumeR.setBounds(rx, sbY, rw, sbH);
                     RoundRectangle2D rrr = new RoundRectangle2D.Float(rx, sbY, rw, sbH, sbH, sbH);
@@ -15682,11 +15842,30 @@ class ActionPillOverlay extends JWindow {
                     g2.setFont(Fnt.get(Font.BOLD, 11f));
                     g2.setColor(hoverResume ? Color.BLACK : new Color(0xFCD34D));
                     FontMetrics rfm = g2.getFontMetrics();
-                    g2.drawString("Resume", rx + (rw - rfm.stringWidth("Resume")) / 2,
+                    g2.drawString(btnTxt, rx + (rw - rfm.stringWidth(btnTxt)) / 2,
                             sbY + (sbH + rfm.getAscent() - rfm.getDescent()) / 2);
                     rightTextLimit = rx - 8;
                 } else {
                     resumeR.setBounds(0, 0, 0, 0);
+                    if (!done && s.missionActive) {
+                        int pw = 56;
+                        int px = sbX - 6 - pw;
+                        pauseR.setBounds(px, sbY, pw, sbH);
+                        RoundRectangle2D prr = new RoundRectangle2D.Float(px, sbY, pw, sbH, sbH, sbH);
+                        g2.setColor(hoverPause ? Theme.alpha(Theme.ACCENT, 0.22) : Theme.ELEVATED);
+                        g2.fill(prr);
+                        g2.setColor(hoverPause ? Theme.ACCENT : Theme.BORDER);
+                        g2.setStroke(new BasicStroke(1f));
+                        g2.draw(prr);
+                        g2.setFont(Fnt.get(Font.BOLD, 11f));
+                        g2.setColor(hoverPause ? Theme.TEXT : Theme.TEXT2);
+                        FontMetrics pfm = g2.getFontMetrics();
+                        g2.drawString("Pause", px + (pw - pfm.stringWidth("Pause")) / 2,
+                                sbY + (sbH + pfm.getAscent() - pfm.getDescent()) / 2);
+                        rightTextLimit = px - 8;
+                    } else {
+                        pauseR.setBounds(0, 0, 0, 0);
+                    }
                 }
 
                 if (!done) {
@@ -15703,6 +15882,7 @@ class ActionPillOverlay extends JWindow {
                             sbY + (sbH + sfm.getAscent() - sfm.getDescent()) / 2);
                 }
 
+                String sub = s.companionSublabel == null ? "" : s.companionSublabel.trim();
                 String label;
                 if (done) {
                     label = "Done";
@@ -15711,7 +15891,9 @@ class ActionPillOverlay extends JWindow {
                     label = act.isEmpty() ? "Paused \u2014 you took control" : act;
                 } else {
                     String act = s.companionLabel == null ? "" : s.companionLabel.trim();
-                    if (s.companionTotal > 0 && s.companionStep > 0) {
+                    if (s.missionActive) {
+                        label = act.isEmpty() ? "Running mission..." : act;
+                    } else if (s.companionTotal > 0 && s.companionStep > 0) {
                         label = s.companionStep + "/" + s.companionTotal
                                 + (act.isEmpty() ? "" : " \u00B7 " + act);
                     } else {
@@ -15720,16 +15902,43 @@ class ActionPillOverlay extends JWindow {
                 }
                 int textX = 34;
                 int maxW = rightTextLimit - textX;
-                g2.setFont(Fnt.get(Font.BOLD, 12f));
-                g2.setColor(done ? new Color(0x86EFAC) : (paused ? new Color(0xFDE68A) : Theme.TEXT));
-                FontMetrics tfm = g2.getFontMetrics();
-                if (tfm.stringWidth(label) > maxW && maxW > 20) {
-                    while (label.length() > 3 && tfm.stringWidth(label + "\u2026") > maxW) {
-                        label = label.substring(0, label.length() - 1);
+                if (!done && (s.missionActive || !sub.isEmpty())) {
+                    g2.setFont(Fnt.get(Font.BOLD, 11.4f));
+                    g2.setColor(paused ? new Color(0xFDE68A) : Theme.TEXT);
+                    FontMetrics tfm = g2.getFontMetrics();
+                    if (tfm.stringWidth(label) > maxW && maxW > 20) {
+                        while (label.length() > 3 && tfm.stringWidth(label + "\u2026") > maxW) {
+                            label = label.substring(0, label.length() - 1);
+                        }
+                        label = label + "\u2026";
                     }
-                    label = label + "\u2026";
+                    g2.drawString(label, textX, cy - 3);
+
+                    if (!sub.isEmpty()) {
+                        g2.setFont(Fnt.get(Font.PLAIN, 10.2f));
+                        g2.setColor(paused ? new Color(0xFCD34D) : Theme.TEXT2);
+                        FontMetrics subFm = g2.getFontMetrics();
+                        String subDraw = sub;
+                        if (subFm.stringWidth(subDraw) > maxW && maxW > 20) {
+                            while (subDraw.length() > 3 && subFm.stringWidth(subDraw + "\u2026") > maxW) {
+                                subDraw = subDraw.substring(0, subDraw.length() - 1);
+                            }
+                            subDraw = subDraw + "\u2026";
+                        }
+                        g2.drawString(subDraw, textX, cy + 12);
+                    }
+                } else {
+                    g2.setFont(Fnt.get(Font.BOLD, 12f));
+                    g2.setColor(done ? new Color(0x86EFAC) : (paused ? new Color(0xFDE68A) : Theme.TEXT));
+                    FontMetrics tfm = g2.getFontMetrics();
+                    if (tfm.stringWidth(label) > maxW && maxW > 20) {
+                        while (label.length() > 3 && tfm.stringWidth(label + "\u2026") > maxW) {
+                            label = label.substring(0, label.length() - 1);
+                        }
+                        label = label + "\u2026";
+                    }
+                    g2.drawString(label, textX, cy + (tfm.getAscent() - tfm.getDescent()) / 2);
                 }
-                g2.drawString(label, textX, cy + (tfm.getAscent() - tfm.getDescent()) / 2);
                 g2.dispose();
             }
         };
@@ -15775,9 +15984,15 @@ class ActionPillOverlay extends JWindow {
 
     boolean isPausedForTest() { return s.companionPaused; }
 
+    void clickPauseForTest() {
+        s.companionPaused = true;
+        repaint();
+    }
+
     void clickResumeForTest() {
         HumanCursor.syncLastPointerFromScreen();
         s.companionPaused = false;
+        s.companionConfirmMode = false;
         if (onResume != null) onResume.run();
         else repaint();
     }
@@ -17587,6 +17802,18 @@ final class ScreenCoords {
         return box2dToLogical(ny0To1000, nx0To1000, ny0To1000, nx0To1000, captureLogicalBounds);
     }
 
+    /** Maps Gemini Computer Use 0-999 normalized point (x, y) directly to Robot logical coords. */
+    static int[] normalized999ToLogical(double nx0To999, double ny0To999, Rectangle captureLogicalBounds) {
+        Rectangle b = captureLogicalBounds != null ? captureLogicalBounds : primaryLogicalBounds();
+        double nx = Math.max(0.0, Math.min(999.0, nx0To999)) / 999.0;
+        double ny = Math.max(0.0, Math.min(999.0, ny0To999)) / 999.0;
+        int rx = b.x + (int) Math.round(nx * b.width);
+        int ry = b.y + (int) Math.round(ny * b.height);
+        rx = Math.max(b.x, Math.min(b.x + Math.max(1, b.width) - 1, rx));
+        ry = Math.max(b.y, Math.min(b.y + Math.max(1, b.height) - 1, ry));
+        return new int[]{rx, ry};
+    }
+
     /** Parses [ymin, xmin, ymax, xmax] from "box_2d" (or fallback 4-number "box"). */
     static double[] parseBox2d(Map<?, ?> m) {
         if (m == null) return null;
@@ -17623,6 +17850,127 @@ final class ScreenCoords {
             }
         } catch (Throwable ignored) {}
         return new int[]{rx, ry};
+    }
+}
+
+/* =============================================================== */
+/*  CLICK-THROUGH VISION TARGET RING (TargetRingOverlay v1.4.25)   */
+/* =============================================================== */
+
+final class TargetRingOverlay {
+    enum LockSource { UIA_OCR, MAGNETIC_SNAP, NATIVE_VISION }
+
+    static final int SIZE = 48;
+    static final Color COL_UIA_OCR       = new Color(0x34D399); // Emerald
+    static final Color COL_MAGNETIC_SNAP = new Color(0x38BDF8); // Cyan
+    static final Color COL_NATIVE_VISION = new Color(0xA855F7); // Violet
+
+    static volatile boolean enabled = loadEnabled();
+    private static volatile JWindow ringWin;
+    private static volatile LockSource activeSource = LockSource.NATIVE_VISION;
+    private static volatile LockSource lastFlashedSource = null;
+    private static volatile Point lastFlashedPos = null;
+
+    static boolean loadEnabled() {
+        try { return Prefs.getBool("vision.targetRing", true); } catch (Throwable t) { return true; }
+    }
+
+    static void setEnabled(boolean on) {
+        enabled = on;
+        try { Prefs.setBool("vision.targetRing", on); } catch (Throwable ignored) {}
+    }
+
+    static Color colorFor(LockSource src) {
+        if (src == LockSource.UIA_OCR) return COL_UIA_OCR;
+        if (src == LockSource.MAGNETIC_SNAP) return COL_MAGNETIC_SNAP;
+        return COL_NATIVE_VISION;
+    }
+
+    static LockSource getLastFlashedSourceForTest() { return lastFlashedSource; }
+    static Point getLastFlashedPosForTest() { return lastFlashedPos; }
+
+    private static JWindow ensureWindowOnEdt() {
+        if (ringWin != null) return ringWin;
+        JWindow w = new JWindow((Frame) null);
+        w.setAlwaysOnTop(true);
+        w.setFocusableWindowState(false);
+        try { w.setAutoRequestFocus(false); } catch (Throwable ignored) {}
+        try { w.setBackground(new Color(0, 0, 0, 0)); } catch (Throwable ignored) {}
+        w.setSize(SIZE, SIZE);
+        JComponent canvas = new JComponent() {
+            { setOpaque(false); }
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                Color col = colorFor(activeSource);
+                int cx = getWidth() / 2, cy = getHeight() / 2;
+                g2.setColor(Theme.alpha(col, 0.24));
+                g2.setStroke(new BasicStroke(4.5f));
+                g2.draw(new Ellipse2D.Double(cx - 17.5, cy - 17.5, 35, 35));
+                g2.setColor(col);
+                g2.setStroke(new BasicStroke(2.0f));
+                g2.draw(new Ellipse2D.Double(cx - 14.5, cy - 14.5, 29, 29));
+                g2.setStroke(new BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                g2.drawLine(cx - 21, cy, cx - 8, cy);
+                g2.drawLine(cx + 8, cy, cx + 21, cy);
+                g2.drawLine(cx, cy - 21, cx, cy - 8);
+                g2.drawLine(cx, cy + 8, cx, cy + 21);
+                g2.setColor(Color.WHITE);
+                g2.fill(new Ellipse2D.Double(cx - 2.2, cy - 2.2, 4.4, 4.4));
+                g2.dispose();
+            }
+        };
+        w.setLayout(new BorderLayout());
+        w.add(canvas, BorderLayout.CENTER);
+        ringWin = w;
+        return w;
+    }
+
+    static JWindow getWindowForTest() {
+        final JWindow[] box = new JWindow[1];
+        try {
+            Runnable r = () -> box[0] = ensureWindowOnEdt();
+            if (SwingUtilities.isEventDispatchThread()) r.run();
+            else SwingUtilities.invokeAndWait(r);
+        } catch (Throwable ignored) {}
+        return box[0];
+    }
+
+    /** Shows glowing click-through ring at (lx, ly) for ~200ms, hides cleanly, then waits 20ms before mousePress. */
+    static void flashBeforeClick(int logicalX, int logicalY, LockSource source) {
+        if (!enabled) return;
+        LockSource src = source != null ? source : LockSource.NATIVE_VISION;
+        lastFlashedSource = src;
+        lastFlashedPos = new Point(logicalX, logicalY);
+        if (GraphicsEnvironment.isHeadless()) return;
+        try {
+            Runnable showR = () -> {
+                JWindow w = ensureWindowOnEdt();
+                activeSource = src;
+                w.setLocation(logicalX - SIZE / 2, logicalY - SIZE / 2);
+                if (!w.isVisible()) w.setVisible(true);
+                w.repaint();
+            };
+            if (SwingUtilities.isEventDispatchThread()) showR.run();
+            else SwingUtilities.invokeAndWait(showR);
+
+            Thread.sleep(200);
+
+            Runnable hideR = () -> {
+                JWindow w = ringWin;
+                if (w != null && w.isVisible()) w.setVisible(false);
+            };
+            if (SwingUtilities.isEventDispatchThread()) hideR.run();
+            else SwingUtilities.invokeAndWait(hideR);
+
+            Thread.sleep(20);
+        } catch (Throwable ignored) {
+            try {
+                SwingUtilities.invokeLater(() -> {
+                    JWindow w = ringWin;
+                    if (w != null && w.isVisible()) w.setVisible(false);
+                });
+            } catch (Throwable ignored2) {}
+        }
     }
 }
 
@@ -17665,8 +18013,8 @@ final class HumanCursor {
         Brain.CompanionHooks h = brain.companion;
         String msg = (reason == null || reason.trim().isEmpty()) ? "Paused \u2014 you took control" : reason.trim();
         brain.log(msg);
-        if (h != null && ActionPillOverlay.isActiveVisible()) {
-            try { h.onPause(true, msg); } catch (Throwable ignored) {}
+        if (h != null && (ActionPillOverlay.isActiveVisible() || h.isPaused())) {
+            try { if (!h.isPaused()) h.onPause(true, msg); } catch (Throwable ignored) {}
             while (h.isPaused()) {
                 if (h.isAborted() || brain.isTaskAborted()) throw new Brain.CompanionAbort();
                 try { Thread.sleep(100); } catch (InterruptedException ie) { throw new Brain.CompanionAbort(); }
@@ -17711,6 +18059,11 @@ final class HumanCursor {
 
     static MoveResult moveAndClick(Robot robot, int targetX, int targetY, ClickType type,
                                    BooleanSupplier abortCheck) throws Exception {
+        return moveAndClick(robot, targetX, targetY, type, abortCheck, null);
+    }
+
+    static MoveResult moveAndClick(Robot robot, int targetX, int targetY, ClickType type,
+                                   BooleanSupplier abortCheck, TargetRingOverlay.LockSource lockSource) throws Exception {
         Robot rb = robot != null ? robot : new Robot();
         Rectangle vb = Brain.virtualBounds();
         int tx = Math.max(vb.x, Math.min(vb.x + Math.max(1, vb.width) - 1, targetX));
@@ -17786,6 +18139,9 @@ final class HumanCursor {
         Thread.sleep(60);
 
         if (type != null && type != ClickType.MOVE_ONLY) {
+            if (lockSource != null) {
+                TargetRingOverlay.flashBeforeClick(res.actualX, res.actualY, lockSource);
+            }
             int btn = (type == ClickType.RIGHT) ? InputEvent.BUTTON3_DOWN_MASK
                     : (type == ClickType.MIDDLE ? InputEvent.BUTTON2_DOWN_MASK : InputEvent.BUTTON1_DOWN_MASK);
             int count = (type == ClickType.DOUBLE) ? 2 : 1;
@@ -18022,6 +18378,50 @@ final class UiaBridge {
             "  if ($cmd -eq 'SCAN' -or $cmd -eq 'SCAN_ACTIVE') {",
             "    $res = [ProtonUiaDaemon]::ScanActive()",
             "    [Console]::Out.Write($res)",
+            "    [Console]::Out.Flush()",
+            "  }",
+            "  elseif ($cmd.StartsWith('OCR ')) {",
+            "    try {",
+            "      $imgPath = $line.Trim().Substring(4).Trim().Trim('\"')",
+            "      if (-not (Test-Path -LiteralPath $imgPath)) {",
+            "        Write-Output 'OCR_UNAVAILABLE'",
+            "      } else {",
+            "        Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null",
+            "        $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]",
+            "        Function Await($WinRtTask, $ResultType) { $netTask = $asTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask)); $netTask.Wait(-1) | Out-Null; $netTask.Result }",
+            "        $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]",
+            "        $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]",
+            "        $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]",
+            "        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()",
+            "        if ($engine -eq $null) {",
+            "          Write-Output 'OCR_UNAVAILABLE'",
+            "        } else {",
+            "          $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])",
+            "          $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])",
+            "          $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])",
+            "          $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])",
+            "          $ocrRes = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])",
+            "          $sb = New-Object System.Text.StringBuilder",
+            "          foreach ($ln in $ocrRes.Lines) {",
+            "            foreach ($wd in $ln.Words) {",
+            "              $r = $wd.BoundingRect",
+            "              $txt = ($wd.Text -replace '[\\r\\n\\|]', ' ').Trim()",
+            "              if ($txt.Length -gt 0 -and $r.Width -ge 3 -and $r.Height -ge 3) {",
+            "                $x = [int][Math]::Round($r.X); $y = [int][Math]::Round($r.Y); $w = [int][Math]::Round($r.Width); $ht = [int][Math]::Round($r.Height)",
+            "                $cx = $x + [int]($w / 2); $cy = $y + [int]($ht / 2)",
+            "                [void]$sb.Append('OCR|').Append($txt).Append('|').Append($cx).Append(',').Append($cy).Append('|').Append($x).Append(',').Append($y).Append(',').Append($w).Append(',').Append($ht).Append(\"`n\")",
+            "              }",
+            "            }",
+            "          }",
+            "          try { if ($bmp -ne $null) { $bmp.Dispose() } } catch {}",
+            "          try { if ($stream -ne $null) { $stream.Dispose() } } catch {}",
+            "          [Console]::Out.Write($sb.ToString())",
+            "        }",
+            "      }",
+            "    } catch {",
+            "      Write-Output 'OCR_UNAVAILABLE'",
+            "    }",
+            "    Write-Output 'END'",
             "    [Console]::Out.Flush()",
             "  }",
             "}"
@@ -18286,6 +18686,213 @@ final class UiaBridge {
             } catch (Throwable ignored) {}
         }
         return (gotWin || !s.elements.isEmpty() || s.primaryPhysW > 0) ? s : null;
+    }
+
+    static List<ScreenMap.OcrBox> runWinRtOcr(BufferedImage captureImg, Rectangle captureRegion) {
+        List<ScreenMap.OcrBox> out = new ArrayList<>();
+        if (!Brain.isWin() || captureImg == null) return out;
+        File tmp = null;
+        try {
+            tmp = File.createTempFile("proton_ocr_", ".png");
+            ImageIO.write(captureImg, "png", tmp);
+            List<String> lines = new ArrayList<>();
+            synchronized (LOCK) {
+                if (!ensureStartedLocked()) return out;
+                writer.write("OCR " + tmp.getAbsolutePath() + "\n");
+                writer.flush();
+                long dl = System.currentTimeMillis() + 3500L;
+                while (System.currentTimeMillis() < dl) {
+                    if (reader.ready()) {
+                        String line = reader.readLine();
+                        if (line == null || "END".equals(line.trim())) break;
+                        if (!"OCR_UNAVAILABLE".equals(line.trim())) lines.add(line);
+                    } else {
+                        if (!proc.isAlive()) break;
+                        Thread.sleep(6);
+                    }
+                }
+            }
+            Rectangle cap = captureRegion != null ? captureRegion : ScreenCoords.primaryLogicalBounds();
+            double rxScale = (double) cap.width / Math.max(1, captureImg.getWidth());
+            double ryScale = (double) cap.height / Math.max(1, captureImg.getHeight());
+            for (String raw : lines) {
+                if (raw == null || !raw.startsWith("OCR|")) continue;
+                String[] a = raw.split("\\|", 4);
+                if (a.length < 4) continue;
+                String txt = a[1].trim();
+                String[] rp = a[3].trim().split(",");
+                if (txt.isEmpty() || rp.length < 4) continue;
+                int ix = Integer.parseInt(rp[0].trim());
+                int iy = Integer.parseInt(rp[1].trim());
+                int iw = Integer.parseInt(rp[2].trim());
+                int ih = Integer.parseInt(rp[3].trim());
+                int lx = cap.x + (int) Math.round(ix * rxScale);
+                int ly = cap.y + (int) Math.round(iy * ryScale);
+                int lw = Math.max(1, (int) Math.round(iw * rxScale));
+                int lh = Math.max(1, (int) Math.round(ih * ryScale));
+                out.add(new ScreenMap.OcrBox(txt, new Rectangle(lx, ly, lw, lh)));
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (tmp != null) try { tmp.delete(); } catch (Throwable ignored) {}
+        }
+        return out;
+    }
+}
+
+/* =============================================================== */
+/*  UNIFIED SCREEN MAP & MAGNETIC SNAPPER (v1.4.25)                */
+/* =============================================================== */
+
+final class UiaOcrBridge {
+    static int countWindowElements(UiaBridge.UiaSnapshot snap) {
+        if (snap == null || snap.elements == null) return 0;
+        int n = 0;
+        for (UiaBridge.UiaElement e : snap.elements) {
+            if (e != null && !e.isTaskbar) n++;
+        }
+        return n;
+    }
+
+    static ScreenMap buildScreenMap(UiaBridge.UiaSnapshot snap, BufferedImage captureImg, Rectangle captureBounds) {
+        List<ScreenMap.OcrBox> ocr = (captureImg != null && countWindowElements(snap) < 8)
+                ? UiaBridge.runWinRtOcr(captureImg, captureBounds)
+                : Collections.emptyList();
+        return ScreenMap.from(snap, ocr);
+    }
+
+    static ScreenMap enrichWithOcr(ScreenMap existing, BufferedImage captureImg, Rectangle captureBounds) {
+        if (captureImg == null) return existing;
+        if (existing != null) {
+            for (ScreenMap.ScreenElement el : existing.elements) {
+                if (el != null && el.fromOcr) return existing;
+            }
+        }
+        List<ScreenMap.OcrBox> ocr = UiaBridge.runWinRtOcr(captureImg, captureBounds);
+        if (ocr == null || ocr.isEmpty()) return existing;
+        return ScreenMap.from(existing != null ? existing.uia : null, ocr);
+    }
+
+    static ScreenMap scanMerged(BufferedImage optionalCaptureImg, Rectangle optionalBounds) {
+        UiaBridge.UiaSnapshot snap = UiaBridge.scanActiveWindow();
+        List<ScreenMap.OcrBox> ocr = optionalCaptureImg != null
+                ? UiaBridge.runWinRtOcr(optionalCaptureImg, optionalBounds)
+                : Collections.emptyList();
+        return ScreenMap.from(snap, ocr);
+    }
+}
+
+final class ScreenMap {
+    static final class OcrBox {
+        final String text;
+        final Rectangle bounds; // Logical screen bounds
+        OcrBox(String text, Rectangle bounds) {
+            this.text = text == null ? "" : text;
+            this.bounds = bounds == null ? new Rectangle() : bounds;
+        }
+    }
+
+    static final class ScreenElement {
+        final String label;
+        final String type;
+        final Rectangle bounds; // Logical screen bounds
+        final int cx, cy;
+        final boolean fromOcr;
+        final boolean fromTaskbar;
+        ScreenElement(String label, String type, Rectangle bounds, boolean fromOcr, boolean fromTaskbar) {
+            this.label = label == null ? "" : label;
+            this.type = type == null ? "" : type;
+            this.bounds = bounds == null ? new Rectangle() : bounds;
+            this.cx = this.bounds.x + this.bounds.width / 2;
+            this.cy = this.bounds.y + this.bounds.height / 2;
+            this.fromOcr = fromOcr;
+            this.fromTaskbar = fromTaskbar;
+        }
+    }
+
+    final UiaBridge.UiaSnapshot uia;
+    final List<ScreenElement> elements = new ArrayList<>();
+
+    private ScreenMap(UiaBridge.UiaSnapshot uia) {
+        this.uia = uia;
+    }
+
+    static ScreenMap from(UiaBridge.UiaSnapshot snap, List<OcrBox> ocrBoxes) {
+        ScreenMap map = new ScreenMap(snap);
+        if (snap != null && snap.elements != null) {
+            for (UiaBridge.UiaElement e : snap.elements) {
+                if (e == null || e.bounds == null) continue;
+                map.elements.add(new ScreenElement(e.name, e.type, e.bounds, false, e.isTaskbar));
+            }
+        }
+        if (ocrBoxes != null) {
+            for (OcrBox ob : ocrBoxes) {
+                if (ob == null || ob.bounds == null || ob.text.isEmpty()) continue;
+                map.elements.add(new ScreenElement(ob.text, "OcrText", ob.bounds, true, false));
+            }
+        }
+        return map;
+    }
+}
+
+final class MagneticSnapper {
+    static final double MAX_SNAP_DIST_PX = 28.0;
+    static final int MAX_BOX_W = 500;
+    static final int MAX_BOX_H = 300;
+
+    static final class SnapResult {
+        final boolean snapped;
+        final int x, y;
+        final int dx, dy;
+        final String label;
+        final TargetRingOverlay.LockSource lockSource;
+        SnapResult(boolean snapped, int x, int y, int dx, int dy, String label, TargetRingOverlay.LockSource lockSource) {
+            this.snapped = snapped;
+            this.x = x; this.y = y;
+            this.dx = dx; this.dy = dy;
+            this.label = label == null ? "" : label;
+            this.lockSource = lockSource;
+        }
+    }
+
+    static SnapResult snap(ScreenMap map, int rawX, int rawY) {
+        if (map == null || map.elements.isEmpty()) {
+            return new SnapResult(false, rawX, rawY, 0, 0, "", TargetRingOverlay.LockSource.NATIVE_VISION);
+        }
+        ScreenMap.ScreenElement containedBest = null;
+        long bestArea = Long.MAX_VALUE;
+        ScreenMap.ScreenElement nearestBest = null;
+        double bestDist = MAX_SNAP_DIST_PX + 0.001;
+
+        for (ScreenMap.ScreenElement el : map.elements) {
+            Rectangle b = el.bounds;
+            if (b == null || b.width < 4 || b.height < 4) continue;
+            if (b.width > MAX_BOX_W || b.height > MAX_BOX_H) continue;
+            if (el.label == null || el.label.trim().isEmpty()) continue;
+
+            if (b.contains(rawX, rawY)) {
+                long area = (long) b.width * (long) b.height;
+                if (area < bestArea) {
+                    bestArea = area;
+                    containedBest = el;
+                }
+            } else {
+                double d = Math.hypot(el.cx - rawX, el.cy - rawY);
+                if (d <= MAX_SNAP_DIST_PX && d < bestDist) {
+                    bestDist = d;
+                    nearestBest = el;
+                }
+            }
+        }
+
+        ScreenMap.ScreenElement chosen = containedBest != null ? containedBest : nearestBest;
+        if (chosen != null) {
+            return new SnapResult(
+                true, chosen.cx, chosen.cy,
+                chosen.cx - rawX, chosen.cy - rawY,
+                chosen.label, TargetRingOverlay.LockSource.MAGNETIC_SNAP);
+        }
+        return new SnapResult(false, rawX, rawY, 0, 0, "", TargetRingOverlay.LockSource.NATIVE_VISION);
     }
 }
 
@@ -21516,6 +22123,28 @@ final class TurboVision {
         g.dispose();
     }
 
+    /** Draws subtle 3x3 crosshair reference grid onto a 384x384 Sniper Zoom crop. */
+    static void drawGrid3x3(BufferedImage crop) {
+        if (crop == null) return;
+        Graphics2D g = crop.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        int W = crop.getWidth(), H = crop.getHeight();
+        g.setColor(new Color(56, 189, 248, 72));
+        g.setStroke(new BasicStroke(1.0f));
+        for (int k = 1; k <= 2; k++) {
+            int gx = (W * k) / 3;
+            int gy = (H * k) / 3;
+            g.drawLine(gx, 0, gx, H);
+            g.drawLine(0, gy, W, gy);
+        }
+        int cx = W / 2, cy = H / 2;
+        g.setColor(new Color(168, 85, 247, 195));
+        g.drawLine(cx - 14, cy, cx + 14, cy);
+        g.drawLine(cx, cy - 14, cx, cy + 14);
+        g.drawOval(cx - 7, cy - 7, 14, 14);
+        g.dispose();
+    }
+
     static byte[] encodeJpeg(BufferedImage img, float quality) throws IOException {
         BufferedImage rgb = toRgb(img);
         float q = Math.max(0.15f, Math.min(0.95f, quality));
@@ -21651,6 +22280,960 @@ final class TurboVision {
 }
 
 /* =============================================================== */
+/*  VISION MODEL ROUTER & AUTO-FALLBACK (v1.4.25)                  */
+/* =============================================================== */
+
+final class VisionModelRouter {
+    static final String MODEL_HYDROGEN   = "gemini-4-hydrogen";
+    static final String MODEL_NEON       = "gemini-4-neon";
+    static final String MODEL_CARBON     = "gemini-4-carbon";
+    static final String MODEL_FLASH38    = "gemini-3.8-flash";
+    static final String MODEL_FLASHLITE  = "gemini-3.5-flash-lite";
+    static final String MODEL_EXTERNAL   = "external";
+
+    static final String[] MODEL_KEYS = {
+        MODEL_HYDROGEN, MODEL_NEON, MODEL_CARBON, MODEL_FLASH38, MODEL_FLASHLITE, MODEL_EXTERNAL
+    };
+    static final String[] MODEL_LABELS = {
+        "gemini-4-hydrogen (Recommended)",
+        "gemini-4-neon (Pro Paid)",
+        "gemini-4-carbon (Pro Paid)",
+        "gemini-3.8-flash (Fast Backup)",
+        "gemini-3.5-flash-lite (Ultra-Fast)",
+        "OpenRouter / Local VLM (Fallback)"
+    };
+
+    static final long PAID_COOLDOWN_MS = 10L * 60L * 1000L; // 10-minute cooldown after 400/403/404/429
+    static final long TRANSIENT_COOLDOWN_MS = 60L * 1000L;  // 60-second cooldown on 429/503 cascade
+    static final java.util.concurrent.ConcurrentHashMap<String, Long> paidCooldownUntil =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    static final java.util.concurrent.ConcurrentHashMap<String, Long> transientCooldownUntil =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    static volatile String selectedModelKey = loadSelectedModelKey();
+    static volatile String googleApiBase = Brain.GOOGLE_BASE;
+    static volatile boolean lastVisionUsedExternal = false;
+
+    private static final HttpClient GOOGLE_HTTP = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(15))
+            .build();
+
+    static final class ApiResult {
+        final String modelUsed;
+        final String body;
+        final int httpStatus;
+        ApiResult(String modelUsed, String body, int httpStatus) {
+            this.modelUsed = modelUsed;
+            this.body = body;
+            this.httpStatus = httpStatus;
+        }
+    }
+
+    static String loadSelectedModelKey() {
+        try {
+            String v = Prefs.getString("vision.model", MODEL_HYDROGEN);
+            if (v != null) {
+                String k = v.trim();
+                for (String allowed : MODEL_KEYS) if (allowed.equals(k)) return k;
+            }
+        } catch (Throwable ignored) {}
+        return MODEL_HYDROGEN;
+    }
+
+    static void setSelectedModelKey(String key) {
+        String chosen = MODEL_HYDROGEN;
+        if (key != null) {
+            String k = key.trim();
+            for (String allowed : MODEL_KEYS) if (allowed.equals(k)) { chosen = k; break; }
+        }
+        selectedModelKey = chosen;
+        try { Prefs.setString("vision.model", chosen); } catch (Throwable ignored) {}
+    }
+
+    static int selectedIndex() {
+        String cur = selectedModelKey;
+        for (int i = 0; i < MODEL_KEYS.length; i++) {
+            if (MODEL_KEYS[i].equals(cur)) return i;
+        }
+        return 0;
+    }
+
+    static boolean isExternalSelected() { return MODEL_EXTERNAL.equals(selectedModelKey); }
+    static boolean isPaidModel(String model) { return MODEL_NEON.equals(model) || MODEL_CARBON.equals(model); }
+    static boolean shouldTriggerFallbackStatus(int code) {
+        return code == 400 || code == 403 || code == 404 || code == 429 || code == 503;
+    }
+
+    static boolean isInCooldown(String model) {
+        if (model == null) return false;
+        long now = System.currentTimeMillis();
+        Long until = paidCooldownUntil.get(model);
+        if (until != null) {
+            if (until > now) return true;
+            paidCooldownUntil.remove(model);
+        }
+        Long tr = transientCooldownUntil.get(model);
+        if (tr != null) {
+            if (tr > now) return true;
+            transientCooldownUntil.remove(model);
+        }
+        return false;
+    }
+
+    static void clearCooldownsForTest() {
+        paidCooldownUntil.clear();
+        transientCooldownUntil.clear();
+    }
+
+    static void recordGoogleFailure(Brain brain, String model, int code, String nextModel) {
+        if (model == null || !shouldTriggerFallbackStatus(code)) return;
+        if (isPaidModel(model)) {
+            paidCooldownUntil.put(model, System.currentTimeMillis() + PAID_COOLDOWN_MS);
+            if (brain != null) brain.log("vision fallback: " + model + " -> " + MODEL_HYDROGEN + " (HTTP " + code + ")");
+        } else {
+            if (code == 429 || code == 503) {
+                transientCooldownUntil.put(model, System.currentTimeMillis() + TRANSIENT_COOLDOWN_MS);
+            }
+            if (brain != null) {
+                String nextM = (nextModel != null && !nextModel.isEmpty()) ? nextModel : "OpenRouter/Local VLM";
+                brain.log("vision cascade: " + model + " -> " + nextM + " (HTTP " + code + ")");
+            }
+        }
+    }
+
+    static void recordFailureIfFallback(Brain brain, String model, Throwable ex) {
+        if (ex instanceof Brain.ApiException) {
+            recordGoogleFailure(brain, model, ((Brain.ApiException) ex).status, "");
+        }
+    }
+
+    static String effectiveGoogleVisionModel() {
+        String sel = selectedModelKey;
+        if (MODEL_EXTERNAL.equals(sel)) return "";
+        if (isPaidModel(sel) && isInCooldown(sel)) return MODEL_HYDROGEN;
+        return sel == null || sel.isEmpty() ? MODEL_HYDROGEN : sel;
+    }
+
+    static List<String> googleVisionCascade() {
+        List<String> out = new ArrayList<>();
+        String eff = effectiveGoogleVisionModel();
+        if (eff.isEmpty()) return out;
+        if (!isInCooldown(eff)) out.add(eff);
+        if ((isPaidModel(eff) || out.isEmpty()) && !out.contains(MODEL_HYDROGEN) && !isInCooldown(MODEL_HYDROGEN)) {
+            out.add(MODEL_HYDROGEN);
+        }
+        if (!out.contains(MODEL_FLASH38) && !isInCooldown(MODEL_FLASH38)) out.add(MODEL_FLASH38);
+        if (!out.contains(MODEL_FLASHLITE) && !isInCooldown(MODEL_FLASHLITE)) out.add(MODEL_FLASHLITE);
+        return out;
+    }
+
+    static ApiResult postGeminiWithFallback(Brain brain, String payloadJson, int readTimeoutSec) throws Exception {
+        if (brain == null || !brain.hasGoogle()) throw new Exception("No Google API key configured.");
+        List<String> cascade = googleVisionCascade();
+        if (cascade.isEmpty()) throw new Exception("External vision model selected.");
+        String base = (googleApiBase == null || googleApiBase.trim().isEmpty())
+                ? Brain.GOOGLE_BASE : googleApiBase.replaceAll("/+$", "");
+        Exception lastEx = null;
+
+        for (int i = 0; i < cascade.size(); i++) {
+            String model = cascade.get(i);
+            if (isPaidModel(model) && isInCooldown(model)) continue;
+            brain.abortCheck();
+
+            String url = base + "/models/" + Brain.enc(model) + ":generateContent?key=" + Brain.enc(brain.googleKey);
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .timeout(Duration.ofSeconds(Math.max(10, readTimeoutSec)))
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(payloadJson, StandardCharsets.UTF_8))
+                    .build();
+            HttpResponse<String> resp = GOOGLE_HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            int code = resp.statusCode();
+            String body = resp.body() == null ? "" : resp.body();
+
+            if (code >= 200 && code < 300) {
+                return new ApiResult(model, body, code);
+            }
+            lastEx = new Brain.ApiException("google:" + model, code, body);
+            if (shouldTriggerFallbackStatus(code)) {
+                String nextM = (i + 1 < cascade.size()) ? cascade.get(i + 1) : "OpenRouter/Local VLM";
+                recordGoogleFailure(brain, model, code, nextM);
+                continue;
+            }
+            throw lastEx;
+        }
+        throw lastEx != null ? lastEx : new Exception("All Google vision models failed.");
+    }
+
+    /** Used by MissionPlanner so selecting gemini-4-neon / gemini-4-carbon also auto-falls back to gemini-4-hydrogen cleanly. */
+    static String completePlanningWithFallback(Brain brain, String msgsJson, int maxTokens, double temp) {
+        if (brain == null || !brain.hasGoogle() || LocalAiKit.isLocalOnly() || isExternalSelected()) return null;
+        String sel = selectedModelKey;
+        if (!isPaidModel(sel) && !MODEL_HYDROGEN.equals(sel)) return null;
+        try {
+            String body = Brain.toGeminiBody(msgsJson, maxTokens, temp, false, null);
+            ApiResult res = postGeminiWithFallback(brain, body, 60);
+            String txt = Brain.extractGeminiText(res.body);
+            if (txt != null && !txt.trim().isEmpty()) {
+                brain.lastCallUsedLocal = false;
+                brain.markLocalBadge(false);
+                return txt;
+            }
+        } catch (Throwable t) {
+            brain.log("mission-plan Google fallback -> deepTargets: " + Brain.shortStr(String.valueOf(t.getMessage())));
+        }
+        return null;
+    }
+}
+
+/* =============================================================== */
+/*  2-PASS SNIPER ZOOM (384x384 Native Crop for Non-CUA VLMs)      */
+/* =============================================================== */
+
+final class SniperZoom {
+    static final int ZOOM_SIZE = 384;
+    static final int MAX_TOKENS = 120;
+    static final double TEMPERATURE = 0.05;
+
+    static Rectangle computeZoom384Bounds(Rectangle screenBounds, int cx, int cy) {
+        Rectangle r = screenBounds != null ? screenBounds : ScreenCoords.primaryLogicalBounds();
+        int w = Math.min(ZOOM_SIZE, Math.max(1, r.width));
+        int h = Math.min(ZOOM_SIZE, Math.max(1, r.height));
+        int x0 = Math.max(r.x, Math.min(r.x + r.width - w, cx - w / 2));
+        int y0 = Math.max(r.y, Math.min(r.y + r.height - h, cy - h / 2));
+        return new Rectangle(x0, y0, w, h);
+    }
+
+    static String callExternalVlmZoom(Brain brain, BufferedImage zoomImg, String targetDesc) throws Exception {
+        TurboVision.drawGrid3x3(zoomImg);
+        byte[] jpeg = TurboVision.encodeJpeg(zoomImg, 0.85f);
+        String b64 = Base64.getEncoder().encodeToString(jpeg);
+        String prompt = "SNIPER ZOOM (" + zoomImg.getWidth() + "x" + zoomImg.getHeight() + " with 3x3 crosshair grid).\n"
+                + "Target: \"" + targetDesc + "\".\n"
+                + "Return ONLY tight box_2d normalized 0-1000 ([0,0]=top-left, [1000,1000]=bottom-right of THIS crop): "
+                + "{\"box_2d\":[ymin,xmin,ymax,xmax]} or {\"found\":false}.";
+
+        if (LocalAiKit.isLocalOnly() || (LocalAiKit.isHybrid() && !brain.hasOpenRouter())) {
+            return LocalAiKit.chatWithImages(prompt, Collections.singletonList("image/jpeg"),
+                    Collections.singletonList(b64), MAX_TOKENS, TEMPERATURE, brain::isTaskAborted);
+        }
+        if (brain.hasOpenRouter()) {
+            try {
+                String json = ScreenAgent.buildSlidingWindowOpenAiJson(Brain.OR_MODEL, prompt, b64, MAX_TOKENS, TEMPERATURE, true);
+                String body = brain.orPostJsonWithThinkingFallback("/chat/completions", json, 45000);
+                Object content = Brain.dig(Brain.jparse(body), "choices", 0, "message", "content");
+                String txt = content == null ? "" : Brain.cleanComplex(content.toString());
+                if (!txt.trim().isEmpty()) return txt;
+            } catch (Exception ex) {
+                if (LocalAiKit.isHybrid() && LocalAiKit.hasUsableServer()) {
+                    return LocalAiKit.chatWithImages(prompt, Collections.singletonList("image/jpeg"),
+                            Collections.singletonList(b64), MAX_TOKENS, TEMPERATURE, brain::isTaskAborted);
+                }
+                throw ex;
+            }
+        }
+        if (LocalAiKit.isHybrid() && LocalAiKit.hasUsableServer()) {
+            return LocalAiKit.chatWithImages(prompt, Collections.singletonList("image/jpeg"),
+                    Collections.singletonList(b64), MAX_TOKENS, TEMPERATURE, brain::isTaskAborted);
+        }
+        return "";
+    }
+
+    /** Pass 2 Sniper Zoom refinement over Pass 1 coarse logical point (rx, ry). */
+    static int[] refinePoint(Brain brain, String targetDesc, int coarseX, int coarseY) {
+        if (brain == null || targetDesc == null || targetDesc.trim().isEmpty()) return new int[]{coarseX, coarseY};
+        try {
+            Rectangle vb = Brain.virtualBounds();
+            Rectangle zRect = computeZoom384Bounds(vb, coarseX, coarseY);
+            BufferedImage zoomCap = TurboVision.captureScreenRegion(zRect);
+            String raw = callExternalVlmZoom(brain, zoomCap, targetDesc);
+            PrecisionGrounder.VisionPick vp = PrecisionGrounder.parseVisionPickResponse(raw, zRect, null);
+            if (vp.found) {
+                brain.log("sniper-zoom (384x384) refined \"" + Brain.shortLabel(targetDesc) + "\" ("
+                        + coarseX + "," + coarseY + ") -> (" + vp.rx + "," + vp.ry + ")");
+                return new int[]{vp.rx, vp.ry};
+            }
+        } catch (Throwable ignored) {}
+        return new int[]{coarseX, coarseY};
+    }
+}
+
+/* =============================================================== */
+/*  NATIVE GEMINI COMPUTER USE ENGINE (ENVIRONMENT_DESKTOP v1.4.25)*/
+/* =============================================================== */
+
+final class GeminiComputerUseEngine {
+    static final int MAX_CUA_TURNS = 12;
+    private static final java.util.regex.Pattern DESKTOP_APP_OPEN_RX = java.util.regex.Pattern.compile(
+            "(?i)\\b(open|launch|start|switch to)\\s+(?!the\\s+(?:file|edit|view|help|settings|menu|tab|link)\\b)\\w+");
+
+    static boolean needsDesktopFullScreen(String goal) {
+        if (ScreenAgent.needsFullScreen(goal)) return true;
+        return goal != null && DESKTOP_APP_OPEN_RX.matcher(goal).find();
+    }
+
+    static final class Session {
+        final String systemInstruction;
+        final List<Map<String, Object>> contents = new ArrayList<>();
+        final Set<Integer> heldKeyCodes = Collections.synchronizedSet(new LinkedHashSet<>());
+        String prevWindowTitle = "";
+        String lastPromptSent = "";
+        Rectangle lastCaptureBounds = null;
+        BufferedImage lastRawCap = null;
+        boolean forceFullScreen = false;
+        int turns = 0;
+
+        Session(String systemInstruction) {
+            this.systemInstruction = systemInstruction == null ? "" : systemInstruction;
+        }
+    }
+
+    static final class TurnOutcome {
+        boolean finished;
+        boolean pausedForSafety;
+        boolean executedActions;
+        boolean navigated;
+        String text = "";
+        String pauseReason = "";
+        String modelUsed = "";
+        String currWindowTitle = "";
+        int actionCount = 0;
+        long capMs = 0;
+        long llmMs = 0;
+        long execMs = 0;
+    }
+
+    static Map<String, Object> buildComputerUseToolsMap() {
+        Map<String, Object> cu = new LinkedHashMap<>();
+        cu.put("environment", "ENVIRONMENT_DESKTOP");
+        cu.put("enable_prompt_injection_detection", Boolean.TRUE);
+        Map<String, Object> tool = new LinkedHashMap<>();
+        tool.put("computer_use", cu);
+        return tool;
+    }
+
+    /** Deep-copies contents and removes inlineData from older user messages beyond the newest keepUserScreenshots turns. */
+    @SuppressWarnings("unchecked")
+    static List<Map<String, Object>> trimOldScreenshots(List<Map<String, Object>> rawContents, int keepUserScreenshots) {
+        List<Integer> userImageTurns = new ArrayList<>();
+        for (int i = 0; i < rawContents.size(); i++) {
+            Map<String, Object> msg = rawContents.get(i);
+            if ("user".equals(msg.get("role")) && messageHasInlineData(msg)) {
+                userImageTurns.add(i);
+            }
+        }
+        Set<Integer> stripIndices = new HashSet<>();
+        int cutoff = Math.max(0, userImageTurns.size() - Math.max(1, keepUserScreenshots));
+        for (int k = 0; k < cutoff; k++) stripIndices.add(userImageTurns.get(k));
+
+        List<Map<String, Object>> out = new ArrayList<>(rawContents.size());
+        for (int i = 0; i < rawContents.size(); i++) {
+            Map<String, Object> msg = rawContents.get(i);
+            if (!stripIndices.contains(i)) {
+                out.add(msg);
+                continue;
+            }
+            Map<String, Object> copyMsg = new LinkedHashMap<>(msg);
+            Object partsObj = msg.get("parts");
+            if (partsObj instanceof List) {
+                copyMsg.put("parts", stripInlineDataFromParts((List<?>) partsObj));
+            }
+            out.add(copyMsg);
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean messageHasInlineData(Map<?, ?> msg) {
+        Object parts = msg.get("parts");
+        if (!(parts instanceof List)) return false;
+        for (Object p : (List<?>) parts) {
+            if (!(p instanceof Map)) continue;
+            Map<?, ?> pm = (Map<?, ?>) p;
+            if (pm.containsKey("inlineData") || pm.containsKey("inline_data")) return true;
+            Object fr = pm.get("functionResponse");
+            if (fr instanceof Map) {
+                Object frParts = ((Map<?, ?>) fr).get("parts");
+                if (frParts instanceof List && !((List<?>) frParts).isEmpty()) return true;
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Object> stripInlineDataFromParts(List<?> parts) {
+        List<Object> kept = new ArrayList<>();
+        for (Object p : parts) {
+            if (!(p instanceof Map)) { kept.add(p); continue; }
+            Map<?, ?> pm = (Map<?, ?>) p;
+            if (pm.containsKey("inlineData") || pm.containsKey("inline_data")) continue;
+            Object fr = pm.get("functionResponse");
+            if (fr instanceof Map) {
+                Map<String, Object> frCopy = new LinkedHashMap<>((Map<String, Object>) fr);
+                frCopy.remove("parts");
+                Map<String, Object> wrap = new LinkedHashMap<>();
+                wrap.put("functionResponse", frCopy);
+                kept.add(wrap);
+                continue;
+            }
+            kept.add(p);
+        }
+        if (kept.isEmpty()) {
+            Map<String, Object> stub = new LinkedHashMap<>();
+            stub.put("text", "[previous screenshot omitted]");
+            kept.add(stub);
+        }
+        return kept;
+    }
+
+    static String buildRequestJson(Session session, int maxOutputTokens, double temp) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        if (session.systemInstruction != null && !session.systemInstruction.isEmpty()) {
+            Map<String, Object> sysPart = new LinkedHashMap<>();
+            sysPart.put("text", session.systemInstruction);
+            Map<String, Object> sysInst = new LinkedHashMap<>();
+            sysInst.put("parts", Collections.singletonList(sysPart));
+            payload.put("systemInstruction", sysInst);
+        }
+        payload.put("contents", trimOldScreenshots(session.contents, 2));
+        payload.put("tools", Collections.singletonList(buildComputerUseToolsMap()));
+        Map<String, Object> genCfg = new LinkedHashMap<>();
+        genCfg.put("temperature", temp);
+        genCfg.put("maxOutputTokens", maxOutputTokens);
+        payload.put("generationConfig", genCfg);
+        return Brain.toJson(payload);
+    }
+
+    static Map<String, Object> inlineJpegPart(String b64) {
+        Map<String, Object> inline = new LinkedHashMap<>();
+        inline.put("mimeType", "image/jpeg");
+        inline.put("data", b64 == null ? "" : b64);
+        Map<String, Object> part = new LinkedHashMap<>();
+        part.put("inlineData", inline);
+        return part;
+    }
+
+    static Map<String, Object> textPart(String text) {
+        Map<String, Object> part = new LinkedHashMap<>();
+        part.put("text", text == null ? "" : text);
+        return part;
+    }
+
+    static void releaseAllHeldKeys(Robot robot, Set<Integer> heldKeyCodes) {
+        if (robot == null || heldKeyCodes == null || heldKeyCodes.isEmpty()) return;
+        List<Integer> copy = new ArrayList<>(heldKeyCodes);
+        heldKeyCodes.clear();
+        for (int kc : copy) {
+            try { robot.keyRelease(kc); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static int resolveVkCode(String rawKey) {
+        if (rawKey == null) return 0;
+        String k = rawKey.trim().toLowerCase(Locale.ROOT);
+        switch (k) {
+            case "ctrl": case "control": case "control_l": case "control_r": return KeyEvent.VK_CONTROL;
+            case "alt": case "alt_l": case "alt_r": case "menu": return KeyEvent.VK_ALT;
+            case "shift": case "shift_l": case "shift_r": return KeyEvent.VK_SHIFT;
+            case "win": case "windows": case "super": case "super_l": case "meta": case "command": return KeyEvent.VK_WINDOWS;
+            case "enter": case "return": return KeyEvent.VK_ENTER;
+            case "tab": return KeyEvent.VK_TAB;
+            case "esc": case "escape": return KeyEvent.VK_ESCAPE;
+            case "space": case " ": return KeyEvent.VK_SPACE;
+            case "backspace": case "back_space": return KeyEvent.VK_BACK_SPACE;
+            case "delete": case "del": return KeyEvent.VK_DELETE;
+            case "up": case "arrow_up": return KeyEvent.VK_UP;
+            case "down": case "arrow_down": return KeyEvent.VK_DOWN;
+            case "left": case "arrow_left": return KeyEvent.VK_LEFT;
+            case "right": case "arrow_right": return KeyEvent.VK_RIGHT;
+            case "home": return KeyEvent.VK_HOME;
+            case "end": return KeyEvent.VK_END;
+            case "page_up": case "pageup": return KeyEvent.VK_PAGE_UP;
+            case "page_down": case "pagedown": return KeyEvent.VK_PAGE_DOWN;
+            default:
+                if (k.length() == 1) return KeyEvent.getExtendedKeyCodeForChar(k.charAt(0));
+                if (k.startsWith("f") && k.length() <= 3) {
+                    try {
+                        int fn = Integer.parseInt(k.substring(1));
+                        if (fn >= 1 && fn <= 12) return KeyEvent.VK_F1 + fn - 1;
+                    } catch (Exception ignored) {}
+                }
+                return 0;
+        }
+    }
+
+    private static String normalizeComboKey(String raw) {
+        if (raw == null) return "";
+        String k = raw.trim().toLowerCase(Locale.ROOT);
+        switch (k) {
+            case "control": case "control_l": case "control_r": return "ctrl";
+            case "alt_l": case "alt_r": case "menu": return "alt";
+            case "shift_l": case "shift_r": return "shift";
+            case "windows": case "super": case "super_l": case "command": return "win";
+            case "return": return "enter";
+            case "back_space": return "backspace";
+            case "page_up": return "pageup";
+            case "page_down": return "pagedown";
+            case "arrow_up": return "up";
+            case "arrow_down": return "down";
+            case "arrow_left": return "left";
+            case "arrow_right": return "right";
+            default: return k;
+        }
+    }
+
+    private static String extractHotkeyCombo(Map<?, ?> args) {
+        if (args == null) return "";
+        Object raw = args.get("keys");
+        if (raw == null) raw = args.get("key");
+        if (raw instanceof List) {
+            List<String> parts = new ArrayList<>();
+            for (Object item : (List<?>) raw) {
+                String n = normalizeComboKey(item == null ? "" : item.toString());
+                if (!n.isEmpty()) parts.add(n);
+            }
+            return String.join("+", parts);
+        }
+        String s = raw == null ? "" : raw.toString().trim();
+        if (s.isEmpty()) return "";
+        String[] toks = s.split("\\s*\\+\\s*");
+        List<String> norm = new ArrayList<>();
+        for (String t : toks) {
+            String n = normalizeComboKey(t);
+            if (!n.isEmpty()) norm.add(n);
+        }
+        return String.join("+", norm);
+    }
+
+    @SuppressWarnings("unchecked")
+    static int[] groundCuaPoint(Brain brain, ScreenMap screenMap, BufferedImage rawCap, Map<?, ?> args,
+                                Rectangle captureBounds, boolean allowSnap, String labelHint) {
+        double nx = args.containsKey("x") ? Brain.num(args.get("x")) : 500.0;
+        double ny = args.containsKey("y") ? Brain.num(args.get("y")) : 500.0;
+        int[] rawPt = ScreenCoords.normalized999ToLogical(nx, ny, captureBounds);
+        int finalX = rawPt[0], finalY = rawPt[1];
+        TargetRingOverlay.LockSource src = TargetRingOverlay.LockSource.NATIVE_VISION;
+        if (allowSnap) {
+            ScreenMap activeMap = screenMap;
+            MagneticSnapper.SnapResult sr = activeMap != null
+                    ? MagneticSnapper.snap(activeMap, finalX, finalY)
+                    : new MagneticSnapper.SnapResult(false, finalX, finalY, 0, 0, "", TargetRingOverlay.LockSource.NATIVE_VISION);
+            if (!sr.snapped && rawCap != null) {
+                activeMap = UiaOcrBridge.enrichWithOcr(activeMap, rawCap, captureBounds);
+                if (activeMap != null) sr = MagneticSnapper.snap(activeMap, finalX, finalY);
+            }
+            if (sr.snapped) {
+                finalX = sr.x;
+                finalY = sr.y;
+                src = TargetRingOverlay.LockSource.MAGNETIC_SNAP;
+                if (brain != null) {
+                    brain.log("magnetic-snap -> \"" + sr.label + "\" ("
+                            + (sr.dx >= 0 ? "+" : "") + sr.dx + ", "
+                            + (sr.dy >= 0 ? "+" : "") + sr.dy + ")");
+                }
+            }
+        }
+        return new int[]{finalX, finalY, src == TargetRingOverlay.LockSource.MAGNETIC_SNAP ? 1 : 0};
+    }
+
+    static int[] groundCuaPoint(Brain brain, ScreenMap screenMap, Map<?, ?> args, Rectangle captureBounds,
+                                boolean allowSnap, String labelHint) {
+        return groundCuaPoint(brain, screenMap, null, args, captureBounds, allowSnap, labelHint);
+    }
+
+    private static TargetRingOverlay.LockSource lockFromFlag(int flag) {
+        return flag == 1 ? TargetRingOverlay.LockSource.MAGNETIC_SNAP : TargetRingOverlay.LockSource.NATIVE_VISION;
+    }
+
+    private static boolean checkSafetyConfirmation(Brain brain, Map<?, ?> args, String fallbackDesc) throws Brain.CompanionAbort {
+        if (brain == null) return false;
+        boolean reqConfirm = false;
+        String explanation = "";
+        Object sdObj = args != null ? args.get("safety_decision") : null;
+        if (sdObj instanceof Map) {
+            Map<?, ?> sd = (Map<?, ?>) sdObj;
+            String dec = Brain.sv(sd.get("decision"));
+            if ("require_confirmation".equalsIgnoreCase(dec)) {
+                reqConfirm = true;
+                explanation = Brain.sv(sd.get("explanation"));
+            }
+        }
+        if (!reqConfirm && fallbackDesc != null && !fallbackDesc.isEmpty()) {
+            String sens = SensitiveGuard.detectSensitiveReason(fallbackDesc);
+            if (sens != null) {
+                reqConfirm = true;
+                explanation = sens;
+            }
+        }
+        if (!reqConfirm) return false;
+        String msg = explanation.isEmpty() ? "Paused \u2014 confirm sensitive action" : explanation;
+        Brain.CompanionHooks hooks = brain.companion;
+        if (hooks != null) {
+            try { hooks.onConfirmPause(msg); } catch (Throwable ignored) {}
+            try { Thread.sleep(40); } catch (InterruptedException ie) { throw new Brain.CompanionAbort(); }
+        }
+        HumanCursor.pauseForUserYield(brain, msg);
+        return true;
+    }
+
+    @SuppressWarnings("unchecked")
+    static TurnOutcome stepOnce(Brain brain, Robot robot, Session session, String userPrompt,
+                                UiaBridge.UiaSnapshot snap, Rectangle captureBounds,
+                                TurboVision.EncodedFrame initialFrame, boolean isFirstTurn) throws Exception {
+        TurnOutcome outcome = new TurnOutcome();
+        boolean appendFreshUserMsg = isFirstTurn || session.contents.isEmpty();
+        if (!appendFreshUserMsg) {
+            Map<String, Object> lastMsg = session.contents.get(session.contents.size() - 1);
+            if (!"user".equals(lastMsg.get("role"))) {
+                appendFreshUserMsg = true;
+            }
+        }
+
+        Rectangle activeBounds = appendFreshUserMsg
+                ? captureBounds
+                : (session.lastCaptureBounds != null ? session.lastCaptureBounds : captureBounds);
+        BufferedImage rawCap = !appendFreshUserMsg && session.lastRawCap != null
+                ? session.lastRawCap
+                : TurboVision.captureScreenRegion(activeBounds);
+        TurboVision.EncodedFrame vFrame = appendFreshUserMsg
+                ? (initialFrame != null ? initialFrame
+                    : TurboVision.prepareVisionFrame(rawCap, activeBounds, null,
+                        TurboVision.MAX_VISION_WIDTH, TurboVision.JPEG_QUALITY))
+                : null;
+        if (appendFreshUserMsg && initialFrame != null && rawCap == null) {
+            rawCap = initialFrame.scaledImage;
+        }
+        ScreenMap screenMap = UiaOcrBridge.buildScreenMap(snap, rawCap, activeBounds);
+
+        if (appendFreshUserMsg) {
+            byte[] jpegBytes = vFrame != null ? vFrame.jpegBytes : TurboVision.encodeJpeg(rawCap, TurboVision.JPEG_QUALITY);
+            Map<String, Object> uMsg = new LinkedHashMap<>();
+            uMsg.put("role", "user");
+            List<Object> uParts = new ArrayList<>();
+            uParts.add(textPart(userPrompt));
+            uParts.add(inlineJpegPart(Base64.getEncoder().encodeToString(jpegBytes)));
+            uMsg.put("parts", uParts);
+            session.contents.add(uMsg);
+            session.lastCaptureBounds = activeBounds;
+            session.lastRawCap = rawCap;
+            session.lastPromptSent = userPrompt == null ? "" : userPrompt;
+            session.prevWindowTitle = snap != null && snap.title != null ? snap.title : "";
+        } else if (userPrompt != null && !userPrompt.isEmpty() && !userPrompt.equals(session.lastPromptSent)) {
+            Map<String, Object> lastUserMsg = session.contents.get(session.contents.size() - 1);
+            Object pObj = lastUserMsg.get("parts");
+            if (pObj instanceof List) {
+                ((List<Object>) pObj).add(textPart(userPrompt));
+            }
+            session.lastPromptSent = userPrompt;
+        }
+
+        String reqJson = buildRequestJson(session, 1024, 0.15);
+        long tLlm0 = System.nanoTime();
+        VisionModelRouter.ApiResult res = VisionModelRouter.postGeminiWithFallback(brain, reqJson, 60);
+        outcome.llmMs = Math.max(1L, (System.nanoTime() - tLlm0) / 1_000_000L);
+        outcome.modelUsed = res.modelUsed;
+        session.turns++;
+
+        Object parsed = Brain.jparse(res.body);
+        Object rawContentObj = Brain.dig(parsed, "candidates", 0, "content");
+        if (!(rawContentObj instanceof Map)) {
+            outcome.finished = true;
+            outcome.text = Brain.extractGeminiText(res.body);
+            return outcome;
+        }
+        Map<String, Object> modelContent = (Map<String, Object>) rawContentObj;
+        // Preserve raw model content including thought / thoughtSignature verbatim in history
+        session.contents.add(modelContent);
+
+        Object partsObj = modelContent.get("parts");
+        List<Map<String, Object>> fnCalls = new ArrayList<>();
+        StringBuilder modelText = new StringBuilder();
+        if (partsObj instanceof List) {
+            for (Object po : (List<?>) partsObj) {
+                if (!(po instanceof Map)) continue;
+                Map<?, ?> pm = (Map<?, ?>) po;
+                Object fc = pm.get("functionCall");
+                if (fc instanceof Map) {
+                    fnCalls.add((Map<String, Object>) fc);
+                } else if (!Boolean.TRUE.equals(pm.get("thought")) && pm.get("text") != null) {
+                    modelText.append(pm.get("text").toString());
+                }
+            }
+        }
+
+        if (fnCalls.isEmpty()) {
+            outcome.finished = true;
+            outcome.text = Brain.cleanSpoken(modelText.toString());
+            return outcome;
+        }
+
+        long tExec0 = System.nanoTime();
+        List<Object> responseParts = new ArrayList<>();
+        boolean tookScreenshotOrNav = false;
+        List<Boolean> safetyAcks = new ArrayList<>();
+
+        for (int i = 0; i < fnCalls.size(); i++) {
+            HumanCursor.checkUserYield(brain);
+            Map<String, Object> fc = fnCalls.get(i);
+            String fname = Brain.sv(fc.get("name"));
+            Map<String, Object> args = fc.get("args") instanceof Map
+                    ? (Map<String, Object>) fc.get("args") : Collections.emptyMap();
+
+            String fnLow = fname.toLowerCase(Locale.ROOT).trim();
+            String checkText = Brain.sv(args.get("text")) + " " + Brain.sv(args.get("keys"));
+            boolean safetyConfirmed = checkSafetyConfirmation(brain, args, checkText);
+            safetyAcks.add(safetyConfirmed);
+
+            outcome.actionCount++;
+            outcome.executedActions = true;
+
+            switch (fnLow) {
+                case "click":
+                case "click_at":
+                case "left_click":
+                case "double_click":
+                case "double_click_at":
+                case "right_click":
+                case "right_click_at":
+                case "context_click":
+                case "hover":
+                case "move":
+                case "move_mouse":
+                case "mouse_move": {
+                    HumanCursor.ClickType ctype = fnLow.contains("double") ? HumanCursor.ClickType.DOUBLE
+                            : (fnLow.contains("right") || fnLow.contains("context") ? HumanCursor.ClickType.RIGHT
+                            : ((fnLow.contains("hover") || fnLow.contains("move")) ? HumanCursor.ClickType.MOVE_ONLY
+                            : HumanCursor.ClickType.LEFT));
+                    int[] gpt = groundCuaPoint(brain, screenMap, rawCap, args, activeBounds, true, fname);
+                    TargetRingOverlay.LockSource lockSrc = lockFromFlag(gpt[2]);
+                    HumanCursor.MoveResult mv = HumanCursor.moveAndClick(robot, gpt[0], gpt[1], ctype, brain::isTaskAborted, lockSrc);
+                    brain.log("cua " + fname + " -> logical=(" + mv.actualX + "," + mv.actualY + ") | lock=" + lockSrc + " | glide=" + mv.glideMs + "ms");
+                    if (ctype != HumanCursor.ClickType.MOVE_ONLY) tookScreenshotOrNav = true;
+                    break;
+                }
+                case "type":
+                case "type_text":
+                case "type_text_at": {
+                    String txt = args.get("text") == null ? "" : args.get("text").toString();
+                    boolean pressEnter = Boolean.TRUE.equals(args.get("press_enter"));
+                    boolean clearBefore = Boolean.TRUE.equals(args.get("clear_before_typing"));
+                    if (args.containsKey("x") && args.containsKey("y")) {
+                        int[] gpt = groundCuaPoint(brain, screenMap, rawCap, args, activeBounds, true, fname);
+                        TargetRingOverlay.LockSource lockSrc = lockFromFlag(gpt[2]);
+                        HumanCursor.moveAndClick(robot, gpt[0], gpt[1], HumanCursor.ClickType.LEFT, brain::isTaskAborted, lockSrc);
+                        Thread.sleep(100);
+                    }
+                    if (clearBefore) {
+                        brain.actHotkey(robot, "ctrl+a");
+                        Thread.sleep(40);
+                        brain.actPress(robot, "backspace");
+                        Thread.sleep(40);
+                    }
+                    if (!txt.isEmpty()) brain.actTypeFast(robot, txt);
+                    if (pressEnter) {
+                        Thread.sleep(50);
+                        brain.actPress(robot, "enter");
+                        tookScreenshotOrNav = true;
+                    }
+                    brain.log("cua " + fname + " -> \"" + Brain.shortStr(txt) + "\"" + (pressEnter ? " + ENTER" : ""));
+                    break;
+                }
+                case "hotkey":
+                case "key_combination": {
+                    String combo = extractHotkeyCombo(args);
+                    if (!combo.isEmpty()) {
+                        if (combo.contains("+")) brain.actHotkey(robot, combo);
+                        else brain.actPress(robot, combo);
+                        tookScreenshotOrNav = true;
+                        brain.log("cua " + fname + " -> " + combo);
+                    }
+                    break;
+                }
+                case "key_down": {
+                    int kc = resolveVkCode(Brain.sv(args.get("key")));
+                    if (kc != 0) {
+                        robot.keyPress(kc);
+                        session.heldKeyCodes.add(kc);
+                        brain.log("cua key_down -> " + KeyEvent.getKeyText(kc));
+                    }
+                    break;
+                }
+                case "key_up": {
+                    int kc = resolveVkCode(Brain.sv(args.get("key")));
+                    if (kc != 0) {
+                        robot.keyRelease(kc);
+                        session.heldKeyCodes.remove(kc);
+                        brain.log("cua key_up -> " + KeyEvent.getKeyText(kc));
+                    }
+                    break;
+                }
+                case "scroll":
+                case "scroll_at":
+                case "scroll_document": {
+                    if (args.containsKey("x") && args.containsKey("y")) {
+                        int[] gpt = groundCuaPoint(brain, screenMap, rawCap, args, activeBounds, false, fname);
+                        HumanCursor.moveAndClick(robot, gpt[0], gpt[1], HumanCursor.ClickType.MOVE_ONLY, brain::isTaskAborted);
+                    }
+                    String dir = Brain.sv(args.get("direction")).toLowerCase(Locale.ROOT);
+                    double mag = args.containsKey("magnitude") ? Brain.num(args.get("magnitude"))
+                            : (args.containsKey("delta_y") ? Math.abs(Brain.num(args.get("delta_y"))) : 400.0);
+                    int notches = Math.max(1, Math.min(18, (int) Math.round(mag / 80.0)));
+                    int signed = "up".equals(dir) ? -notches : notches;
+                    brain.smoothScroll(robot, signed);
+                    brain.log("cua " + fname + " -> " + dir + " (" + signed + " notches)");
+                    break;
+                }
+                case "drag_and_drop": {
+                    int[] startPt = groundCuaPoint(brain, screenMap, rawCap, args, activeBounds, true, "drag_start");
+                    double dx = args.containsKey("destination_x") ? Brain.num(args.get("destination_x")) : 500.0;
+                    double dy = args.containsKey("destination_y") ? Brain.num(args.get("destination_y")) : 500.0;
+                    int[] endPt = ScreenCoords.normalized999ToLogical(dx, dy, activeBounds);
+                    HumanCursor.moveAndClick(robot, startPt[0], startPt[1], HumanCursor.ClickType.MOVE_ONLY, brain::isTaskAborted, lockFromFlag(startPt[2]));
+                    robot.mousePress(InputEvent.BUTTON1_DOWN_MASK);
+                    Thread.sleep(60);
+                    HumanCursor.moveAndClick(robot, endPt[0], endPt[1], HumanCursor.ClickType.MOVE_ONLY, brain::isTaskAborted);
+                    robot.mouseRelease(InputEvent.BUTTON1_DOWN_MASK);
+                    tookScreenshotOrNav = true;
+                    brain.log("cua drag_and_drop (" + startPt[0] + "," + startPt[1] + ") -> (" + endPt[0] + "," + endPt[1] + ")");
+                    break;
+                }
+                case "wait":
+                case "wait_5_seconds": {
+                    long ms = fnLow.contains("5") ? 5000L : Math.max(100L, Math.min(5000L, (long) Brain.iv(args.get("ms"), 2000)));
+                    brain.sleepAbortable(ms);
+                    brain.log("cua wait -> " + ms + "ms");
+                    break;
+                }
+                case "take_screenshot":
+                case "screenshot": {
+                    tookScreenshotOrNav = false;
+                    brain.log("cua take_screenshot");
+                    break;
+                }
+                default:
+                    brain.log("cua " + fname + " executed/acknowledged");
+                    break;
+            }
+        }
+        outcome.execMs = Math.max(1L, (System.nanoTime() - tExec0) / 1_000_000L);
+
+        if (tookScreenshotOrNav) {
+            AppWaiter.waitAfterClick(brain, snap != null && !snap.proc.isEmpty() ? snap.proc : "app", session.prevWindowTitle);
+        } else {
+            brain.sleepAbortable(350);
+        }
+
+        UiaBridge.UiaSnapshot afterSnap = UiaBridge.scanActiveWindow();
+        String currTitle = (afterSnap != null && afterSnap.title != null && !afterSnap.title.isEmpty())
+                ? afterSnap.title : session.prevWindowTitle;
+        boolean navDetected = !session.prevWindowTitle.isEmpty() && !currTitle.isEmpty() && !currTitle.equals(session.prevWindowTitle);
+        outcome.currWindowTitle = currTitle;
+        outcome.navigated = navDetected;
+        session.prevWindowTitle = currTitle;
+
+        Rectangle afterBounds = TurboVision.chooseCaptureBounds(
+                afterSnap != null ? afterSnap.winBounds : null, Brain.virtualBounds(), session.forceFullScreen);
+        long tCap2 = System.nanoTime();
+        BufferedImage afterCap = TurboVision.captureScreenRegion(afterBounds);
+        TurboVision.EncodedFrame afterFrame = TurboVision.prepareVisionFrame(
+                afterCap, afterBounds, null,
+                TurboVision.MAX_VISION_WIDTH, TurboVision.JPEG_QUALITY);
+        outcome.capMs = Math.max(1L, (System.nanoTime() - tCap2) / 1_000_000L);
+        session.lastCaptureBounds = afterBounds;
+        session.lastRawCap = afterCap;
+        String afterB64 = Base64.getEncoder().encodeToString(afterFrame.jpegBytes);
+
+        for (int i = 0; i < fnCalls.size(); i++) {
+            Map<String, Object> fcItem = fnCalls.get(i);
+            String fname = Brain.sv(fcItem.get("name"));
+            String fId = Brain.sv(fcItem.get("id"));
+            Map<String, Object> frBody = new LinkedHashMap<>();
+            frBody.put("status", "ok");
+            frBody.put("window_title", currTitle);
+            if (navDetected) frBody.put("navigation_detected", Boolean.TRUE);
+            if (Boolean.TRUE.equals(safetyAcks.get(i))) frBody.put("safety_acknowledgement", "true");
+
+            Map<String, Object> fr = new LinkedHashMap<>();
+            if (!fId.isEmpty()) fr.put("id", fId);
+            fr.put("name", fname);
+            fr.put("response", frBody);
+            if (i == fnCalls.size() - 1) {
+                fr.put("parts", Collections.singletonList(inlineJpegPart(afterB64)));
+            }
+            Map<String, Object> pWrap = new LinkedHashMap<>();
+            pWrap.put("functionResponse", fr);
+            responseParts.add(pWrap);
+        }
+        Map<String, Object> userRespMsg = new LinkedHashMap<>();
+        userRespMsg.put("role", "user");
+        userRespMsg.put("parts", responseParts);
+        session.contents.add(userRespMsg);
+        return outcome;
+    }
+
+    /** Runs a complete desktop goal via native Gemini computer_use; returns null if Google CUA fails so ScreenAgent can fall back. */
+    static String runGoal(Brain brain, String goal) {
+        if (brain == null || !brain.hasGoogle() || LocalAiKit.isLocalOnly() || VisionModelRouter.isExternalSelected()) {
+            return null;
+        }
+        Robot robot;
+        try { robot = new Robot(); } catch (Exception e) { return null; }
+
+        String sys = "You are PROTON Desktop Agent operating Windows cleanly via computer_use.\n"
+                + "COMPLETION CHECK FIRST: When the requested target/page/typing is visible and completed on screen (especially after navigation_detected=true), STOP immediately and summarize what was done in 1 concise sentence without extra clicks.";
+        Session session = new Session(sys);
+        session.forceFullScreen = needsDesktopFullScreen(goal);
+        HumanCursor.lastProtonPos = null;
+        boolean forceFullScreen = session.forceFullScreen;
+
+        try {
+            try {
+                if (brain.sLastApp != null && !brain.sLastApp.isEmpty()) brain.focusIfOpen(brain.sLastApp);
+            } catch (Throwable ignored) {}
+            brain.sleepAbortable(150);
+
+            for (int turn = 1; turn <= MAX_CUA_TURNS; turn++) {
+                HumanCursor.checkUserYield(brain);
+                UiaBridge.UiaSnapshot snap = UiaBridge.scanActiveWindow();
+                if (snap != null && snap.title != null && snap.title.toLowerCase(Locale.ROOT).contains("proton ai")) {
+                    try {
+                        if (brain.sLastApp != null && !brain.sLastApp.isEmpty()) {
+                            brain.focusIfOpen(brain.sLastApp);
+                            AppWaiter.waitAfterClick(brain, brain.sLastApp, snap.title);
+                            snap = UiaBridge.scanActiveWindow();
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                Rectangle captureBounds = TurboVision.chooseCaptureBounds(
+                        snap != null ? snap.winBounds : null, Brain.virtualBounds(), forceFullScreen);
+                String uiaCompact = snap != null ? snap.toCompactText(50) : "";
+                String firstPrompt = "GOAL: " + goal + "\nACTIVE WINDOW: "
+                        + (snap != null ? (snap.proc + " \u2014 " + snap.title) : "Desktop")
+                        + (uiaCompact.isEmpty() ? "" : ("\nUIA ELEMENTS:\n" + uiaCompact));
+
+                TurnOutcome out = stepOnce(brain, robot, session, firstPrompt, snap, captureBounds, null, turn == 1);
+                brain.log("cua turn " + turn + " (" + out.modelUsed + "): llm=" + out.llmMs + "ms | exec("
+                        + out.actionCount + ")=" + out.execMs + "ms | nav=" + out.navigated);
+
+                if (out.finished) {
+                    return "done: " + (out.text.isEmpty() ? "All done." : out.text);
+                }
+            }
+            return "done: Completed.";
+        } catch (Brain.CompanionAbort ab) {
+            return "failed: aborted";
+        } catch (Throwable t) {
+            brain.log("Gemini Computer Use failed -> falling back to hybrid ScreenAgent: "
+                    + Brain.shortStr(String.valueOf(t.getMessage())));
+            return null;
+        } finally {
+            releaseAllHeldKeys(robot, session.heldKeyCodes);
+            HumanCursor.lastProtonPos = null;
+        }
+    }
+}
+
+/* =============================================================== */
 /*  PATIENT SMART-WAIT & SENSITIVE GUARD (v1.4.1)                  */
 /* =============================================================== */
 
@@ -21766,13 +23349,30 @@ final class AppWaiter {
 
 final class SensitiveGuard {
     private static final java.util.regex.Pattern SENSITIVE_RX = java.util.regex.Pattern.compile(
-        "(?i)\\b(password|passcode|otp|one[-\\s]?time code|2fa|two[-\\s]?factor|verification code|sign in|log in|login|captcha|verify you are human|credit card|debit card|cvv|card number|bank account|banking|pay now|checkout|place order|confirm purchase|submit payment|delete forever|permanently delete|empty recycle bin|format drive)\\b");
+        "(?i)\\b(password|passcode|otp|one[-\\s]?time code|2fa|two[-\\s]?factor|verification code|sign in|log in|login|captcha|verify you are human|i'm not a robot|verify human|credit card|debit card|cvv|card number|bank account|banking|upi|netbanking|net banking|pay now|checkout|place order|buy now|confirm purchase|submit payment|delete account|delete forever|permanently delete|empty recycle bin|format drive)\\b");
+    private static final java.util.regex.Pattern SENSITIVE_PAGE_RX = java.util.regex.Pattern.compile(
+        "(?i)\\b(captcha|verify you are human|i'm not a robot|two[-\\s]?step verification|enter verification code|one[-\\s]?time password|enter otp|sign in|log in|enter password|credit or debit card|select a payment method|netbanking|upi id|pay now|place your order|place order)\\b");
 
     static String detectSensitiveReason(String text) {
         if (text == null || text.trim().isEmpty()) return null;
         java.util.regex.Matcher m = SENSITIVE_RX.matcher(text);
         if (!m.find()) return null;
         return "Paused \u2014 confirm sensitive step (" + m.group(1).trim() + ")";
+    }
+
+    static String detectSensitiveScreen(String winTitle, UiaBridge.UiaSnapshot snap) {
+        StringBuilder combined = new StringBuilder();
+        if (winTitle != null) combined.append(winTitle).append(' ');
+        if (snap != null && snap.elements != null) {
+            int limit = Math.min(35, snap.elements.size());
+            for (int i = 0; i < limit; i++) {
+                String n = snap.elements.get(i).name;
+                if (n != null && !n.isEmpty()) combined.append(n).append(' ');
+            }
+        }
+        java.util.regex.Matcher m = SENSITIVE_PAGE_RX.matcher(combined.toString());
+        if (!m.find()) return null;
+        return "Paused \u2014 manual step required (" + m.group(1).trim() + ")";
     }
 
     static void pauseIfSensitive(Brain brain, String contextText) throws Brain.CompanionAbort {
@@ -22013,10 +23613,11 @@ final class ScreenAgent {
         return sb.toString();
     }
 
-    private static String callVisionSlidingWindow(Brain brain, TurboVision.EncodedFrame frame, String promptText) throws Exception {
+    static String callVisionSlidingWindow(Brain brain, TurboVision.EncodedFrame frame, String promptText) throws Exception {
         String b64 = Base64.getEncoder().encodeToString(frame.jpegBytes);
         List<Brain.Target> cands = brain.visionCandidates();
         if (LocalAiKit.isLocalOnly() || (LocalAiKit.isHybrid() && cands.isEmpty())) {
+            VisionModelRouter.lastVisionUsedExternal = true;
             brain.lastCallUsedLocal = true;
             brain.markLocalBadge(!LocalAiKit.isLocalOnly());
             return LocalAiKit.chatWithImages(promptText, Collections.singletonList("image/jpeg"),
@@ -22039,15 +23640,18 @@ final class ScreenAgent {
                     out = content == null ? "" : Brain.cleanComplex(content.toString());
                 }
                 if (out != null && !out.trim().isEmpty()) {
+                    VisionModelRouter.lastVisionUsedExternal = !vm.google;
                     brain.lastCallUsedLocal = false;
                     brain.markLocalBadge(false);
                     return out;
                 }
             } catch (Exception ex) {
                 last = ex;
+                if (vm.google) VisionModelRouter.recordFailureIfFallback(brain, vm.model, ex);
             }
         }
         if (!brain.isTaskAborted() && LocalAiKit.isHybrid() && brain.isHybridFallbackError(last) && LocalAiKit.hasUsableServer()) {
+            VisionModelRouter.lastVisionUsedExternal = true;
             brain.lastCallUsedLocal = true;
             brain.markLocalBadge(true);
             return LocalAiKit.chatWithImages(promptText, Collections.singletonList("image/jpeg"),
@@ -22082,7 +23686,9 @@ final class ScreenAgent {
                     Object content = Brain.dig(Brain.jparse(body), "choices", 0, "message", "content");
                     if (content != null) return Brain.cleanComplex(content.toString());
                 }
-            } catch (Throwable ignored) {}
+            } catch (Throwable t) {
+                if (vm.google) VisionModelRouter.recordFailureIfFallback(brain, vm.model, t);
+            }
         }
         return "";
     }
@@ -22123,6 +23729,11 @@ final class ScreenAgent {
         if (goal == null || goal.trim().isEmpty()) return "failed: no goal";
         brain.log("screen-agent goal: " + goal);
         SensitiveGuard.pauseIfSensitive(brain, goal);
+        // Primary v1.4.25 path: Native Google AI Studio computer_use when Google key is set & external-only not forced
+        if (brain.hasGoogle() && !LocalAiKit.isLocalOnly() && !VisionModelRouter.isExternalSelected()) {
+            String cuaRes = GeminiComputerUseEngine.runGoal(brain, goal);
+            if (cuaRes != null) return cuaRes;
+        }
         Robot robot = new Robot();
         HumanCursor.lastProtonPos = null;
         List<TurnSummary> history = new ArrayList<>();
@@ -22355,9 +23966,9 @@ final class ScreenAgent {
         }
     }
 
-    private static String executeSingleStep(Brain brain, Robot robot, Map<String, Object> st, String act,
-                                            UiaBridge.UiaSnapshot snap, TurboVision.EncodedFrame vFrame,
-                                            Rectangle captureRegion, int turn, ExecTrack track) throws Exception {
+    static String executeSingleStep(Brain brain, Robot robot, Map<String, Object> st, String act,
+                                    UiaBridge.UiaSnapshot snap, TurboVision.EncodedFrame vFrame,
+                                    Rectangle captureRegion, int turn, ExecTrack track) throws Exception {
         String idRaw = Brain.sv(st.get("id"));
         if (idRaw.isEmpty() || "-1".equals(idRaw)) idRaw = Brain.sv(st.get("index"));
         String target = Brain.sv(st.get("target"));
@@ -22384,7 +23995,8 @@ final class ScreenAgent {
                     String lbl = !el.name.isEmpty() ? el.name : (!target.isEmpty() ? target : el.tag);
                     BufferedImage pBefore = ctype == HumanCursor.ClickType.LEFT ? PrecisionGrounder.capturePatch64(robot, el.cx, el.cy) : null;
                     int[] hBefore = ctype == HumanCursor.ClickType.LEFT ? brain.snapThumb(64, 36) : null;
-                    HumanCursor.MoveResult mv = HumanCursor.moveAndClick(robot, el.cx, el.cy, ctype, brain::isTaskAborted);
+                    HumanCursor.MoveResult mv = HumanCursor.moveAndClick(
+                        robot, el.cx, el.cy, ctype, brain::isTaskAborted, TargetRingOverlay.LockSource.UIA_OCR);
                     if (track != null) {
                         track.hadClick = true;
                         track.lastClickLabel = lbl;
@@ -22407,9 +24019,28 @@ final class ScreenAgent {
                 Rectangle capBounds = captureRegion != null ? captureRegion : ScreenCoords.primaryLogicalBounds();
                 if (box2d != null) {
                     int[] pt = ScreenCoords.box2dToLogical(box2d[0], box2d[1], box2d[2], box2d[3], capBounds);
+                    ScreenMap smap = ScreenMap.from(snap, null);
+                    MagneticSnapper.SnapResult sr = MagneticSnapper.snap(smap, pt[0], pt[1]);
+                    if (!sr.snapped && UiaOcrBridge.countWindowElements(snap) < 8) {
+                        try {
+                            BufferedImage cleanCap = TurboVision.captureScreenRegion(capBounds);
+                            smap = UiaOcrBridge.enrichWithOcr(smap, cleanCap, capBounds);
+                            sr = MagneticSnapper.snap(smap, pt[0], pt[1]);
+                        } catch (Throwable ignored) {}
+                    }
+                    TargetRingOverlay.LockSource lockSrc = sr.lockSource;
+                    if (sr.snapped) {
+                        pt[0] = sr.x;
+                        pt[1] = sr.y;
+                        brain.log("magnetic-snap -> \"" + sr.label + "\" ("
+                            + (sr.dx >= 0 ? "+" : "") + sr.dx + ", " + (sr.dy >= 0 ? "+" : "") + sr.dy + ")");
+                    } else if (!target.isEmpty() && (!brain.hasGoogle() || LocalAiKit.isLocalOnly()
+                            || VisionModelRouter.isExternalSelected() || VisionModelRouter.lastVisionUsedExternal)) {
+                        pt = SniperZoom.refinePoint(brain, target, pt[0], pt[1]);
+                    }
                     BufferedImage pBefore = ctype == HumanCursor.ClickType.LEFT ? PrecisionGrounder.capturePatch64(robot, pt[0], pt[1]) : null;
                     int[] hBefore = ctype == HumanCursor.ClickType.LEFT ? brain.snapThumb(64, 36) : null;
-                    HumanCursor.MoveResult mv = HumanCursor.moveAndClick(robot, pt[0], pt[1], ctype, brain::isTaskAborted);
+                    HumanCursor.MoveResult mv = HumanCursor.moveAndClick(robot, pt[0], pt[1], ctype, brain::isTaskAborted, lockSrc);
                     String lbl = target.isEmpty() ? "target" : Brain.shortLabel(target);
                     if (track != null) {
                         track.hadClick = true;
@@ -22432,7 +24063,26 @@ final class ScreenAgent {
                 }
                 if (coords != null) {
                     int[] pt = ScreenCoords.normalizedPointToLogical(coords[0], coords[1], capBounds);
-                    HumanCursor.MoveResult mv = HumanCursor.moveAndClick(robot, pt[0], pt[1], ctype, brain::isTaskAborted);
+                    ScreenMap smap = ScreenMap.from(snap, null);
+                    MagneticSnapper.SnapResult sr = MagneticSnapper.snap(smap, pt[0], pt[1]);
+                    if (!sr.snapped && UiaOcrBridge.countWindowElements(snap) < 8) {
+                        try {
+                            BufferedImage cleanCap = TurboVision.captureScreenRegion(capBounds);
+                            smap = UiaOcrBridge.enrichWithOcr(smap, cleanCap, capBounds);
+                            sr = MagneticSnapper.snap(smap, pt[0], pt[1]);
+                        } catch (Throwable ignored) {}
+                    }
+                    TargetRingOverlay.LockSource lockSrc = sr.lockSource;
+                    if (sr.snapped) {
+                        pt[0] = sr.x;
+                        pt[1] = sr.y;
+                        brain.log("magnetic-snap -> \"" + sr.label + "\" ("
+                            + (sr.dx >= 0 ? "+" : "") + sr.dx + ", " + (sr.dy >= 0 ? "+" : "") + sr.dy + ")");
+                    } else if (!target.isEmpty() && (!brain.hasGoogle() || LocalAiKit.isLocalOnly()
+                            || VisionModelRouter.isExternalSelected() || VisionModelRouter.lastVisionUsedExternal)) {
+                        pt = SniperZoom.refinePoint(brain, target, pt[0], pt[1]);
+                    }
+                    HumanCursor.MoveResult mv = HumanCursor.moveAndClick(robot, pt[0], pt[1], ctype, brain::isTaskAborted, lockSrc);
                     String lbl = target.isEmpty() ? "vision" : Brain.shortLabel(target);
                     if (track != null) {
                         track.hadClick = true;
@@ -22811,6 +24461,7 @@ final class PrecisionGrounder {
 
         List<Brain.Target> cands = brain.visionCandidates();
         if (LocalAiKit.isLocalOnly() || (LocalAiKit.isHybrid() && cands.isEmpty())) {
+            VisionModelRouter.lastVisionUsedExternal = true;
             String raw = LocalAiKit.chatWithImages(prompt, Collections.singletonList("image/jpeg"),
                 Collections.singletonList(b64), 350, 0.15, brain::isTaskAborted);
             return parseVisionPickResponse(raw, captureBounds, snap);
@@ -22832,12 +24483,17 @@ final class PrecisionGrounder {
                     raw = content == null ? "" : Brain.cleanComplex(content.toString());
                 }
                 VisionPick vp = parseVisionPickResponse(raw, captureBounds, snap);
-                if (vp.found) return vp;
+                if (vp.found) {
+                    VisionModelRouter.lastVisionUsedExternal = !vm.google;
+                    return vp;
+                }
             } catch (Exception ex) {
                 last = ex;
+                if (vm.google) VisionModelRouter.recordFailureIfFallback(brain, vm.model, ex);
             }
         }
         if (!brain.isTaskAborted() && LocalAiKit.isHybrid() && Brain.isHybridFallbackError(last) && LocalAiKit.hasUsableServer()) {
+            VisionModelRouter.lastVisionUsedExternal = true;
             String raw = LocalAiKit.chatWithImages(prompt, Collections.singletonList("image/jpeg"),
                 Collections.singletonList(b64), 350, 0.15, brain::isTaskAborted);
             return parseVisionPickResponse(raw, captureBounds, snap);
@@ -22864,7 +24520,8 @@ final class PrecisionGrounder {
         ClickOutcome res = new ClickOutcome();
         if (!retryVp.found) return res;
         HumanCursor.checkUserYield(brain);
-        HumanCursor.MoveResult mv2 = HumanCursor.moveAndClick(rb, retryVp.rx, retryVp.ry, clickType, brain::isTaskAborted);
+        HumanCursor.MoveResult mv2 = HumanCursor.moveAndClick(
+                rb, retryVp.rx, retryVp.ry, clickType, brain::isTaskAborted, TargetRingOverlay.LockSource.NATIVE_VISION);
         res.x = mv2.actualX;
         res.y = mv2.actualY;
         res.glideMs = mv2.glideMs;
@@ -22912,7 +24569,8 @@ final class PrecisionGrounder {
             BufferedImage patchBefore = checkPatch ? capturePatch64(rb, out.x, out.y) : null;
             int[] hashBefore = checkPatch ? brain.snapThumb(64, 36) : null;
 
-            HumanCursor.MoveResult mv = HumanCursor.moveAndClick(rb, out.x, out.y, clickType, brain::isTaskAborted);
+            HumanCursor.MoveResult mv = HumanCursor.moveAndClick(
+                rb, out.x, out.y, clickType, brain::isTaskAborted, TargetRingOverlay.LockSource.UIA_OCR);
             out.x = mv.actualX;
             out.y = mv.actualY;
             out.glideMs = mv.glideMs;
@@ -22973,13 +24631,31 @@ final class PrecisionGrounder {
         out.source = vp.uiaEl != null
             ? (vp.uiaEl.isTaskbar ? "UIA (Taskbar)" : "UIA (Window)")
             : "VISION";
+        TargetRingOverlay.LockSource lockSrc = vp.uiaEl != null
+            ? TargetRingOverlay.LockSource.UIA_OCR : TargetRingOverlay.LockSource.NATIVE_VISION;
+        if (vp.uiaEl == null) {
+            ScreenMap smap = UiaOcrBridge.buildScreenMap(snap, TurboVision.captureScreenRegion(capBounds), capBounds);
+            MagneticSnapper.SnapResult sr = MagneticSnapper.snap(smap, out.x, out.y);
+            if (sr.snapped) {
+                out.x = sr.x;
+                out.y = sr.y;
+                lockSrc = sr.lockSource;
+                brain.log("magnetic-snap -> \"" + sr.label + "\" ("
+                    + (sr.dx >= 0 ? "+" : "") + sr.dx + ", " + (sr.dy >= 0 ? "+" : "") + sr.dy + ")");
+            } else if (!brain.hasGoogle() || LocalAiKit.isLocalOnly()
+                    || VisionModelRouter.isExternalSelected() || VisionModelRouter.lastVisionUsedExternal) {
+                int[] sn = SniperZoom.refinePoint(brain, desc, out.x, out.y);
+                out.x = sn[0];
+                out.y = sn[1];
+            }
+        }
 
         boolean checkPatch = verifyRetry && !focusLike && clickType == HumanCursor.ClickType.LEFT;
         BufferedImage patchBefore = checkPatch ? capturePatch64(rb, out.x, out.y) : null;
         int[] hashBefore = checkPatch ? brain.snapThumb(64, 36) : null;
 
         HumanCursor.checkUserYield(brain);
-        HumanCursor.MoveResult mv = HumanCursor.moveAndClick(rb, out.x, out.y, clickType, brain::isTaskAborted);
+        HumanCursor.MoveResult mv = HumanCursor.moveAndClick(rb, out.x, out.y, clickType, brain::isTaskAborted, lockSrc);
         out.x = mv.actualX;
         out.y = mv.actualY;
         out.glideMs = mv.glideMs;
@@ -23019,6 +24695,824 @@ final class PrecisionGrounder {
             out.changed = true;
         }
         return out;
+    }
+}
+
+/* =============================================================== */
+/*  CONTINUOUS MISSION PLANNER & EXECUTOR (MissionRunner v1.4.25)  */
+/* =============================================================== */
+
+final class MissionState {
+    enum MilestoneStatus { PENDING, ACTIVE, DONE, SKIPPED }
+
+    static final class Milestone {
+        final String id;
+        String title;
+        String doneCondition;
+        MilestoneStatus status;
+        Milestone(String id, String title, String doneCondition, MilestoneStatus status) {
+            this.id = id == null ? "M1" : id;
+            this.title = title == null ? "" : title.trim();
+            this.doneCondition = doneCondition == null ? "" : doneCondition.trim();
+            this.status = status == null ? MilestoneStatus.PENDING : status;
+        }
+    }
+
+    final String goal;
+    final List<Milestone> milestones = new ArrayList<>();
+    final LinkedHashMap<String, String> scratchpad = new LinkedHashMap<>();
+    String needsWebLookup = "";
+    int replanCount = 0;
+    int maxSteps = 30;
+
+    MissionState(String goal, int maxSteps) {
+        this.goal = goal == null ? "" : goal.trim();
+        this.maxSteps = Math.max(5, maxSteps);
+    }
+
+    Milestone activeMilestone() {
+        for (Milestone m : milestones) {
+            if (m.status == MilestoneStatus.ACTIVE) return m;
+        }
+        for (Milestone m : milestones) {
+            if (m.status == MilestoneStatus.PENDING) {
+                m.status = MilestoneStatus.ACTIVE;
+                return m;
+            }
+        }
+        return null;
+    }
+
+    int activeMilestoneIndex() {
+        Milestone act = activeMilestone();
+        if (act == null) return milestones.size();
+        for (int i = 0; i < milestones.size(); i++) {
+            if (milestones.get(i) == act) return i + 1;
+        }
+        return 1;
+    }
+
+    void advanceMilestone() {
+        boolean promoted = false;
+        for (int i = 0; i < milestones.size(); i++) {
+            Milestone m = milestones.get(i);
+            if (m.status == MilestoneStatus.ACTIVE) {
+                m.status = MilestoneStatus.DONE;
+                for (int j = i + 1; j < milestones.size(); j++) {
+                    if (milestones.get(j).status == MilestoneStatus.PENDING) {
+                        milestones.get(j).status = MilestoneStatus.ACTIVE;
+                        promoted = true;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        if (!promoted) {
+            for (Milestone m : milestones) {
+                if (m.status == MilestoneStatus.PENDING) {
+                    m.status = MilestoneStatus.ACTIVE;
+                    break;
+                }
+            }
+        }
+    }
+
+    void mergeScratchpad(Object updatesObj) {
+        if (!(updatesObj instanceof Map)) return;
+        Map<?, ?> updates = (Map<?, ?>) updatesObj;
+        for (Map.Entry<?, ?> e : updates.entrySet()) {
+            if (e.getKey() == null) continue;
+            String k = e.getKey().toString().trim();
+            if (k.isEmpty()) continue;
+            String v = e.getValue() == null ? "" : e.getValue().toString().trim();
+            if (!v.isEmpty()) scratchpad.put(k, v);
+        }
+    }
+
+    String formatChecklistCompact() {
+        StringBuilder sb = new StringBuilder();
+        for (Milestone m : milestones) {
+            String tag = m.status == MilestoneStatus.DONE ? "[DONE]"
+                    : (m.status == MilestoneStatus.ACTIVE ? "[ACTIVE]"
+                    : (m.status == MilestoneStatus.SKIPPED ? "[SKIPPED]" : "[PENDING]"));
+            sb.append(m.id).append(' ').append(tag).append(' ').append(m.title);
+            if (m.status == MilestoneStatus.ACTIVE && !m.doneCondition.isEmpty()) {
+                sb.append(" (done when: ").append(m.doneCondition).append(')');
+            }
+            sb.append('\n');
+        }
+        return sb.toString().trim();
+    }
+
+    String formatScratchpadJson() {
+        if (scratchpad.isEmpty()) return "{}";
+        StringBuilder sb = new StringBuilder("{");
+        boolean first = true;
+        for (Map.Entry<String, String> e : scratchpad.entrySet()) {
+            if (!first) sb.append(',');
+            first = false;
+            sb.append(Brain.js(e.getKey())).append(':').append(Brain.js(e.getValue()));
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
+    boolean hasStructuredResults() {
+        int meaningfulKeys = 0;
+        for (Map.Entry<String, String> e : scratchpad.entrySet()) {
+            String k = e.getKey().toLowerCase(Locale.ROOT);
+            String v = e.getValue() == null ? "" : e.getValue();
+            if ("web_lookup".equals(k)) continue;
+            meaningfulKeys++;
+            if (k.matches(".*(price|code|coupon|best|compare|comparison|result|summary|items|findings|winner|specs|option).*")) {
+                return true;
+            }
+            if (v.length() > 90 || v.contains("\n")) return true;
+        }
+        return meaningfulKeys >= 2;
+    }
+
+    String formatCompletionReport(String spokenSummary) {
+        String intro = (spokenSummary == null || spokenSummary.trim().isEmpty())
+                ? "Mission complete." : spokenSummary.trim();
+        if (!hasStructuredResults()) return intro;
+        StringBuilder sb = new StringBuilder(intro).append("\n\n### Findings\n");
+        for (Map.Entry<String, String> e : scratchpad.entrySet()) {
+            String k = e.getKey();
+            if ("web_lookup".equals(k) && scratchpad.size() > 1) continue;
+            String label = k.replace('_', ' ');
+            if (!label.isEmpty()) label = Character.toUpperCase(label.charAt(0)) + label.substring(1);
+            sb.append("- **").append(label).append(":** ").append(e.getValue()).append('\n');
+        }
+        return sb.toString().trim();
+    }
+}
+
+final class MissionPlanner {
+    static MissionState createPlan(Brain brain, String goal) {
+        MissionState state = new MissionState(goal, MissionRunner.maxSteps);
+        boolean compactLocal = LocalAiKit.isLocalOnly();
+        String sys = compactLocal
+                ? "You are PROTON MissionPlanner. Output ONLY valid JSON: {\"needsWebLookup\":\"<optional query/url or empty>\",\"milestones\":[{\"id\":\"M1\",\"title\":\"<2-5 words>\",\"doneCondition\":\"<check>\"}],\"scratchpad\":{}}. Break into 3 to 6 concrete verifiable milestones."
+                : "You are PROTON MissionPlanner, an analytical desktop workflow architect.\n"
+                + "Given the user's multi-step goal, decompose it into 3 to 8 concrete, verifiable milestones executed sequentially on Windows.\n"
+                + "Also set \"needsWebLookup\" to a concise web search query or direct URL ONLY if pre-fetching external information (e.g., promo codes, official site URL, spec reference) avoids slow browser clicking; otherwise empty string.\n"
+                + "Reply ONLY with valid JSON:\n"
+                + "{\"needsWebLookup\":\"\",\"milestones\":[{\"id\":\"M1\",\"title\":\"<short 2-5 word milestone>\",\"doneCondition\":\"<clear verifiable completion state>\"}],\"scratchpad\":{}}";
+        String msgsJson = "{\"role\":\"system\",\"content\":" + Brain.js(sys) + "},{\"role\":\"user\",\"content\":" + Brain.js("Goal: " + goal) + "}";
+        String raw = "";
+        try {
+            if (brain != null && brain.hasAnyAi()) {
+                raw = VisionModelRouter.completePlanningWithFallback(brain, msgsJson, 1200, 0.2);
+                if (raw == null || raw.trim().isEmpty()) {
+                    raw = brain.completeDeep(msgsJson, 1200, 0.2);
+                }
+            }
+        } catch (Throwable t) {
+            if (brain != null) brain.log("mission-plan LLM fallback: " + Brain.shortStr(String.valueOf(t.getMessage())));
+        }
+        parsePlanIntoState(raw, state);
+        ensureValidMilestones(state);
+        if (brain != null) brain.log("mission-plan: " + state.milestones.size() + " milestones");
+        return state;
+    }
+
+    @SuppressWarnings("unchecked")
+    static void parsePlanIntoState(String raw, MissionState state) {
+        if (raw == null || raw.trim().isEmpty()) return;
+        String j = Brain.extractJson(raw);
+        if (j == null) return;
+        try {
+            Object parsed = Brain.jparse(j);
+            if (!(parsed instanceof Map)) return;
+            Map<?, ?> root = (Map<?, ?>) parsed;
+            String nwl = Brain.sv(root.get("needsWebLookup"));
+            if (!nwl.isEmpty()) state.needsWebLookup = nwl;
+            state.mergeScratchpad(root.get("scratchpad"));
+            Object msObj = root.get("milestones");
+            if (msObj instanceof List) {
+                int idx = 1;
+                for (Object item : (List<?>) msObj) {
+                    if (idx > 8) break;
+                    if (item instanceof Map) {
+                        Map<?, ?> mm = (Map<?, ?>) item;
+                        String id = Brain.sv(mm.get("id"));
+                        if (id.isEmpty()) id = "M" + idx;
+                        String title = Brain.sv(mm.get("title"));
+                        String doneCond = Brain.sv(mm.get("doneCondition"));
+                        if (!title.isEmpty()) {
+                            state.milestones.add(new MissionState.Milestone(
+                                    id, title, doneCond,
+                                    state.milestones.isEmpty() ? MissionState.MilestoneStatus.ACTIVE : MissionState.MilestoneStatus.PENDING));
+                            idx++;
+                        }
+                    } else if (item != null && !item.toString().trim().isEmpty()) {
+                        state.milestones.add(new MissionState.Milestone(
+                                "M" + idx, item.toString().trim(), "Milestone completed on screen",
+                                state.milestones.isEmpty() ? MissionState.MilestoneStatus.ACTIVE : MissionState.MilestoneStatus.PENDING));
+                        idx++;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void ensureValidMilestones(MissionState state) {
+        if (state.milestones.size() < 3) {
+            if (state.milestones.isEmpty()) {
+                state.milestones.add(new MissionState.Milestone("M1", "Open target workspace", "Target application or webpage is open", MissionState.MilestoneStatus.ACTIVE));
+                state.milestones.add(new MissionState.Milestone("M2", "Perform core workflow", "Primary actions and data collection complete", MissionState.MilestoneStatus.PENDING));
+                state.milestones.add(new MissionState.Milestone("M3", "Verify and finish", "Final result verified on screen", MissionState.MilestoneStatus.PENDING));
+            } else {
+                while (state.milestones.size() < 3) {
+                    int n = state.milestones.size() + 1;
+                    state.milestones.add(new MissionState.Milestone("M" + n,
+                            n == 2 ? "Execute workflow steps" : "Verify final outcome",
+                            "Next stage verified",
+                            MissionState.MilestoneStatus.PENDING));
+                }
+            }
+        }
+        if (state.activeMilestone() == null && !state.milestones.isEmpty()) {
+            state.milestones.get(0).status = MissionState.MilestoneStatus.ACTIVE;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    static boolean replan(Brain brain, MissionState state, String screenSummary) {
+        if (state == null || state.replanCount >= 2) return false;
+        state.replanCount++;
+        List<MissionState.Milestone> keptDone = new ArrayList<>();
+        for (MissionState.Milestone m : state.milestones) {
+            if (m.status == MissionState.MilestoneStatus.DONE) keptDone.add(m);
+        }
+        String sys = "You are PROTON MissionPlanner (Replan #" + state.replanCount + "). "
+                + "Revise ONLY the remaining unfinished milestones to recover cleanly without losing scratchpad progress. "
+                + "Reply ONLY valid JSON: {\"milestones\":[{\"id\":\"M" + (keptDone.size() + 1)
+                + "\",\"title\":\"<2-5 words>\",\"doneCondition\":\"<check>\"}],\"scratchpad\":{}}";
+        String user = "Goal: " + state.goal + "\n"
+                + "Checklist so far:\n" + state.formatChecklistCompact() + "\n"
+                + "Scratchpad: " + state.formatScratchpadJson() + "\n"
+                + "Current Screen Summary: " + (screenSummary == null ? "unknown" : screenSummary);
+        String msgsJson = "{\"role\":\"system\",\"content\":" + Brain.js(sys) + "},{\"role\":\"user\",\"content\":" + Brain.js(user) + "}";
+        String raw = "";
+        try {
+            if (brain != null && brain.hasAnyAi()) {
+                raw = VisionModelRouter.completePlanningWithFallback(brain, msgsJson, 900, 0.25);
+                if (raw == null || raw.trim().isEmpty()) {
+                    raw = brain.completeDeep(msgsJson, 900, 0.25);
+                }
+            }
+        } catch (Throwable t) {
+            if (brain != null) brain.log("mission-replan failed: " + Brain.shortStr(String.valueOf(t.getMessage())));
+            return false;
+        }
+        MissionState tmp = new MissionState(state.goal, state.maxSteps);
+        parsePlanIntoState(raw, tmp);
+        state.mergeScratchpad(tmp.scratchpad);
+        if (tmp.milestones.isEmpty()) return false;
+
+        state.milestones.clear();
+        state.milestones.addAll(keptDone);
+        int num = keptDone.size() + 1;
+        for (int i = 0; i < Math.min(5, tmp.milestones.size()); i++) {
+            MissionState.Milestone nm = tmp.milestones.get(i);
+            state.milestones.add(new MissionState.Milestone(
+                    "M" + (num + i), nm.title, nm.doneCondition,
+                    i == 0 ? MissionState.MilestoneStatus.ACTIVE : MissionState.MilestoneStatus.PENDING));
+        }
+        if (brain != null) {
+            brain.log("mission-replan (#" + state.replanCount + "): " + tmp.milestones.size() + " remaining milestones");
+        }
+        return true;
+    }
+}
+
+final class MissionRunner {
+    static final int[] STEP_CAP_OPTIONS = {15, 30, 50};
+    static final String[] STEP_CAP_LABELS = {"15 steps", "30 steps", "50 steps"};
+    static volatile int maxSteps = loadMaxSteps();
+
+    private static final HttpClient WEB_LOOKUP_HTTP = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(4))
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .build();
+    static volatile String ddgHtmlBase = "https://html.duckduckgo.com/html/?q=";
+
+    static int loadMaxSteps() {
+        try {
+            int saved = Prefs.getInt("mission.maxSteps", 30);
+            for (int v : STEP_CAP_OPTIONS) if (v == saved) return v;
+        } catch (Throwable ignored) {}
+        return 30;
+    }
+
+    static void setMaxSteps(int val) {
+        int chosen = 30;
+        for (int v : STEP_CAP_OPTIONS) if (v == val) { chosen = v; break; }
+        maxSteps = chosen;
+        try { Prefs.setInt("mission.maxSteps", chosen); } catch (Throwable ignored) {}
+    }
+
+    static int stepCapIndex() {
+        int cur = maxSteps;
+        for (int i = 0; i < STEP_CAP_OPTIONS.length; i++) {
+            if (STEP_CAP_OPTIONS[i] == cur) return i;
+        }
+        return 1;
+    }
+
+    static String backgroundWebLookup(String queryOrUrl) {
+        if (queryOrUrl == null || queryOrUrl.trim().isEmpty()) return "";
+        String q = queryOrUrl.trim();
+        try {
+            String targetUrl = (q.startsWith("http://") || q.startsWith("https://"))
+                    ? q : (ddgHtmlBase + Brain.enc(q));
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(targetUrl))
+                    .timeout(Duration.ofSeconds(4))
+                    .header("User-Agent", Brain.WEB_UA)
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = WEB_LOOKUP_HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() < 200 || resp.statusCode() >= 400 || resp.body() == null) return "";
+            String clean = Brain.stripHtml(resp.body());
+            if (clean.length() > 2500) clean = clean.substring(0, 2500);
+            return clean;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static final class TurnTuple {
+        final int[] hash;
+        final String title;
+        final String actionSig;
+        TurnTuple(int[] hash, String title, String actionSig) {
+            this.hash = hash;
+            this.title = title == null ? "" : title;
+            this.actionSig = actionSig == null ? "" : actionSig;
+        }
+    }
+
+    static String buildExecutorPrompt(MissionState state, UiaBridge.UiaSnapshot snap,
+                                      List<ScreenAgent.TurnSummary> recentHistory,
+                                      String somLegend, boolean useVision, String recoveryNudge) {
+        StringBuilder p = new StringBuilder();
+        p.append("You are PROTON MissionRunner Executor. Complete the ACTIVE milestone step-by-step.\n");
+        p.append("GOAL: ").append(state.goal).append('\n');
+        p.append("MISSION CHECKLIST:\n").append(state.formatChecklistCompact()).append('\n');
+        p.append("SCRATCHPAD: ").append(state.formatScratchpadJson()).append('\n');
+        if (snap != null) {
+            p.append("ACTIVE WINDOW: ").append(snap.proc).append(" \u2014 ").append(snap.title).append('\n');
+        }
+        if (recentHistory != null && !recentHistory.isEmpty()) {
+            p.append("RECENT TURNS:\n");
+            int start = Math.max(0, recentHistory.size() - 3);
+            p.append(ScreenAgent.buildHistoryBlock(state.goal, recentHistory.subList(start, recentHistory.size())));
+        }
+        if (recoveryNudge != null && !recoveryNudge.isEmpty()) {
+            p.append("RECOVERY NOTICE: ").append(recoveryNudge).append('\n');
+        }
+        if (!useVision) {
+            p.append("UI ELEMENTS ([id] or [T1] Taskbar ControlType \"Name\" (cx,cy)):\n")
+             .append(snap != null ? snap.toCompactText(115) : "").append('\n');
+        } else if (somLegend != null && !somLegend.isEmpty()) {
+            p.append("SET-OF-MARK BADGES ([id] tags drawn on the attached screenshot):\n").append(somLegend).append('\n');
+        }
+        p.append("SAFETY CHECKPOINTS: If you encounter Login/Sign-in/Password/2FA/OTP, CAPTCHA/'Verify you are human', Payment/Card/UPI/Netbanking, or final Place Order/Pay Now/Buy Now/Confirm Purchase/Delete Account buttons, IMMEDIATELY emit status=\"PAUSE_FOR_USER\" with pause_reason and empty actions [].\n");
+        p.append("RULES:\n");
+        p.append("1. Output ONLY valid JSON matching:\n");
+        p.append("{\"status\":\"CONTINUE|MILESTONE_DONE|REPLAN|PAUSE_FOR_USER|MISSION_COMPLETE\",\"thought\":\"<1 short sentence>\",\"scratchpad_updates\":{},\"pause_reason\":\"\",\"summary\":\"\",\"actions\":[{\"action\":\"click_id|click|double_click|right_click|type|hotkey|press|scroll|wait|openapp|openurl|web_search\",\"id\":\"\",\"target\":\"\",\"box_2d\":[0,0,0,0],\"text\":\"\",\"keys\":\"\",\"amount\":0,\"ms\":0,\"query\":\"\"}]}\n");
+        p.append("2. Conservative batching: batch only deterministic same-screen inputs (e.g. click_id + type + hotkey ENTER). Any click that opens a page, dialog, or menu MUST end the turn.\n");
+        p.append("3. Emit MILESTONE_DONE as soon as the ACTIVE milestone's doneCondition is satisfied on screen (after executing any final action for it, or with actions:[] if already satisfied). Update scratchpad_updates with extracted facts/prices/codes.\n");
+        if (useVision) {
+            p.append("4. Use click_id matching a [N]/[TN] badge OR click with normalized 0-1000 \"box_2d\":[ymin,xmin,ymax,xmax] + \"target\".\n");
+        } else {
+            p.append("4. Use click_id with exact tag (e.g. \"4\" or \"T1\"). Use web_search to look up promo codes/URLs directly instead of slow browsing.\n");
+        }
+        return p.toString();
+    }
+
+    static String formatMissionTelemetry(int step, int maxStepsVal, MissionState.Milestone m, boolean usedVision,
+                                         long scanMs, long capMs, long llmMs, int execCount, long execMs, String status) {
+        String mTag = m == null ? "Done" : (m.id + ": " + m.title);
+        if (usedVision) {
+            return "mission step " + step + "/" + maxStepsVal + " [" + mTag + "] (VISION 1280px): cap=" + capMs
+                    + "ms | llm=" + llmMs + "ms | exec(" + execCount + ")=" + execMs + "ms | status=" + status;
+        }
+        return "mission step " + step + "/" + maxStepsVal + " [" + mTag + "] (UIA): scan=" + scanMs
+                + "ms | llm=" + llmMs + "ms | exec(" + execCount + ")=" + execMs + "ms | status=" + status;
+    }
+
+    private static void pauseWithPrompt(Brain brain, Brain.CompanionHooks hooks, String reason) throws Brain.CompanionAbort {
+        String msg = (reason == null || reason.trim().isEmpty()) ? "Paused \u2014 manual confirmation required." : reason.trim();
+        if (hooks != null) {
+            try { hooks.onConfirmPause(msg); } catch (Throwable ignored) {}
+        }
+        try {
+            new Thread(() -> {
+                try { brain.speak(msg); } catch (Throwable ignored) {}
+            }, "proton-mission-pause-tts").start();
+        } catch (Throwable ignored) {}
+        HumanCursor.pauseForUserYield(brain, msg);
+    }
+
+    @SuppressWarnings("unchecked")
+    static String run(Brain brain, String goal) {
+        if (brain == null || goal == null || goal.trim().isEmpty()) return "failed: no mission goal";
+        MissionState state = MissionPlanner.createPlan(brain, goal);
+        Brain.CompanionHooks hooks = brain.companion;
+        boolean hudEntered = false;
+        boolean completed = false;
+        Robot robot;
+        try { robot = new Robot(); } catch (Exception e) { return "Couldn't initialize screen control: " + e.getMessage(); }
+
+        HumanCursor.lastProtonPos = null;
+        List<ScreenAgent.TurnSummary> history = new ArrayList<>();
+        ArrayDeque<TurnTuple> recentTuples = new ArrayDeque<>();
+        GeminiComputerUseEngine.Session cuaSession = new GeminiComputerUseEngine.Session(
+                "You are PROTON MissionRunner Executor operating Windows via computer_use. Focus on the ACTIVE milestone only. "
+                + "When the ACTIVE milestone or entire mission is complete (no more actions needed), stop calling tools and reply ONLY JSON: "
+                + "{\"status\":\"MILESTONE_DONE|MISSION_COMPLETE|REPLAN|PAUSE_FOR_USER\",\"summary\":\"<1 concise sentence>\",\"scratchpad_updates\":{}}.");
+        cuaSession.forceFullScreen = GeminiComputerUseEngine.needsDesktopFullScreen(goal);
+        int stuckTurns = 0;
+        boolean forceVisionNextTurn = ScreenAgent.isExplicitVisualIntent(goal);
+        String lastScreenPauseSig = "";
+        String finalSummary = "";
+
+        try {
+            if (hooks != null && hooks.shouldAccompany(state.maxSteps)) {
+                hooks.enter(state.maxSteps);
+                hudEntered = true;
+                brain.sleepAbortable(320);
+            }
+
+            if (!state.needsWebLookup.isEmpty()) {
+                MissionState.Milestone firstM = state.activeMilestone();
+                if (hooks != null && firstM != null) {
+                    hooks.onMissionHud("Step 0/" + state.maxSteps + " \u00B7 Milestone 1/" + state.milestones.size() + ": " + firstM.title,
+                            "Looking up: " + Brain.shortStr(state.needsWebLookup));
+                }
+                String lookedUp = backgroundWebLookup(state.needsWebLookup);
+                if (!lookedUp.isEmpty()) {
+                    state.scratchpad.put("web_lookup", lookedUp);
+                    brain.log("mission web lookup -> " + lookedUp.length() + " chars cached in scratchpad");
+                }
+            }
+
+            for (int step = 1; step <= state.maxSteps; step++) {
+                HumanCursor.checkUserYield(brain);
+                MissionState.Milestone activeM = state.activeMilestone();
+                if (activeM == null) {
+                    completed = true;
+                    break;
+                }
+                int mIdx = state.activeMilestoneIndex();
+                int mTotal = state.milestones.size();
+                String hudHead = "Step " + step + "/" + state.maxSteps + " \u00B7 Milestone " + mIdx + "/" + mTotal + ": " + activeM.title;
+                if (hooks != null) hooks.onMissionHud(hudHead, "Observing screen...");
+
+                long tScan0 = System.nanoTime();
+                UiaBridge.UiaSnapshot snap = UiaBridge.scanActiveWindow();
+                long scanMs = Math.max(1L, (System.nanoTime() - tScan0) / 1_000_000L);
+
+                if (snap != null && snap.title != null && snap.title.toLowerCase(Locale.ROOT).contains("proton ai")) {
+                    try {
+                        if (brain.sLastApp != null && !brain.sLastApp.isEmpty()) {
+                            brain.focusIfOpen(brain.sLastApp);
+                            AppWaiter.waitAfterClick(brain, brain.sLastApp, snap.title);
+                            snap = UiaBridge.scanActiveWindow();
+                        }
+                    } catch (Throwable ignored) {}
+                }
+
+                String prevWindowTitle = snap != null && snap.title != null ? snap.title : "";
+                if (!history.isEmpty() && !prevWindowTitle.isEmpty()) {
+                    ScreenAgent.TurnSummary prevT = history.get(history.size() - 1);
+                    if (prevT.currWindowTitle.isEmpty() || !prevT.currWindowTitle.equals(prevWindowTitle)) {
+                        prevT.currWindowTitle = prevWindowTitle;
+                    }
+                }
+
+                String pageSensitive = SensitiveGuard.detectSensitiveScreen(prevWindowTitle, snap);
+                String screenSig = prevWindowTitle + "|" + (pageSensitive == null ? "" : pageSensitive);
+                if (pageSensitive != null && !screenSig.equals(lastScreenPauseSig)) {
+                    lastScreenPauseSig = screenSig;
+                    pauseWithPrompt(brain, hooks, pageSensitive);
+                    snap = UiaBridge.scanActiveWindow();
+                    prevWindowTitle = snap != null && snap.title != null ? snap.title : prevWindowTitle;
+                } else if (pageSensitive == null) {
+                    lastScreenPauseSig = "";
+                }
+
+                int uiaCount = snap == null ? 0 : snap.elements.size();
+                boolean useVision = forceVisionNextTurn || uiaCount < 5 || stuckTurns >= 1;
+                String recoveryNudge = stuckTurns >= 2
+                        ? "Previous action produced no visible change. Dismiss any popup/banner, scroll, or emit REPLAN if this milestone needs a different approach."
+                        : "";
+
+                String rawResp = null;
+                long capMs = 0L;
+                long llmMs = 0L;
+                TurboVision.EncodedFrame vFrame = null;
+                Rectangle captureRegion = null;
+
+                if (!useVision) {
+                    String uPrompt = buildExecutorPrompt(state, snap, history, "", false, recoveryNudge);
+                    String msgsJson = "{\"role\":\"user\",\"content\":" + Brain.js(uPrompt) + "}";
+                    long tLlm0 = System.nanoTime();
+                    try {
+                        rawResp = brain.completeTargets(brain.fastTargets(), "mission-exec-uia", msgsJson, 450, 0.15, true);
+                    } catch (Brain.CompanionAbort ca) { throw ca; }
+                    catch (Throwable t) {
+                        brain.log("mission UIA LLM fallback -> vision: " + Brain.shortStr(String.valueOf(t.getMessage())));
+                        useVision = true;
+                    }
+                    llmMs = Math.max(1L, (System.nanoTime() - tLlm0) / 1_000_000L);
+                }
+
+                if (useVision) {
+                    long tCap0 = System.nanoTime();
+                    Rectangle vb = Brain.virtualBounds();
+                    Rectangle winRect = snap != null ? snap.winBounds : null;
+                    captureRegion = TurboVision.chooseCaptureBounds(winRect, vb, ScreenAgent.needsFullScreen(activeM.title));
+                    BufferedImage rawCap = TurboVision.captureScreenRegion(captureRegion);
+                    List<UiaBridge.UiaElement> somEls = (snap != null && !snap.elements.isEmpty()) ? snap.elements : null;
+                    vFrame = TurboVision.prepareVisionFrame(rawCap, captureRegion, somEls,
+                            TurboVision.MAX_VISION_WIDTH, TurboVision.JPEG_QUALITY);
+                    capMs = Math.max(1L, (System.nanoTime() - tCap0) / 1_000_000L);
+
+                    boolean handledByCua = false;
+                    if (brain.hasGoogle() && !LocalAiKit.isLocalOnly() && !VisionModelRouter.isExternalSelected()) {
+                        try {
+                            int[] cuaBeforeHash = null;
+                            try { cuaBeforeHash = brain.snapThumb(64, 36); } catch (Throwable ignored) {}
+                            String cuaPrompt = "GOAL: " + state.goal + "\nACTIVE MILESTONE: " + activeM.id + " - " + activeM.title
+                                    + (activeM.doneCondition.isEmpty() ? "" : " (done when: " + activeM.doneCondition + ")")
+                                    + "\nSCRATCHPAD: " + state.formatScratchpadJson()
+                                    + (recoveryNudge.isEmpty() ? "" : ("\nRECOVERY: " + recoveryNudge));
+                            TurboVision.EncodedFrame cleanCuaFrame = TurboVision.prepareVisionFrame(
+                                    rawCap, captureRegion, null, TurboVision.MAX_VISION_WIDTH, TurboVision.JPEG_QUALITY);
+                            GeminiComputerUseEngine.TurnOutcome cout = GeminiComputerUseEngine.stepOnce(
+                                    brain, robot, cuaSession, cuaPrompt, snap, captureRegion, cleanCuaFrame, cuaSession.turns == 0);
+                            llmMs = cout.llmMs;
+                            if (cout.executedActions) {
+                                handledByCua = true;
+                                brain.log(formatMissionTelemetry(step, state.maxSteps, activeM, true, scanMs, capMs, llmMs, cout.actionCount, cout.execMs, "CONTINUE"));
+                                int[] cuaAfterHash = null;
+                                try { cuaAfterHash = brain.snapThumb(64, 36); } catch (Throwable ignored) {}
+                                boolean cuaHashChanged = cuaBeforeHash == null || cuaAfterHash == null
+                                        || AppWaiter.hashDiffPercent(cuaBeforeHash, cuaAfterHash) >= 1.2;
+                                if (cout.navigated || cuaHashChanged) {
+                                    history.add(new ScreenAgent.TurnSummary(step, "cua (" + cout.actionCount + " actions)", "", prevWindowTitle, cout.currWindowTitle, true));
+                                    stuckTurns = 0;
+                                } else {
+                                    stuckTurns++;
+                                    history.add(new ScreenAgent.TurnSummary(step, "cua (" + cout.actionCount + " actions) (no visible change)"));
+                                }
+                                continue;
+                            } else if (cout.finished && !cout.text.isEmpty()) {
+                                if (Brain.extractJson(cout.text) != null) {
+                                    rawResp = cout.text;
+                                } else {
+                                    boolean hasMore = state.milestones.stream().anyMatch(m -> m.status == MissionState.MilestoneStatus.PENDING);
+                                    rawResp = "{\"status\":" + Brain.js(hasMore ? "MILESTONE_DONE" : "MISSION_COMPLETE")
+                                            + ",\"summary\":" + Brain.js(cout.text) + ",\"actions\":[]}";
+                                }
+                                handledByCua = false;
+                            }
+                        } catch (Brain.CompanionAbort ab) {
+                            throw ab;
+                        } catch (Throwable cuaEx) {
+                            brain.log("mission Gemini CUA fallback -> SoM/Sniper VLM: " + Brain.shortStr(String.valueOf(cuaEx.getMessage())));
+                        }
+                    }
+
+                    if (!handledByCua && (rawResp == null || rawResp.trim().isEmpty())) {
+                        String somLegend = snap != null ? snap.toCompactText(55) : "";
+                        String vPrompt = buildExecutorPrompt(state, snap, history, somLegend, true, recoveryNudge);
+                        long tLlm0 = System.nanoTime();
+                        rawResp = ScreenAgent.callVisionSlidingWindow(brain, vFrame, vPrompt);
+                        llmMs = Math.max(1L, (System.nanoTime() - tLlm0) / 1_000_000L);
+                    }
+                }
+
+                String status = "CONTINUE";
+                String thought = "";
+                String pauseReason = "";
+                String turnSummaryTxt = "";
+                List<Map<String, Object>> actions = new ArrayList<>();
+
+                String j = Brain.extractJson(rawResp);
+                if (j != null) {
+                    try {
+                        Object parsed = Brain.jparse(j);
+                        if (parsed instanceof Map) {
+                            Map<?, ?> root = (Map<?, ?>) parsed;
+                            String stRaw = Brain.sv(root.get("status")).toUpperCase(Locale.ROOT);
+                            if (!stRaw.isEmpty()) status = stRaw;
+                            else if (Boolean.TRUE.equals(root.get("done"))) status = "MISSION_COMPLETE";
+                            thought = Brain.sv(root.get("thought"));
+                            pauseReason = Brain.sv(root.get("pause_reason"));
+                            turnSummaryTxt = Brain.sv(root.get("summary"));
+                            state.mergeScratchpad(root.get("scratchpad_updates"));
+                            Object actObj = root.get("actions");
+                            if (!(actObj instanceof List)) actObj = root.get("steps");
+                            if (actObj instanceof List) {
+                                for (Object it : (List<?>) actObj) {
+                                    if (it instanceof Map) actions.add((Map<String, Object>) it);
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+
+                if (hooks != null && !thought.isEmpty()) hooks.onMissionHud(hudHead, thought);
+
+                int[] beforeHash = null;
+                try { beforeHash = brain.snapThumb(64, 36); } catch (Throwable ignored) {}
+
+                long tExec0 = System.nanoTime();
+                int execCount = 0;
+                boolean clickedOrNav = false;
+                boolean ranWebSearch = false;
+                List<String> stepNotes = new ArrayList<>();
+                ScreenAgent.ExecTrack track = new ScreenAgent.ExecTrack();
+
+                if (!"PAUSE_FOR_USER".equals(status)) {
+                    for (int ai = 0; ai < actions.size(); ai++) {
+                        Map<String, Object> actMap = actions.get(ai);
+                        HumanCursor.checkUserYield(brain);
+                        String act = ScreenAgent.normalizeActionName(Brain.sv(actMap.get("action")));
+                        String tgtDesc = Brain.sv(actMap.get("target"));
+                        String txtDesc = actMap.get("text") == null ? "" : actMap.get("text").toString();
+
+                        String resolvedLabel = tgtDesc + " " + txtDesc;
+                        String idTag = Brain.sv(actMap.get("id"));
+                        if (!idTag.isEmpty() && snap != null) {
+                            UiaBridge.UiaElement matched = snap.byTag.get(idTag.replace("[", "").replace("]", "").trim().toUpperCase(Locale.ROOT));
+                            if (matched != null && matched.name != null) resolvedLabel += " " + matched.name;
+                        }
+                        String sensReason = SensitiveGuard.detectSensitiveReason(resolvedLabel);
+                        if (sensReason != null) {
+                            status = "PAUSE_FOR_USER";
+                            pauseReason = sensReason;
+                            break;
+                        }
+
+                        if ("done".equals(act)) {
+                            status = "MISSION_COMPLETE";
+                            String say = Brain.sv(actMap.get("say"));
+                            if (!say.isEmpty()) turnSummaryTxt = say;
+                            break;
+                        }
+                        if ("openapp".equals(act)) {
+                            execCount++;
+                            clickedOrNav = true;
+                            String r = brain.actOpenApp(tgtDesc, goal);
+                            stepNotes.add("openapp " + tgtDesc);
+                            brain.log("mission action: openapp " + tgtDesc + " -> " + r);
+                            AppWaiter.waitForAppLaunch(brain, tgtDesc);
+                            break;
+                        } else if ("openurl".equals(act)) {
+                            execCount++;
+                            clickedOrNav = true;
+                            String u = tgtDesc.isEmpty() ? Brain.sv(actMap.get("url")) : tgtDesc;
+                            String r = brain.actOpenUrl(u);
+                            stepNotes.add("openurl " + u);
+                            brain.log("mission action: openurl " + u + " -> " + r);
+                            break;
+                        } else if ("websearch".equals(act)) {
+                            execCount++;
+                            ranWebSearch = true;
+                            String q = Brain.sv(actMap.get("query"));
+                            if (q.isEmpty()) q = tgtDesc;
+                            String resText = backgroundWebLookup(q);
+                            if (!resText.isEmpty()) state.scratchpad.put("web_lookup", resText);
+                            stepNotes.add("web_search \"" + Brain.shortStr(q) + "\"");
+                            brain.log("mission action: web_search \"" + q + "\" (" + resText.length() + " chars)");
+                        } else {
+                            execCount++;
+                            String note = ScreenAgent.executeSingleStep(brain, robot, actMap, act, snap, vFrame, captureRegion, step, track);
+                            stepNotes.add(note);
+                            if ("click_id".equals(act) || "click".equals(act) || "double_click".equals(act)) {
+                                clickedOrNav = true;
+                                if (ai + 1 < actions.size()) {
+                                    String nextAct = ScreenAgent.normalizeActionName(Brain.sv(actions.get(ai + 1).get("action")));
+                                    if (!"type".equals(nextAct) && !"hotkey".equals(nextAct) && !"press".equals(nextAct) && !"wait".equals(nextAct)) {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                long execMs = Math.max(1L, (System.nanoTime() - tExec0) / 1_000_000L);
+                brain.log(formatMissionTelemetry(step, state.maxSteps, activeM, useVision, scanMs, capMs, llmMs, execCount, execMs, status));
+
+                if ("PAUSE_FOR_USER".equals(status)) {
+                    pauseWithPrompt(brain, hooks, pauseReason.isEmpty() ? "Paused \u2014 confirm next step." : pauseReason);
+                    continue;
+                }
+                if ("MISSION_COMPLETE".equals(status)) {
+                    completed = true;
+                    finalSummary = turnSummaryTxt;
+                    break;
+                }
+                if ("MILESTONE_DONE".equals(status)) {
+                    state.advanceMilestone();
+                    stuckTurns = 0;
+                    forceVisionNextTurn = false;
+                    if (state.activeMilestone() == null) {
+                        completed = true;
+                        finalSummary = turnSummaryTxt;
+                        break;
+                    }
+                    brain.sleepAbortable(300);
+                    continue;
+                }
+
+                String currWindowTitle = prevWindowTitle;
+                if (clickedOrNav) {
+                    AppWaiter.WaitResult wr = AppWaiter.waitAfterClick(brain, snap != null && !snap.proc.isEmpty() ? snap.proc : "app", prevWindowTitle);
+                    if (wr != null && wr.finalTitle != null && !wr.finalTitle.isEmpty()) currWindowTitle = wr.finalTitle;
+                } else {
+                    brain.sleepAbortable(300);
+                }
+
+                int[] afterHash = null;
+                try { afterHash = brain.snapThumb(64, 36); } catch (Throwable ignored) {}
+                boolean navChanged = !currWindowTitle.isEmpty() && !currWindowTitle.equals(prevWindowTitle);
+                boolean hashChanged = beforeHash == null || afterHash == null || AppWaiter.hashDiffPercent(beforeHash, afterHash) >= 1.2;
+                boolean progressed = navChanged || hashChanged || ranWebSearch;
+
+                String batchSig = ScreenAgent.summarizeBatch(stepNotes);
+                recentTuples.addLast(new TurnTuple(afterHash, currWindowTitle, batchSig));
+                while (recentTuples.size() > 3) recentTuples.removeFirst();
+
+                history.add(new ScreenAgent.TurnSummary(
+                        step,
+                        batchSig + (progressed ? "" : " (no visible change)"),
+                        track.formatClickDesc(),
+                        prevWindowTitle,
+                        currWindowTitle,
+                        track.hadClick
+                ));
+
+                if ("REPLAN".equals(status)) {
+                    MissionPlanner.replan(brain, state, prevWindowTitle + " | " + (snap != null ? snap.toCompactText(20) : ""));
+                    stuckTurns = 0;
+                    forceVisionNextTurn = false;
+                    continue;
+                }
+
+                if (!progressed) {
+                    stuckTurns++;
+                    if (stuckTurns == 2) {
+                        forceVisionNextTurn = true;
+                        brain.log("mission stuck-loop recovery: forcing 1280px SoM vision + recovery nudge");
+                    } else if (stuckTurns >= 3) {
+                        if (state.replanCount < 2) {
+                            MissionPlanner.replan(brain, state, currWindowTitle + " | stuck on: " + activeM.title);
+                            stuckTurns = 0;
+                            forceVisionNextTurn = true;
+                        } else {
+                            return "I got stuck trying to finish \"" + activeM.title + "\" after multiple recovery attempts.";
+                        }
+                    }
+                } else {
+                    stuckTurns = 0;
+                    forceVisionNextTurn = false;
+                }
+            }
+
+            if (completed) {
+                String report = state.formatCompletionReport(finalSummary);
+                brain.lastReplyWasActionOrLocal = !state.hasStructuredResults();
+                return report;
+            }
+            String partial = state.hasStructuredResults()
+                    ? state.formatCompletionReport("Reached the " + state.maxSteps + "-step limit before every milestone finished.")
+                    : ("Stopped after reaching the " + state.maxSteps + "-step mission limit.");
+            brain.lastReplyWasActionOrLocal = !state.hasStructuredResults();
+            return partial;
+        } catch (Brain.CompanionAbort ab) {
+            return "Stopped.";
+        } catch (Throwable t) {
+            brain.log("mission runner error: " + Brain.shortStr(String.valueOf(t.getMessage())));
+            return "Couldn't complete the mission: " + Brain.shortStr(String.valueOf(t.getMessage()));
+        } finally {
+            GeminiComputerUseEngine.releaseAllHeldKeys(robot, cuaSession.heldKeyCodes);
+            HumanCursor.lastProtonPos = null;
+            if (hudEntered && hooks != null) {
+                try { hooks.exit(completed); } catch (Throwable ignored) {}
+            }
+        }
     }
 }
 
@@ -23168,7 +25662,9 @@ class Brain {
         boolean shouldAccompany(int stepCount);
         void enter(int totalSteps);
         void onStep(int index, int total, String action, String target);
+        default void onMissionHud(String headline, String subtitle) {}
         default void onPause(boolean paused, String reason) {}
+        default void onConfirmPause(String reason) { onPause(true, reason); }
         default boolean isPaused() { return false; }
         void onDone();
         void exit(boolean completed);
@@ -23472,9 +25968,18 @@ class Brain {
     }
 
     String orComplete(String model, String msgsJson, int maxTokens, double temp) throws Exception {
-        String body = "{\"model\":" + js(model) + ",\"messages\":[" + msgsJson + "],"
-                    + "\"max_tokens\":" + maxTokens + ",\"temperature\":" + temp + "}";
-        String res = orPostJsonWithThinkingFallback("/chat/completions", body, 120000);
+        return orComplete(model, msgsJson, maxTokens, temp, false);
+    }
+
+    String orComplete(String model, String msgsJson, int maxTokens, double temp, boolean fastGrounding) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"model\":").append(js(model)).append(",\"messages\":[").append(msgsJson).append("],")
+          .append("\"max_tokens\":").append(maxTokens).append(",\"temperature\":").append(temp);
+        if (fastGrounding && isNemotronModel(model)) {
+            sb.append(",\"chat_template_kwargs\":{\"enable_thinking\":false}");
+        }
+        sb.append('}');
+        String res = orPostJsonWithThinkingFallback("/chat/completions", sb.toString(), 120000);
         Object content = dig(jparse(res), "choices", 0, "message", "content");
         if (content == null || content.toString().trim().isEmpty())
             throw new Exception("openrouter returned empty content");
@@ -23745,9 +26250,16 @@ class Brain {
 
     List<Target> visionCandidates() {
         List<Target> list = new ArrayList<>();
-        if (hasGoogle()) list.add(new Target(true, GEMINI_PRO));
+        if (hasGoogle() && !VisionModelRouter.isExternalSelected()) {
+            for (String gm : VisionModelRouter.googleVisionCascade()) {
+                list.add(new Target(true, gm));
+            }
+        }
         if (hasOpenRouter()) list.add(new Target(false, OR_MODEL));
-        if (hasGoogle()) list.add(new Target(true, GEMINI_FAST));
+        if (hasGoogle() && VisionModelRouter.isExternalSelected()) {
+            list.add(new Target(true, GEMINI_PRO));
+            list.add(new Target(true, GEMINI_FAST));
+        }
         return list;
     }
 
@@ -23800,6 +26312,10 @@ class Brain {
     }
 
     String completeTargets(List<Target> targets, String label, String msgsJson, int maxTokens, double temp) throws Exception {
+        return completeTargets(targets, label, msgsJson, maxTokens, temp, false);
+    }
+
+    String completeTargets(List<Target> targets, String label, String msgsJson, int maxTokens, double temp, boolean fastGrounding) throws Exception {
         lastCallUsedLocal = false;
         if (LocalAiKit.isLocalOnly()) {
             lastCallUsedLocal = true;
@@ -23819,7 +26335,7 @@ class Brain {
                 try {
                     String out = t.google
                             ? googleComplete(t.model, msgsJson, maxTokens, temp)
-                            : orComplete(t.model, msgsJson, maxTokens, temp);
+                            : orComplete(t.model, msgsJson, maxTokens, temp, fastGrounding);
                     lastCallUsedLocal = false;
                     markLocalBadge(false);
                     return out;
@@ -23992,6 +26508,25 @@ class Brain {
       + "complexity|architecture|implement|api|database|sql|regex|optimi[sz]e|prove|derive|analy[sz]e|"
       + "step by step|agent|agentic|automate|automation|workflow|research|compare|trade-?offs?|pros and cons|"
       + "math|physics|essay|report|thesis|strategy|vision|screen|screenshot|look at|see my|read my)\\b");
+
+    /** True when the request is a multi-stage continuous workflow suited for MissionPlanner + MissionRunner. */
+    boolean isContinuousMissionTask(String t) {
+        if (t == null) return false;
+        String n = t.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
+        if (n.length() < 16 || isImperativeFollowUp(t)) return false;
+        if (isChatLike(t)) return false;
+        if (n.matches(".*\\b(add to cart|checkout|promo ?codes?|coupons?|cheapest|lowest price|compare prices?|best deal|test (?:all )?codes|apply (?:all )?coupons|multi-page|across pages|multiple pages)\\b.*")) {
+            return true;
+        }
+        if (n.matches(".*\\b(?:compare|research)\\b.+\\b(?:and|then)\\b.+\\b(?:summarize|pick|choose|recommend|report)\\b.*")) {
+            return true;
+        }
+        String[] parts = n.split("(?:,\\s*(?:and\\s+|then\\s+)?|\\s+and\\s+then\\s+|\\s+then\\s+|\\s+and\\s+)");
+        if (parts.length >= 3 && n.matches(".*\\b(open|launch|go to|visit|navigate|search|find|click|select|sort|filter|compare|summarize|extract|fill|add)\\b.*")) {
+            return true;
+        }
+        return false;
+    }
 
     /** True when the request deserves the full deep reasoning model. */
     boolean isComplexTask(String t) {
@@ -25156,6 +27691,13 @@ class Brain {
                 try { c = tryCodeTask(userText); }
                 catch (Throwable t) { log("code task failed: " + shortStr(String.valueOf(t.getMessage()))); }
                 if (c != null && !c.isEmpty()) { lastReplyWasActionOrLocal = true; remember("assistant", c); return closeWith(c); }
+            }
+
+            // Continuous multi-step vision/UIA workflows -> MissionPlanner + MissionRunner (up to 15/30/50 steps)
+            if (isContinuousMissionTask(userText) && hasAnyAi()) {
+                String mr = MissionRunner.run(this, userText);
+                remember("assistant", mr);
+                return closeWith(mr);
             }
 
             // Live web: Gemini-style grounded answers (skipped in Local Offline mode so zero internet traffic occurs).
@@ -29192,6 +31734,7 @@ class Brain {
                 }
             } catch (Throwable t) {
                 lastErr = t;
+                if (vm.google) VisionModelRouter.recordFailureIfFallback(this, vm.model, t);
                 String msg = String.valueOf(t.getMessage());
                 errs.append(vm).append(':').append(shortStr(msg)).append(';');
                 log("attached image vision " + vm + " failed: " + shortStr(msg));
@@ -29276,6 +31819,7 @@ class Brain {
                 }
             } catch (Throwable t) {
                 lastErr = t;
+                if (vm.google) VisionModelRouter.recordFailureIfFallback(this, vm.model, t);
                 String msg = String.valueOf(t.getMessage());
                 errs.append(vm).append(':').append(shortStr(msg)).append(';');
                 log("vision " + vm + " failed: " + shortStr(msg));
@@ -30999,6 +33543,43 @@ class Brain {
             }
         }
         return b.append('"').toString();
+    }
+
+    static String toJson(Object val) {
+        if (val == null) return "null";
+        if (val instanceof Boolean || val instanceof Number) return val.toString();
+        if (val instanceof String) return js((String) val);
+        if (val instanceof Map) {
+            StringBuilder sb = new StringBuilder("{");
+            boolean first = true;
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) val).entrySet()) {
+                if (e.getKey() == null) continue;
+                if (!first) sb.append(',');
+                first = false;
+                sb.append(js(e.getKey().toString())).append(':').append(toJson(e.getValue()));
+            }
+            return sb.append('}').toString();
+        }
+        if (val instanceof Iterable) {
+            StringBuilder sb = new StringBuilder("[");
+            boolean first = true;
+            for (Object item : (Iterable<?>) val) {
+                if (!first) sb.append(',');
+                first = false;
+                sb.append(toJson(item));
+            }
+            return sb.append(']').toString();
+        }
+        if (val.getClass().isArray()) {
+            StringBuilder sb = new StringBuilder("[");
+            int len = java.lang.reflect.Array.getLength(val);
+            for (int i = 0; i < len; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(toJson(java.lang.reflect.Array.get(val, i)));
+            }
+            return sb.append(']').toString();
+        }
+        return js(val.toString());
     }
 
     static Object jparse(String s) { return new JP(s).parse(); }

@@ -28,7 +28,6 @@ import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
 
 import java.io.*;
-import java.lang.management.ManagementFactory;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -20286,7 +20285,15 @@ final class SystemKit {
             "lsass", "smss", "svchost", "dwm", "explorer", "registry", "memory compression"
     ));
 
+    private static final long START_MS = System.currentTimeMillis();
+    private static final long TELEMETRY_CACHE_MS = 2500L;
+    private static final Object TELEMETRY_LOCK = new Object();
     private static volatile double lastValidCpu = -1.0;
+    private static volatile double lastValidRamTotalGb = 0.0;
+    private static volatile double lastValidRamUsedGb = 0.0;
+    private static volatile double lastValidRamPct = 0.0;
+    private static volatile long lastSysTelemetryAtMs = 0L;
+    private static volatile boolean telemetryRefreshInFlight = false;
 
     static final class DriveInfo {
         final String label;
@@ -20384,31 +20391,93 @@ final class SystemKit {
         return PROTECTED_PROCS.contains(clean);
     }
 
-    static HealthSnapshot getFastHealth(boolean includeProcs, boolean sortByCpu) {
-        double cpuPct = 0.0;
-        double ramTotalGb = 0.0, ramUsedGb = 0.0, ramPct = 0.0;
-        try {
-            java.lang.management.OperatingSystemMXBean bean = ManagementFactory.getOperatingSystemMXBean();
-            if (bean instanceof com.sun.management.OperatingSystemMXBean) {
-                com.sun.management.OperatingSystemMXBean os = (com.sun.management.OperatingSystemMXBean) bean;
-                double load = os.getCpuLoad();
-                if (load < 0 && lastValidCpu < 0) {
-                    try { Thread.sleep(25); } catch (InterruptedException ignored) {}
-                    load = os.getCpuLoad();
-                }
-                if (load >= 0) lastValidCpu = load * 100.0;
-                if (lastValidCpu >= 0) cpuPct = Math.max(0.0, Math.min(100.0, lastValidCpu));
-                long totalB = os.getTotalMemorySize();
-                long freeB  = os.getFreeMemorySize();
-                if (totalB > 0) {
-                    long usedB = Math.max(0L, totalB - freeB);
-                    ramTotalGb = totalB / (1024.0 * 1024.0 * 1024.0);
-                    ramUsedGb  = usedB  / (1024.0 * 1024.0 * 1024.0);
-                    ramPct     = usedB * 100.0 / totalB;
+    private static void refreshOsTelemetry() {
+        synchronized (TELEMETRY_LOCK) {
+            long now = System.currentTimeMillis();
+            if (lastSysTelemetryAtMs > 0L && (now - lastSysTelemetryAtMs) < TELEMETRY_CACHE_MS) {
+                return;
+            }
+            boolean updated = false;
+            if (Brain.isWin()) {
+                int cores = Math.max(1, Runtime.getRuntime().availableProcessors());
+                String script =
+                    "$ErrorActionPreference='SilentlyContinue'; " +
+                    "$tot=0; $free=0; $cpu=$null; " +
+                    "$os=Get-CimInstance Win32_OperatingSystem; " +
+                    "if($os){$tot=[double]$os.TotalVisibleMemorySize*1024; $free=[double]$os.FreePhysicalMemory*1024}; " +
+                    "if($tot -le 0){Add-Type -AssemblyName Microsoft.VisualBasic; $ci=New-Object Microsoft.VisualBasic.Devices.ComputerInfo; if($ci){$tot=[double]$ci.TotalPhysicalMemory; $free=[double]$ci.AvailablePhysicalMemory}}; " +
+                    "$c=Get-CimInstance Win32_Processor; " +
+                    "if($c){$cpu=($c|Measure-Object -Property LoadPercentage -Average).Average}; " +
+                    "if($null -eq $cpu){$t1=[DateTime]::UtcNow; $p1=(Get-Process|Measure-Object CPU -Sum).Sum; Start-Sleep -Milliseconds 200; $t2=[DateTime]::UtcNow; $p2=(Get-Process|Measure-Object CPU -Sum).Sum; $w=($t2-$t1).TotalSeconds; if($w -gt 0.01 -and $null -ne $p1 -and $null -ne $p2){$cpu=[math]::Min(100,[math]::Max(0,(($p2-$p1)/($w*" + cores + "))*100))}else{$cpu=0}}; " +
+                    "if($tot -gt 0){Write-Output ('TELEM|'+[math]::Round([double]$cpu,2)+'|'+$tot+'|'+$free)}";
+                String out = runPowerShell(script, 10);
+                if (out != null) {
+                    for (String line : out.split("\\r?\\n")) {
+                        String t = line.trim();
+                        if (!t.startsWith("TELEM|")) continue;
+                        String[] parts = t.split("\\|", 4);
+                        if (parts.length == 4) {
+                            try {
+                                double cpu = Double.parseDouble(parts[1].trim().replace(',', '.'));
+                                double totalB = Double.parseDouble(parts[2].trim().replace(',', '.'));
+                                double freeB = Double.parseDouble(parts[3].trim().replace(',', '.'));
+                                if (Double.isFinite(cpu) && cpu >= 0.0) {
+                                    lastValidCpu = Math.max(0.0, Math.min(100.0, cpu));
+                                }
+                                if (totalB > 0.0) {
+                                    double usedB = Math.max(0.0, totalB - Math.max(0.0, freeB));
+                                    lastValidRamTotalGb = totalB / (1024.0 * 1024.0 * 1024.0);
+                                    lastValidRamUsedGb  = usedB  / (1024.0 * 1024.0 * 1024.0);
+                                    lastValidRamPct     = Math.max(0.0, Math.min(100.0, usedB * 100.0 / totalB));
+                                }
+                                lastSysTelemetryAtMs = System.currentTimeMillis();
+                                updated = true;
+                                break;
+                            } catch (Throwable ignored) {}
+                        }
+                    }
                 }
             }
+            if (!updated && lastValidRamTotalGb <= 0.0) {
+                Runtime rt = Runtime.getRuntime();
+                long totalB = Math.max(1L, rt.maxMemory() > 0 && rt.maxMemory() < Long.MAX_VALUE ? rt.maxMemory() : rt.totalMemory());
+                long usedB  = Math.max(0L, rt.totalMemory() - rt.freeMemory());
+                lastValidRamTotalGb = totalB / (1024.0 * 1024.0 * 1024.0);
+                lastValidRamUsedGb  = usedB  / (1024.0 * 1024.0 * 1024.0);
+                lastValidRamPct     = Math.max(0.0, Math.min(100.0, usedB * 100.0 / totalB));
+                lastSysTelemetryAtMs = System.currentTimeMillis();
+            }
+        }
+    }
+
+    private static void scheduleTelemetryRefreshAsync() {
+        if (telemetryRefreshInFlight) return;
+        telemetryRefreshInFlight = true;
+        new Thread(() -> {
+            try { refreshOsTelemetry(); } finally { telemetryRefreshInFlight = false; }
+        }, "proton-sys-telemetry").start();
+    }
+
+    static HealthSnapshot getFastHealth(boolean includeProcs, boolean sortByCpu) {
+        long ageMs = System.currentTimeMillis() - lastSysTelemetryAtMs;
+        if (lastSysTelemetryAtMs == 0L || ageMs > TELEMETRY_CACHE_MS) {
+            if (SwingUtilities.isEventDispatchThread() && !includeProcs) {
+                scheduleTelemetryRefreshAsync();
+            } else {
+                refreshOsTelemetry();
+            }
+        }
+        double cpuPct = lastValidCpu >= 0.0 ? lastValidCpu : 0.0;
+        double ramTotalGb = lastValidRamTotalGb;
+        double ramUsedGb  = lastValidRamUsedGb;
+        double ramPct     = lastValidRamPct;
+        long startMs = START_MS;
+        try {
+            startMs = ProcessHandle.current().info().startInstant()
+                    .map(java.time.Instant::toEpochMilli)
+                    .orElse(START_MS);
         } catch (Throwable ignored) {}
-        String uptime = formatDurationMs(ManagementFactory.getRuntimeMXBean().getUptime());
+        String uptime = formatDurationMs(Math.max(0L, System.currentTimeMillis() - startMs));
         List<DriveInfo> drives = getDrives();
         List<ProcInfo> procs = includeProcs ? getTopProcesses(6, sortByCpu) : Collections.emptyList();
         return new HealthSnapshot(cpuPct, ramUsedGb, ramTotalGb, ramPct, uptime, drives, procs);

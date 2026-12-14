@@ -33,11 +33,16 @@ import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.Proxy;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.*;
@@ -49,8 +54,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.zip.Inflater;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 
 import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
@@ -67,7 +74,7 @@ public class main {
      *  VERSIONING & BRAND IDENTITY (Single Source of Truth)
      * ============================================================ */
     static final String APP_NAME            = "PROTON AI";
-    static final String APP_VERSION         = "v1.4.25"; // <-- Change version here
+    static final String APP_VERSION         = "v1.5.0"; // <-- Change version here
     static final String APP_COMPANY         = "Dev365";
     static final String APP_COPYRIGHT_SHORT = "\u00A9 2026 " + APP_COMPANY;
     static final String APP_COPYRIGHT       = APP_COPYRIGHT_SHORT + ". All rights reserved.";
@@ -82,14 +89,58 @@ public class main {
 
     /** How long the splash kinetic reveal runs (~3.0 s). */
     static final int SPLASH_MS = 3000;
+    static volatile boolean startInTray = false;
 
     public static void main(String[] args) {
+        if (args != null) {
+            for (String a : args) {
+                if ("--tray".equalsIgnoreCase(a) || "-tray".equalsIgnoreCase(a)) {
+                    startInTray = true;
+                }
+            }
+        }
+        if (!"true".equalsIgnoreCase(System.getProperty("proton.disableSingleInstance"))) {
+            if (!SingleInstanceLock.acquireOrSignalShow(SingleInstanceLock.DEFAULT_PORT)) {
+                System.out.println("[proton] existing instance activated; exiting duplicate.");
+                System.exit(0);
+                return;
+            }
+        }
         System.out.println("[proton] " + APP_NAME + " " + APP_VERSION + " \u2014 " + APP_COPYRIGHT_SHORT);
         System.setProperty("swing.aatext", "true");
         System.setProperty("awt.useSystemAAFontSettings", "on");
 
         EventQueue.invokeLater(() -> {
             Theme.loadSavedAccent();
+            if (startInTray) {
+                Thread boot = new Thread(() -> {
+                    try {
+                        BrandLogo.getBase();
+                        loadSavedConfig();
+                        UserFacts.name();
+                        LocalAiKit.detectAsync(null);
+                        int nl = Prefs.getInt("noise", 1);
+                        if (nl >= 0 && nl <= 2) NoiseSuppressor.level = nl;
+                        SkillStore.seedStarterRoutinesIfNeeded();
+                        SkillStore.list();
+                        Brain.refreshContextAsync();
+                        UiaBridge.warmUpAsync();
+                        try { ProtonMemory.purgeTaskbarEntries(); } catch (Throwable ignored) {}
+                    } catch (Throwable ignored) {}
+                    SwingUtilities.invokeLater(() -> {
+                        loadSavedConfig();
+                        if (hasSavedConfig()) {
+                            launchMain();
+                        } else {
+                            startInTray = false;
+                            new SetupWindow(false).setVisible(true);
+                        }
+                    });
+                }, "proton-boot-tray");
+                boot.setDaemon(true);
+                boot.start();
+                return;
+            }
             // 1) Floating 440x300 midnight-graphite splash, centered on screen.
             final LoadingWindow loading = new LoadingWindow(SPLASH_MS);
             loading.setVisible(true);
@@ -168,7 +219,11 @@ public class main {
                     "PROTON", JOptionPane.ERROR_MESSAGE);
             return;
         }
-        showWithFade(frame);
+        if (startInTray && SystemTray.isSupported()) {
+            frame.bootIntoTray();
+        } else {
+            showWithFade(frame);
+        }
         UpdateKit.startAutoWatch();
     }
 
@@ -248,6 +303,317 @@ public class main {
         });
         frame.setVisible(true);
         fade.start();
+    }
+}
+
+/* =============================================================== */
+/*  SINGLE-INSTANCE LOCK (127.0.0.1 Loopback Guard)                */
+/* =============================================================== */
+
+final class SingleInstanceLock {
+    static final int DEFAULT_PORT = 47891;
+    private static volatile ServerSocket lockSocket;
+    private static volatile Thread acceptThread;
+    private static volatile Runnable showHandler;
+    private static volatile boolean pendingShow = false;
+    private static volatile boolean hookAdded = false;
+
+    static synchronized boolean acquireOrSignalShow(int port) {
+        if (lockSocket != null) return true;
+        try {
+            ServerSocket srv = new ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"));
+            lockSocket = srv;
+            if (!hookAdded) {
+                hookAdded = true;
+                try { Runtime.getRuntime().addShutdownHook(new Thread(SingleInstanceLock::release, "proton-lock-release")); }
+                catch (Throwable ignored) {}
+            }
+            Thread t = new Thread(() -> acceptLoop(srv), "proton-single-instance");
+            t.setDaemon(true);
+            acceptThread = t;
+            t.start();
+            return true;
+        } catch (IOException bound) {
+            try (Socket s = new Socket()) {
+                s.connect(new InetSocketAddress("127.0.0.1", port), 1500);
+                s.setSoTimeout(1500);
+                OutputStream o = s.getOutputStream();
+                o.write("SHOW\n".getBytes(StandardCharsets.UTF_8));
+                o.flush();
+            } catch (Throwable ignored) {}
+            return false;
+        }
+    }
+
+    private static void acceptLoop(ServerSocket srv) {
+        while (!srv.isClosed() && lockSocket == srv) {
+            try (Socket client = srv.accept()) {
+                client.setSoTimeout(1200);
+                BufferedReader br = new BufferedReader(
+                        new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
+                String cmd = br.readLine();
+                if (cmd != null) {
+                    String up = cmd.trim().toUpperCase(Locale.ROOT);
+                    if ("SHOW".equals(up) || "SUMMON".equals(up)) {
+                        Runnable cb = showHandler;
+                        if (cb != null) cb.run();
+                        else pendingShow = true;
+                    }
+                }
+            } catch (IOException e) {
+                if (srv.isClosed() || lockSocket != srv) break;
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    static void setShowHandler(Runnable handler) {
+        showHandler = handler;
+        if (handler != null && pendingShow) {
+            pendingShow = false;
+            handler.run();
+        }
+    }
+
+    static synchronized void release() {
+        ServerSocket srv = lockSocket;
+        lockSocket = null;
+        if (srv != null) {
+            try { srv.close(); } catch (Throwable ignored) {}
+        }
+        Thread t = acceptThread;
+        acceptThread = null;
+        if (t != null) {
+            try { t.interrupt(); } catch (Throwable ignored) {}
+        }
+    }
+}
+
+/* =============================================================== */
+/*  WINDOWS SYSTEM TRAY + STARTUP REGISTRATION (v1.4.26)           */
+/* =============================================================== */
+
+final class ProtonTray {
+    static final String RUN_REG_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    static final String RUN_REG_VAL = "PROTON_AI";
+
+    static volatile boolean minimizeToTray = Prefs.getBool("tray.minimizeOnClose", true);
+    static volatile boolean startWithWindows = Prefs.getBool("tray.startWithWindows", false);
+
+    private static volatile TrayIcon trayIcon;
+    private static volatile MenuItem summonItem;
+    private static volatile boolean hookAdded = false;
+
+    static Image createTrayIconImage(Theme.AccentPreset preset) {
+        Theme.AccentPreset p = preset != null ? preset : Theme.currentPreset;
+        Color accent = p != null ? p.accent : Theme.ACCENT;
+        Color indigo = p != null ? p.accentIndigo : Theme.ACCENT_INDIGO;
+        Color bright = p != null ? p.cyanBright : Theme.CYAN_BRIGHT;
+
+        final int sz = 32;
+        BufferedImage img = new BufferedImage(sz, sz, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g2 = img.createGraphics();
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+
+        // Obsidian medallion backdrop
+        g2.setColor(new Color(0x0A, 0x0E, 0x1A, 255));
+        g2.fill(new Ellipse2D.Double(1.5, 1.5, sz - 3.0, sz - 3.0));
+
+        // Inner radial accent bloom
+        g2.setPaint(new RadialGradientPaint(
+                new Point2D.Float(16f, 16f), 14f,
+                new float[]{0f, 0.72f, 1f},
+                new Color[]{
+                        new Color(bright.getRed(), bright.getGreen(), bright.getBlue(), 105),
+                        new Color(accent.getRed(), accent.getGreen(), accent.getBlue(), 45),
+                        new Color(accent.getRed(), accent.getGreen(), accent.getBlue(), 0)
+                }));
+        g2.fill(new Ellipse2D.Double(2.5, 2.5, sz - 5.0, sz - 5.0));
+
+        // Glowing accent ring
+        g2.setPaint(new GradientPaint(3f, 3f, bright, 29f, 29f, indigo));
+        g2.setStroke(new BasicStroke(2.2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g2.draw(new Ellipse2D.Double(2.2, 2.2, sz - 4.4, sz - 4.4));
+
+        // Orbital arc
+        Graphics2D go = (Graphics2D) g2.create();
+        go.rotate(-0.42, 16.0, 16.0);
+        go.setColor(new Color(bright.getRed(), bright.getGreen(), bright.getBlue(), 165));
+        go.setStroke(new BasicStroke(1.35f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        go.draw(new Arc2D.Double(6.0, 11.2, 20.0, 9.6, 200.0, 295.0, Arc2D.OPEN));
+        go.dispose();
+
+        // Crisp stylized geometric "P" glyph
+        g2.setColor(Color.WHITE);
+        g2.setStroke(new BasicStroke(2.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        Path2D.Double pShape = new Path2D.Double();
+        pShape.moveTo(11.8, 22.8);
+        pShape.lineTo(11.8, 9.4);
+        pShape.lineTo(17.2, 9.4);
+        pShape.curveTo(21.4, 9.4, 21.4, 16.2, 17.2, 16.2);
+        pShape.lineTo(11.8, 16.2);
+        g2.draw(pShape);
+
+        // Proton electron dot on orbit
+        g2.setColor(bright);
+        g2.fill(new Ellipse2D.Double(21.2, 8.6, 3.4, 3.4));
+        g2.dispose();
+        return img;
+    }
+
+    static String tooltipText() {
+        return main.APP_NAME + " " + main.APP_VERSION + " \u2014 Press " + GlobalHotkeyHook.activeBindingLabel;
+    }
+
+    static String quickSummonMenuLabel() {
+        return "Quick Summon (" + GlobalHotkeyHook.activeBindingLabel + ")";
+    }
+
+    static synchronized boolean install(Runnable onOpen, Runnable onQuickSummon, Runnable onQuit) {
+        if (trayIcon != null) {
+            refreshTheme();
+            return true;
+        }
+        if (GraphicsEnvironment.isHeadless() || !SystemTray.isSupported()) return false;
+        try {
+            if (!hookAdded) {
+                hookAdded = true;
+                try { Runtime.getRuntime().addShutdownHook(new Thread(ProtonTray::remove, "proton-tray-cleanup")); }
+                catch (Throwable ignored) {}
+            }
+            PopupMenu menu = new PopupMenu();
+            MenuItem openItem = new MenuItem("Open PROTON");
+            openItem.addActionListener(e -> {
+                if (onOpen != null) SwingUtilities.invokeLater(onOpen);
+            });
+            MenuItem qsItem = new MenuItem(quickSummonMenuLabel());
+            qsItem.addActionListener(e -> {
+                if (onQuickSummon != null) SwingUtilities.invokeLater(onQuickSummon);
+            });
+            summonItem = qsItem;
+            MenuItem quitItem = new MenuItem("Quit PROTON");
+            quitItem.addActionListener(e -> {
+                if (onQuit != null) SwingUtilities.invokeLater(onQuit);
+            });
+            menu.add(openItem);
+            menu.add(qsItem);
+            menu.addSeparator();
+            menu.add(quitItem);
+
+            TrayIcon ti = new TrayIcon(createTrayIconImage(Theme.currentPreset), tooltipText(), menu);
+            ti.setImageAutoSize(true);
+            ti.addActionListener(e -> {
+                if (onOpen != null) SwingUtilities.invokeLater(onOpen);
+            });
+            ti.addMouseListener(new MouseAdapter() {
+                @Override public void mouseClicked(MouseEvent e) {
+                    if (e.getButton() == MouseEvent.BUTTON1 && onOpen != null) {
+                        SwingUtilities.invokeLater(onOpen);
+                    }
+                }
+            });
+            SystemTray.getSystemTray().add(ti);
+            trayIcon = ti;
+            return true;
+        } catch (Throwable ignored) {
+            trayIcon = null;
+            summonItem = null;
+            return false;
+        }
+    }
+
+    static synchronized void remove() {
+        TrayIcon ti = trayIcon;
+        trayIcon = null;
+        summonItem = null;
+        if (ti != null) {
+            try { SystemTray.getSystemTray().remove(ti); } catch (Throwable ignored) {}
+        }
+    }
+
+    static boolean isInstalled() {
+        return trayIcon != null;
+    }
+
+    static void refreshTheme() {
+        TrayIcon ti = trayIcon;
+        if (ti == null) return;
+        try {
+            ti.setImage(createTrayIconImage(Theme.currentPreset));
+            refreshTooltip();
+        } catch (Throwable ignored) {}
+    }
+
+    static void refreshTooltip() {
+        TrayIcon ti = trayIcon;
+        if (ti != null) {
+            try { ti.setToolTip(tooltipText()); } catch (Throwable ignored) {}
+        }
+        MenuItem qs = summonItem;
+        if (qs != null) {
+            try { qs.setLabel(quickSummonMenuLabel()); } catch (Throwable ignored) {}
+        }
+    }
+
+    static void setMinimizeToTray(boolean on) {
+        minimizeToTray = on;
+        Prefs.setBool("tray.minimizeOnClose", on);
+    }
+
+    static void setStartWithWindows(boolean on) {
+        startWithWindows = on;
+        Prefs.setBool("tray.startWithWindows", on);
+        if (!Brain.isWin() || "true".equalsIgnoreCase(System.getProperty("proton.disableStartupReg"))) return;
+        Thread t = new Thread(() -> applyStartupRegistry(on), "proton-startup-reg");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    static String buildStartupCommand() {
+        if ("true".equalsIgnoreCase(System.getProperty("proton.packaged"))) {
+            String jpkgExe = System.getProperty("jpackage.app-path", "");
+            if (!jpkgExe.isEmpty() && new File(jpkgExe).isFile()) {
+                return "\"" + jpkgExe + "\" --tray";
+            }
+            String appDir = System.getProperty("proton.appdir", "");
+            String exeName = System.getProperty("proton.exe", "");
+            if (!appDir.isEmpty() && !exeName.isEmpty()) {
+                File exe = new File(new File(appDir).getParentFile(), exeName);
+                if (exe.isFile()) return "\"" + exe.getAbsolutePath() + "\" --tray";
+            }
+        }
+        String javaHome = System.getProperty("java.home", "");
+        File javaw = new File(javaHome, "bin" + File.separator + "javaw.exe");
+        String javaBin = javaw.isFile() ? javaw.getAbsolutePath()
+                : (javaHome + File.separator + "bin" + File.separator + "java.exe");
+        File codeRoot = null;
+        try {
+            codeRoot = new File(main.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        } catch (Throwable ignored) {}
+        if (codeRoot != null && codeRoot.isFile() && codeRoot.getName().toLowerCase(Locale.ROOT).endsWith(".jar")) {
+            return "\"" + javaBin + "\" -jar \"" + codeRoot.getAbsolutePath() + "\" --tray";
+        }
+        if (codeRoot != null && codeRoot.isDirectory() && new File(codeRoot, "main.class").isFile()) {
+            return "\"" + javaBin + "\" -cp \"" + codeRoot.getAbsolutePath() + "\" main --tray";
+        }
+        File src = new File(System.getProperty("user.dir", "."), "main.java");
+        if (src.isFile()) {
+            return "\"" + javaBin + "\" \"" + src.getAbsolutePath() + "\" --tray";
+        }
+        return "\"" + javaBin + "\" main --tray";
+    }
+
+    private static void applyStartupRegistry(boolean enable) {
+        try {
+            ProcessBuilder pb = enable
+                    ? new ProcessBuilder("reg.exe", "add", RUN_REG_KEY, "/v", RUN_REG_VAL,
+                            "/t", "REG_SZ", "/d", buildStartupCommand(), "/f")
+                    : new ProcessBuilder("reg.exe", "delete", RUN_REG_KEY, "/v", RUN_REG_VAL, "/f");
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            p.waitFor(4, TimeUnit.SECONDS);
+        } catch (Throwable ignored) {}
     }
 }
 
@@ -885,6 +1251,7 @@ final class Theme {
 
     private static void refreshOpenWindows() {
         try {
+            ProtonTray.refreshTheme();
             for (Window w : Window.getWindows()) {
                 if (w == null) continue;
                 if (w instanceof ProtonFrame) ((ProtonFrame) w).refreshThemeColors();
@@ -1045,6 +1412,30 @@ final class UiKit {
             else SwingUtilities.invokeAndWait(r);
         } catch (Throwable ignored) {}
         return picked;
+    }
+
+    static List<File> openFileOrFolderPicker(Component parent) {
+        List<File> out = new ArrayList<>();
+        try {
+            Runnable pick = () -> {
+                JFileChooser fc = new JFileChooser(new File(System.getProperty("user.home", ".")));
+                fc.setDialogTitle("Attach Files or Project Folder");
+                fc.setFileSelectionMode(JFileChooser.FILES_AND_DIRECTORIES);
+                fc.setMultiSelectionEnabled(true);
+                fc.setAcceptAllFileFilterUsed(true);
+                if (fc.showOpenDialog(parent) == JFileChooser.APPROVE_OPTION) {
+                    File[] sel = fc.getSelectedFiles();
+                    if (sel != null && sel.length > 0) {
+                        for (File f : sel) if (f != null && f.exists()) out.add(f);
+                    } else if (fc.getSelectedFile() != null && fc.getSelectedFile().exists()) {
+                        out.add(fc.getSelectedFile());
+                    }
+                }
+            };
+            if (SwingUtilities.isEventDispatchThread()) pick.run();
+            else SwingUtilities.invokeAndWait(pick);
+        } catch (Throwable ignored) {}
+        return out;
     }
 }
 
@@ -2065,8 +2456,8 @@ class ProtonFrame extends JFrame {
     private java.awt.event.AWTEventListener outsideClickListener;
     private WakeListener wake;
     private WHotkey wHotkey;
-    private TrayIcon trayIcon;
     private volatile boolean inTray = false;
+    private volatile boolean trayNoticeShown = false;
     private volatile boolean snipping = false;
     private javax.swing.Timer dropHideTimer;
 
@@ -2131,6 +2522,7 @@ class ProtonFrame extends JFrame {
         wireCompanionHooks();
         dock.setIdleChipActions(
                 this::openIdeWindow,
+                this::openAttachDialog,
                 this::startRegionSnip,
                 this::toggleClipboardQuickActions,
                 this::showSkillsCard,
@@ -2141,7 +2533,7 @@ class ProtonFrame extends JFrame {
         brain.terminalHost = new Brain.TerminalHost() {
             @Override public void ensureVisible() {
                 Runnable r = () -> {
-                    restoreFromCompanion();
+                    showFromTray();
                     showAgentTerminal();
                 };
                 if (SwingUtilities.isEventDispatchThread()) r.run();
@@ -2176,9 +2568,14 @@ class ProtonFrame extends JFrame {
             GlobalHotkeyHook.start(
                     ctx -> SwingUtilities.invokeLater(() -> toggleQuickSummon(ctx)),
                     () -> SwingUtilities.invokeLater(() -> {
+                        ProtonTray.refreshTooltip();
                         if (settingsPanel != null) settingsPanel.refreshQuickSummonState();
                     }));
             TriggerMonitor.start(this::handleProactiveTriggerAction);
+            SingleInstanceLock.setShowHandler(() -> SwingUtilities.invokeLater(this::showFromTray));
+            if ((ProtonTray.minimizeToTray || Prefs.getBool("wake", false)) && SystemTray.isSupported()) {
+                ensureTray();
+            }
         }
 
         addWindowListener(new WindowAdapter() {
@@ -2307,6 +2704,7 @@ class ProtonFrame extends JFrame {
             if (orb != null) orb.invalidatePaints();
             if (siri != null) siri.repaint();
             if (actionPill != null) actionPill.repaint();
+            ProtonTray.refreshTheme();
             repaint();
         } catch (Throwable ignored) {}
     }
@@ -2440,6 +2838,10 @@ class ProtonFrame extends JFrame {
     }
 
     void showLiquidGlassSheet(String userPrompt, String replyText) {
+        showLiquidGlassSheet(userPrompt, replyText, null);
+    }
+
+    void showLiquidGlassSheet(String userPrompt, String replyText, Brain.GeneratedFileInfo genFile) {
         if (liquidGlass == null || replyText == null || replyText.trim().isEmpty()) return;
         dismissSkillsCard();
         dismissDiagnostics();
@@ -2450,6 +2852,7 @@ class ProtonFrame extends JFrame {
         liquidGlass.openWith(
                 userPrompt,
                 replyText,
+                genFile,
                 () -> dismissLiquidGlass(false),
                 txt -> new Thread(() -> brain.openClipboardResultInIde(txt), "proton-glass-ide").start());
         positionLiquidGlassSheet();
@@ -2583,7 +2986,7 @@ class ProtonFrame extends JFrame {
             new Thread(() -> {
                 FileOrganizer.OrganizeResult res = FileOrganizer.organize("Downloads");
                 SwingUtilities.invokeLater(() -> {
-                    restoreFromCompanion();
+                    showFromTray();
                     showDiagnosticsCard(DiagnosticsData.organize(res));
                     showCaption(res.summaryText, 5.0f, true);
                 });
@@ -2592,7 +2995,7 @@ class ProtonFrame extends JFrame {
             final boolean byCpu = "inspect_cpu".equals(actionId);
             final SystemKit.HealthSnapshot fast = SystemKit.getFastHealth(false, byCpu);
             SwingUtilities.invokeLater(() -> {
-                restoreFromCompanion();
+                showFromTray();
                 showDiagnosticsCard(DiagnosticsData.health(fast, byCpu, ""));
             });
             new Thread(() -> {
@@ -2869,7 +3272,7 @@ class ProtonFrame extends JFrame {
 
     private ActionPillOverlay ensureActionPill() {
         if (actionPill == null) {
-            actionPill = new ActionPillOverlay(s, this::abortCompanion, this::restoreFromCompanion, this::resumeCompanion);
+            actionPill = new ActionPillOverlay(s, this::abortCompanion, this::showFromTray, this::resumeCompanion);
         }
         return actionPill;
     }
@@ -2980,7 +3383,8 @@ class ProtonFrame extends JFrame {
                     () -> {
                         closeSettings();
                         new SetupWindow(true).setVisible(true);
-                    });
+                    },
+                    this::shutdown);
             getLayeredPane().add(settingsPanel, JLayeredPane.POPUP_LAYER);
         }
         settingsPanel.setWake(Prefs.getBool("wake", false));
@@ -2988,6 +3392,7 @@ class ProtonFrame extends JFrame {
         settingsPanel.refreshLocalAiState();
         settingsPanel.refreshMissionState();
         settingsPanel.refreshVisionState();
+        settingsPanel.refreshTrayState();
         IconButton gear = rail.btns[3];
         Point p = SwingUtilities.convertPoint(gear, gear.getWidth() + 14, 0, getLayeredPane());
         Dimension d = settingsPanel.getPreferredSize();
@@ -3034,7 +3439,7 @@ class ProtonFrame extends JFrame {
             s.transcript = "\u201C wake word on -- say Hey Proton \u201D";
         } else {
             stopWake();
-            removeTray();
+            if (!ProtonTray.minimizeToTray) removeTray();
             s.transcript = "\u201C wake word off \u201D";
         }
         s.transcriptTtl = 3.5f;
@@ -3118,52 +3523,45 @@ class ProtonFrame extends JFrame {
         lastNanos = System.nanoTime();
     }
 
-    private void ensureTray() {
-        if (trayIcon != null || !SystemTray.isSupported()) return;
-        try {
-            Image img = new java.awt.image.BaseMultiResolutionImage(
-                    BrandLogo.getScaled(16), BrandLogo.getScaled(24),
-                    BrandLogo.getScaled(32), BrandLogo.getScaled(48),
-                    BrandLogo.getScaled(64));
-
-            PopupMenu menu = new PopupMenu();
-            MenuItem open = new MenuItem("Open PROTON");
-            open.addActionListener(e -> SwingUtilities.invokeLater(this::showFromTray));
-            MenuItem off = new MenuItem("Turn off wake word");
-            off.addActionListener(e -> SwingUtilities.invokeLater(() -> {
-                setWakeEnabled(false);
-                if (settingsPanel != null) settingsPanel.setWake(false);
-                showFromTray();
-            }));
-            MenuItem quit = new MenuItem("Quit");
-            quit.addActionListener(e -> SwingUtilities.invokeLater(this::shutdown));
-            menu.add(open); menu.add(off); menu.addSeparator(); menu.add(quit);
-
-            TrayIcon ti = new TrayIcon(img, "PROTON AI -- say \"Hey Proton\"", menu);
-            ti.setImageAutoSize(true);
-            ti.addActionListener(e -> SwingUtilities.invokeLater(this::showFromTray));
-            SystemTray.getSystemTray().add(ti);
-            trayIcon = ti;
-        } catch (Throwable ignored) { trayIcon = null; }
+    void ensureTray() {
+        ProtonTray.install(
+                this::showFromTray,
+                () -> toggleQuickSummon(GlobalHotkeyHook.getActiveWindowContext()),
+                this::shutdown);
     }
 
     private void removeTray() {
-        TrayIcon ti = trayIcon;
-        trayIcon = null;
-        if (ti != null) {
-            try { SystemTray.getSystemTray().remove(ti); } catch (Throwable ignored) {}
+        ProtonTray.remove();
+    }
+
+    boolean isInTray() { return inTray; }
+
+    void bootIntoTray() {
+        ensureTray();
+        if (!ProtonTray.isInstalled()) {
+            setVisible(true);
+            return;
+        }
+        inTray = true;
+        if (ticker != null && ticker.isRunning()) ticker.stop();
+        if (orb != null) orb.pauseLoop();
+        setVisible(false);
+    }
+
+    /** Close button / Escape: hide to System Tray when resident mode or wake word is active; else quit cleanly. */
+    void closeRequest() {
+        if ((ProtonTray.minimizeToTray || Prefs.getBool("wake", false)) && SystemTray.isSupported()) {
+            hideToTray(false);
+        } else {
+            shutdown();
         }
     }
 
-    /** Close button / Escape: with the wake word on, hide to the tray instead of quitting. */
-    void closeRequest() {
-        if (Prefs.getBool("wake", false) && SystemTray.isSupported()) hideToTray();
-        else shutdown();
-    }
+    private void hideToTray() { hideToTray(false); }
 
-    private void hideToTray() {
+    private void hideToTray(boolean silentBoot) {
         ensureTray();
-        if (trayIcon == null) { shutdown(); return; }
+        if (!ProtonTray.isInstalled()) { shutdown(); return; }
         closeSettings();
         // A live Siri wake conversation owns the mic/speech; just hide the frame.
         if (!siriActive) {
@@ -3175,15 +3573,30 @@ class ProtonFrame extends JFrame {
             setThinking(false);
         }
         inTray = true;
+        if (ticker != null && ticker.isRunning()) ticker.stop();
+        if (orb != null) orb.pauseLoop();
         setVisible(false);
+        if (!silentBoot && !trayNoticeShown) {
+            trayNoticeShown = true;
+            try {
+                ProactiveToast.show(
+                        "Running in Background",
+                        "PROTON is running in the background \u00B7 Press " + GlobalHotkeyHook.activeBindingLabel + " anytime",
+                        "Open",
+                        0,
+                        () -> SwingUtilities.invokeLater(this::showFromTray));
+            } catch (Throwable ignored) {}
+        }
     }
 
-    private void showFromTray() {
+    void showFromTray() {
+        boolean wasHidden = inTray || !isVisible() || ((getExtendedState() & Frame.ICONIFIED) != 0);
         inTray = false;
         lastNanos = System.nanoTime();
         try {
-            setVisible(true);
-            setExtendedState(Frame.NORMAL);
+            if (!isVisible()) setVisible(true);
+            setExtendedState(maximized ? Frame.MAXIMIZED_BOTH : Frame.NORMAL);
+            updateWindowShape();
             if (!s.companionMode) {
                 setAlwaysOnTop(true);
                 toFront();
@@ -3193,7 +3606,9 @@ class ProtonFrame extends JFrame {
                 toFront();
             }
         } catch (Throwable ignored) {}
-        repaint();
+        if (ticker != null && !ticker.isRunning()) ticker.start();
+        if (orb != null) orb.resumeLoop();
+        if (wasHidden) repaint();
     }
 
     void shutdown() {
@@ -3205,7 +3620,9 @@ class ProtonFrame extends JFrame {
         removeTray();
         if (liquidGlass != null) liquidGlass.stopTimers();
         if (ticker != null) ticker.stop();
+        if (orb != null) orb.pauseLoop();
         if (micThread != null) micThread.stopCapture();
+        try { NetKit.abortAll(); } catch (Throwable ignored) {}
         brain.stopSpeaking();
         try { brain.warmWinTts.shutdown(); } catch (Throwable ignored) {}
         try { brain.disposeIde(); } catch (Throwable ignored) {}
@@ -3215,6 +3632,7 @@ class ProtonFrame extends JFrame {
         GlobalHotkeyHook.stop();
         UiaBridge.stop();
         TriggerMonitor.stop();
+        SingleInstanceLock.release();
         try { ProactiveToast.disposeToast(); } catch (Throwable ignored) {}
         try { ClipboardResultCard.dismiss(); } catch (Throwable ignored) {}
         dispose();
@@ -3357,21 +3775,17 @@ class ProtonFrame extends JFrame {
             composer.input.requestFocusInWindow();
             return true;
         }
-        s.transcript = "\u201C unsupported file format (attach images or code/text files) \u201D";
+        s.transcript = "\u201C unsupported file format (attach docs, folders, images, or code) \u201D";
         s.transcriptTtl = 3.5f;
         return false;
     }
 
     void openAttachDialog() {
         dismissPopovers();
-        Thread th = new Thread(() -> {
-            List<File> chosen = UiKit.openNativeFilePicker(ProtonFrame.this, true);
-            if (chosen != null && !chosen.isEmpty()) {
-                SwingUtilities.invokeLater(() -> attachFiles(chosen));
-            }
-        }, "proton-attach-picker");
-        th.setDaemon(true);
-        th.start();
+        List<File> chosen = UiKit.openFileOrFolderPicker(ProtonFrame.this);
+        if (chosen != null && !chosen.isEmpty()) {
+            attachFiles(chosen);
+        }
     }
 
     void openAttachmentInIde(Attachment att) {
@@ -3750,11 +4164,12 @@ class ProtonFrame extends JFrame {
                 if (gen != queryGen) return;
                 // SPEAKING phase: orb/status reflect s.speaking via tick().
                 // (If Proton already acknowledged out loud while working, only the follow-up is spoken here.)
-                final boolean openGlass = !brain.lastReplyWasActionOrLocal
+                final boolean openGlass = (!brain.lastReplyWasActionOrLocal || brain.lastGeneratedFile != null)
                         && !isTerminalVisible()
                         && !isDiagnosticsVisible()
                         && !ClipboardResultCard.isShowingAny()
-                        && LiquidGlassSheet.shouldOpenForReply(r);
+                        && (brain.lastGeneratedFile != null || LiquidGlassSheet.shouldOpenForReply(r));
+                final Brain.GeneratedFileInfo genFileSnap = brain.lastGeneratedFile;
                 String toSay = brain.remainingSpeech(r);
                 if (openGlass && toSay != null && !toSay.trim().isEmpty()) {
                     toSay = Brain.spokenSummaryForSheet(toSay);
@@ -3764,7 +4179,7 @@ class ProtonFrame extends JFrame {
                         if (gen != queryGen) return;
                         if (openGlass) {
                             showCaption("", 0f, false);
-                            showLiquidGlassSheet(u, r);
+                            showLiquidGlassSheet(u, r, genFileSnap);
                         } else {
                             showCaption(r, 7.0f, true);
                         }
@@ -3780,7 +4195,7 @@ class ProtonFrame extends JFrame {
                                 if (!speechDone.get()) s.speaking = true;
                                 if (openGlass) {
                                     showCaption("", 0f, false);
-                                    showLiquidGlassSheet(u, r);
+                                    showLiquidGlassSheet(u, r, genFileSnap);
                                 } else {
                                     showCaption(r, 7.0f, true);
                                 }
@@ -6009,23 +6424,27 @@ final class WarmWinTts {
 @SuppressWarnings("serial")
 class SettingsPanel extends JComponent {
     private static final int PANEL_W = 396;
-    private static final int CONTENT_H = 1036;
+    private static final int CONTENT_H = 1156;
 
     private final Runnable onClose;
     private final java.util.function.Consumer<Boolean> onWake;
     private final java.util.function.Consumer<Integer> onNoise;
     private final Runnable onChangeKeys;
+    private final Runnable onQuit;
     private boolean wakeOn;
     private int noiseLevel;
     private float wakeAnim;
     private float autoAnim;
     private float summonAnim;
     private float targetRingAnim;
+    private float trayAnim;
+    private float startupAnim;
     private javax.swing.Timer toggleTimer;
     private int scrollY = 0;
 
     private boolean hoverClose = false, hoverChange = false, hoverRefreshLocal = false, hoverUpdate = false;
     private boolean hoverWake = false, hoverAuto = false, hoverSummon = false, hoverTargetRing = false;
+    private boolean hoverTray = false, hoverStartup = false, hoverQuit = false;
     private int hoverSeg = -1;
 
     private final Rectangle toggleR = new Rectangle();
@@ -6041,6 +6460,11 @@ class SettingsPanel extends JComponent {
     private final Rectangle updateCardR = new Rectangle();
     private final Rectangle autoR = new Rectangle();
     private final Rectangle autoRowR = new Rectangle();
+    private final Rectangle trayR = new Rectangle();
+    private final Rectangle trayRowR = new Rectangle();
+    private final Rectangle startupR = new Rectangle();
+    private final Rectangle startupRowR = new Rectangle();
+    private final Rectangle quitR = new Rectangle();
     private final Rectangle[] segR = {new Rectangle(), new Rectangle(), new Rectangle()};
     final JComboBox<Theme.AccentPreset> themeCombo;
     final JComboBox<String> summonHotkeyCombo;
@@ -6059,17 +6483,20 @@ class SettingsPanel extends JComponent {
 
     SettingsPanel(boolean wakeOn, java.util.function.Consumer<Boolean> onWake, Runnable onClose,
                   int noiseLevel, java.util.function.Consumer<Integer> onNoise,
-                  Runnable onChangeKeys) {
+                  Runnable onChangeKeys, Runnable onQuit) {
         this.wakeOn = wakeOn;
         this.onWake = onWake;
         this.onClose = onClose;
         this.noiseLevel = noiseLevel;
         this.onNoise = onNoise;
         this.onChangeKeys = onChangeKeys;
+        this.onQuit = onQuit;
         this.wakeAnim = wakeOn ? 1f : 0f;
         this.autoAnim = UpdateKit.auto ? 1f : 0f;
         this.summonAnim = GlobalHotkeyHook.enabled ? 1f : 0f;
         this.targetRingAnim = TargetRingOverlay.enabled ? 1f : 0f;
+        this.trayAnim = ProtonTray.minimizeToTray ? 1f : 0f;
+        this.startupAnim = ProtonTray.startWithWindows ? 1f : 0f;
         setOpaque(false);
         setLayout(null);
         setPreferredSize(new Dimension(PANEL_W, CONTENT_H));
@@ -6173,20 +6600,28 @@ class SettingsPanel extends JComponent {
             float at = UpdateKit.auto ? 1f : 0f;
             float st = GlobalHotkeyHook.enabled ? 1f : 0f;
             float tr = TargetRingOverlay.enabled ? 1f : 0f;
+            float ty = ProtonTray.minimizeToTray ? 1f : 0f;
+            float ws = ProtonTray.startWithWindows ? 1f : 0f;
             wakeAnim += (wt - wakeAnim) * 0.28f;
             autoAnim += (at - autoAnim) * 0.28f;
             summonAnim += (st - summonAnim) * 0.28f;
             targetRingAnim += (tr - targetRingAnim) * 0.28f;
+            trayAnim += (ty - trayAnim) * 0.28f;
+            startupAnim += (ws - startupAnim) * 0.28f;
             boolean doneW = Math.abs(wt - wakeAnim) < 0.01f;
             boolean doneA = Math.abs(at - autoAnim) < 0.01f;
             boolean doneS = Math.abs(st - summonAnim) < 0.01f;
             boolean doneT = Math.abs(tr - targetRingAnim) < 0.01f;
+            boolean doneTy = Math.abs(ty - trayAnim) < 0.01f;
+            boolean doneWs = Math.abs(ws - startupAnim) < 0.01f;
             if (doneW) wakeAnim = wt;
             if (doneA) autoAnim = at;
             if (doneS) summonAnim = st;
             if (doneT) targetRingAnim = tr;
+            if (doneTy) trayAnim = ty;
+            if (doneWs) startupAnim = ws;
             repaint();
-            if (doneW && doneA && doneS && doneT) toggleTimer.stop();
+            if (doneW && doneA && doneS && doneT && doneTy && doneWs) toggleTimer.stop();
         });
         toggleTimer.setCoalesce(true);
 
@@ -6195,6 +6630,10 @@ class SettingsPanel extends JComponent {
                 Point p = e.getPoint();
                 if (closeR.contains(p)) { SettingsPanel.this.onClose.run(); return; }
                 if (p.y < 58) return;
+                if (quitR.contains(p)) {
+                    if (SettingsPanel.this.onQuit != null) SettingsPanel.this.onQuit.run();
+                    return;
+                }
                 if (keysR.contains(p)) { SettingsPanel.this.onChangeKeys.run(); return; }
                 if (localRefreshR.contains(p)) { LocalAiKit.detectAsync(null); repaint(); return; }
                 if (updateR.contains(p)) { UpdateKit.pressUpdate(); repaint(); return; }
@@ -6216,6 +6655,25 @@ class SettingsPanel extends JComponent {
                     repaint();
                     return;
                 }
+                if (trayR.contains(p) || trayRowR.contains(p)) {
+                    boolean next = !ProtonTray.minimizeToTray;
+                    ProtonTray.setMinimizeToTray(next);
+                    if (next) {
+                        Window w = SwingUtilities.getWindowAncestor(SettingsPanel.this);
+                        if (w instanceof ProtonFrame) ((ProtonFrame) w).ensureTray();
+                    } else if (!Prefs.getBool("wake", false)) {
+                        ProtonTray.remove();
+                    }
+                    toggleTimer.start();
+                    repaint();
+                    return;
+                }
+                if (startupR.contains(p) || startupRowR.contains(p)) {
+                    ProtonTray.setStartWithWindows(!ProtonTray.startWithWindows);
+                    toggleTimer.start();
+                    repaint();
+                    return;
+                }
                 for (int i = 0; i < segR.length; i++) {
                     if (segR[i].contains(p)) {
                         SettingsPanel.this.noiseLevel = i;
@@ -6232,8 +6690,10 @@ class SettingsPanel extends JComponent {
                 }
             }
             public void mouseExited(MouseEvent e) {
-                if (hoverClose || hoverChange || hoverRefreshLocal || hoverUpdate || hoverWake || hoverAuto || hoverSummon || hoverTargetRing || hoverSeg != -1) {
-                    hoverClose = hoverChange = hoverRefreshLocal = hoverUpdate = hoverWake = hoverAuto = hoverSummon = hoverTargetRing = false;
+                if (hoverClose || hoverChange || hoverRefreshLocal || hoverUpdate || hoverWake
+                        || hoverAuto || hoverSummon || hoverTargetRing || hoverTray || hoverStartup || hoverQuit || hoverSeg != -1) {
+                    hoverClose = hoverChange = hoverRefreshLocal = hoverUpdate = hoverWake = hoverAuto
+                            = hoverSummon = hoverTargetRing = hoverTray = hoverStartup = hoverQuit = false;
                     hoverSeg = -1;
                     repaint();
                 }
@@ -6251,6 +6711,9 @@ class SettingsPanel extends JComponent {
                 boolean hsm = p.y >= 58 && (summonToggleR.contains(p) || summonRowR.contains(p));
                 boolean htr = p.y >= 58 && (targetRingR.contains(p) || targetRingRowR.contains(p));
                 boolean ha = p.y >= 58 && (autoR.contains(p) || autoRowR.contains(p));
+                boolean hty = p.y >= 58 && (trayR.contains(p) || trayRowR.contains(p));
+                boolean hst = p.y >= 58 && (startupR.contains(p) || startupRowR.contains(p));
+                boolean hqt = p.y >= 58 && quitR.contains(p);
                 int hs = -1;
                 if (p.y >= 58) {
                     for (int i = 0; i < segR.length; i++) {
@@ -6258,9 +6721,11 @@ class SettingsPanel extends JComponent {
                     }
                 }
                 if (hc != hoverClose || hch != hoverChange || hrl != hoverRefreshLocal || hu != hoverUpdate
-                        || hw != hoverWake || hsm != hoverSummon || htr != hoverTargetRing || ha != hoverAuto || hs != hoverSeg) {
+                        || hw != hoverWake || hsm != hoverSummon || htr != hoverTargetRing || ha != hoverAuto
+                        || hty != hoverTray || hst != hoverStartup || hqt != hoverQuit || hs != hoverSeg) {
                     hoverClose = hc; hoverChange = hch; hoverRefreshLocal = hrl; hoverUpdate = hu;
-                    hoverWake = hw; hoverSummon = hsm; hoverTargetRing = htr; hoverAuto = ha; hoverSeg = hs;
+                    hoverWake = hw; hoverSummon = hsm; hoverTargetRing = htr; hoverAuto = ha;
+                    hoverTray = hty; hoverStartup = hst; hoverQuit = hqt; hoverSeg = hs;
                     repaint();
                 }
                 String tip = null;
@@ -6545,6 +7010,12 @@ class SettingsPanel extends JComponent {
         } finally {
             syncingSummon = false;
         }
+        repaint();
+    }
+
+    void refreshTrayState() {
+        trayAnim = ProtonTray.minimizeToTray ? 1f : 0f;
+        startupAnim = ProtonTray.startWithWindows ? 1f : 0f;
         repaint();
     }
 
@@ -6957,7 +7428,7 @@ class SettingsPanel extends JComponent {
         drawPillToggle(g2, trX, trY, targetRingAnim, hoverTargetRing);
 
         // ---- Card 4: SYSTEM & UPDATES ----
-        int c4y = cVisY + cVisH + 8, c4h = 192;
+        int c4y = cVisY + cVisH + 8, c4h = 298;
         updateCardR.setBounds(cardX, c4y, cardW, 98);
         drawSubCard(g2, cardX, c4y, cardW, c4h);
         g2.setFont(Fnt.get(Font.BOLD, 10f));
@@ -7043,11 +7514,56 @@ class SettingsPanel extends JComponent {
         g2.setColor(Theme.TEXT);
         g2.drawString("Max mission steps", cardX + 16, c4y + 173);
 
+        g2.setColor(Theme.BORDER);
+        g2.drawLine(cardX + 16, c4y + 191, cardX + cardW - 16, c4y + 191);
+
+        trayRowR.setBounds(cardX + 8, c4y + 194, cardW - 16, 48);
+        g2.setFont(Fnt.get(Font.BOLD, 12f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Run in System Tray on Close", cardX + 16, c4y + 214);
+        g2.setFont(Fnt.get(Font.PLAIN, 10f));
+        g2.setColor(Theme.TEXT2);
+        g2.drawString("Keep Alt+Space active in the background when closed", cardX + 16, c4y + 231);
+        int trTx = cardX + cardW - 16 - 44, trTy = c4y + 206;
+        trayR.setBounds(trTx, trTy, 44, 24);
+        drawPillToggle(g2, trTx, trTy, trayAnim, hoverTray);
+
+        g2.setColor(Theme.BORDER);
+        g2.drawLine(cardX + 16, c4y + 244, cardX + cardW - 16, c4y + 244);
+
+        startupRowR.setBounds(cardX + 8, c4y + 247, cardW - 16, 48);
+        g2.setFont(Fnt.get(Font.BOLD, 12f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Start with Windows", cardX + 16, c4y + 267);
+        g2.setFont(Fnt.get(Font.PLAIN, 10f));
+        g2.setColor(Theme.TEXT2);
+        g2.drawString("Launch silently in the tray on login", cardX + 16, c4y + 284);
+        int stTx = cardX + cardW - 16 - 44, stTy = c4y + 259;
+        startupR.setBounds(stTx, stTy, 44, 24);
+        drawPillToggle(g2, stTx, stTy, startupAnim, hoverStartup);
+
+        // Footer row + Quit PROTON micro-button
+        int fRowY = c4y + c4h + 12;
+        int qw = 88, qh = 24, qx = cardX + cardW - qw, qy = fRowY;
+        quitR.setBounds(qx, qy, qw, qh);
+        RoundRectangle2D quitPill = new RoundRectangle2D.Float(qx + 0.5f, qy + 0.5f, qw - 1f, qh - 1f, qh, qh);
+        g2.setColor(hoverQuit ? new Color(0x3F, 0x16, 0x1E) : Theme.ELEVATED);
+        g2.fill(quitPill);
+        g2.setColor(hoverQuit ? new Color(0xEF, 0x44, 0x44, 180) : Theme.BORDER);
+        g2.setStroke(new BasicStroke(1f));
+        g2.draw(quitPill);
+        g2.setFont(Fnt.get(Font.BOLD, 10.5f));
+        g2.setColor(hoverQuit ? new Color(0xFCA5A5) : Theme.TEXT2);
+        FontMetrics qfm = g2.getFontMetrics();
+        String qLbl = "Quit PROTON";
+        g2.drawString(qLbl, qx + (qw - qfm.stringWidth(qLbl)) / 2,
+                qy + (qh + qfm.getAscent() - qfm.getDescent()) / 2);
+
         String footer = main.APP_NAME + " " + main.APP_VERSION + " \u00B7 " + main.APP_COPYRIGHT_SHORT;
         g2.setFont(Fnt.get(Font.PLAIN, 11f));
         g2.setColor(Theme.TEXT3);
         FontMetrics bfm = g2.getFontMetrics();
-        g2.drawString(footer, (w - bfm.stringWidth(footer)) / 2, c4y + c4h + 18);
+        g2.drawString(footer, cardX + 4, qy + (qh + bfm.getAscent() - bfm.getDescent()) / 2);
 
         g2.setClip(prevClip);
 
@@ -9190,6 +9706,15 @@ class LiquidGlassSheet extends JPanel {
     private Runnable onDismiss;
     private java.util.function.Consumer<String> onOpenIde;
 
+    private Brain.GeneratedFileInfo currentGenFile;
+    private final JPanel deliverableCard;
+    private final JLabel badgeLbl = new JLabel("DOCX");
+    private final JLabel fileNameLbl = new JLabel("");
+    private final JLabel fileMetaLbl = new JLabel("");
+    private final ProtonIDE.IdePill openFileBtn = new ProtonIDE.IdePill("Open File", ProtonIDE.IdePill.CYAN);
+    private final ProtonIDE.IdePill showFolderBtn = new ProtonIDE.IdePill("Show in Folder", ProtonIDE.IdePill.GLASS);
+    private Color badgeColor = new Color(0x3B82F6);
+
     private float animProgress = 0f;
     private boolean dismissing = false;
     private long animLastNanos = 0L;
@@ -9310,8 +9835,70 @@ class LiquidGlassSheet extends JPanel {
         bodyScroll.getVerticalScrollBar().setUI(new ProtonIDE.DarkScrollBarUI(new Color(0x111524)));
         bodyScroll.getVerticalScrollBar().setUnitIncrement(16);
 
+        badgeLbl.setFont(Fnt.get(Font.BOLD, 10f));
+        badgeLbl.setForeground(Color.WHITE);
+        badgeLbl.setHorizontalAlignment(SwingConstants.CENTER);
+        badgeLbl.setBorder(new EmptyBorder(3, 8, 3, 8));
+        JPanel badgeBox = new JPanel(new BorderLayout()) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                g2.setColor(badgeColor);
+                g2.fill(new RoundRectangle2D.Float(0, 0, getWidth(), getHeight(), 8f, 8f));
+                g2.dispose();
+            }
+        };
+        badgeBox.setOpaque(false);
+        badgeBox.add(badgeLbl, BorderLayout.CENTER);
+
+        fileNameLbl.setFont(Fnt.get(Font.BOLD, 13f));
+        fileNameLbl.setForeground(new Color(0xF8FAFC));
+        fileMetaLbl.setFont(Fnt.get(Font.PLAIN, 11f));
+        fileMetaLbl.setForeground(new Color(0x94A3B8));
+        JPanel fileTextStack = new JPanel();
+        fileTextStack.setOpaque(false);
+        fileTextStack.setLayout(new BoxLayout(fileTextStack, BoxLayout.Y_AXIS));
+        fileTextStack.add(fileNameLbl);
+        fileTextStack.add(Box.createVerticalStrut(2));
+        fileTextStack.add(fileMetaLbl);
+
+        JPanel delivLeft = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 2));
+        delivLeft.setOpaque(false);
+        delivLeft.add(badgeBox);
+        delivLeft.add(fileTextStack);
+
+        openFileBtn.addActionListener(e -> openGeneratedFile());
+        showFolderBtn.addActionListener(e -> showGeneratedInFolder());
+        JPanel delivBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 4));
+        delivBtns.setOpaque(false);
+        delivBtns.add(openFileBtn);
+        delivBtns.add(showFolderBtn);
+
+        deliverableCard = new JPanel(new BorderLayout(8, 0)) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 14f, 14f);
+                g2.setColor(new Color(18, 24, 42, 210));
+                g2.fill(rr);
+                g2.setColor(Theme.alpha(badgeColor, 0.45));
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(rr);
+                g2.dispose();
+            }
+        };
+        deliverableCard.setOpaque(false);
+        deliverableCard.setBorder(new EmptyBorder(8, 12, 8, 12));
+        deliverableCard.add(delivLeft, BorderLayout.CENTER);
+        deliverableCard.add(delivBtns, BorderLayout.EAST);
+        deliverableCard.setVisible(false);
+
+        JPanel centerWrap = new JPanel(new BorderLayout(0, 8));
+        centerWrap.setOpaque(false);
+        centerWrap.add(deliverableCard, BorderLayout.NORTH);
+        centerWrap.add(bodyScroll, BorderLayout.CENTER);
+
         add(header, BorderLayout.NORTH);
-        add(bodyScroll, BorderLayout.CENTER);
+        add(centerWrap, BorderLayout.CENTER);
 
         blurTimer = new javax.swing.Timer(36, e -> {
             if (!isVisible()) { stopTimers(); return; }
@@ -9356,10 +9943,34 @@ class LiquidGlassSheet extends JPanel {
 
     void openWith(String prompt, String answer, Runnable onDismiss,
                   java.util.function.Consumer<String> onOpenIde) {
+        openWith(prompt, answer, null, onDismiss, onOpenIde);
+    }
+
+    void openWith(String prompt, String answer, Brain.GeneratedFileInfo genFile, Runnable onDismiss,
+                  java.util.function.Consumer<String> onOpenIde) {
         this.currentPrompt = prompt == null ? "" : prompt.trim();
         this.currentAnswer = answer == null ? "" : answer.trim();
+        this.currentGenFile = genFile;
         this.onDismiss = onDismiss;
         this.onOpenIde = onOpenIde;
+
+        if (genFile != null && genFile.file != null) {
+            String fmt = genFile.formatBadge == null ? "FILE" : genFile.formatBadge.toUpperCase(Locale.ROOT);
+            badgeLbl.setText(fmt);
+            if ("DOCX".equals(fmt)) badgeColor = new Color(0x3B82F6);
+            else if ("XLSX".equals(fmt)) badgeColor = new Color(0x10B981);
+            else if ("PPTX".equals(fmt)) badgeColor = new Color(0xF97316);
+            else if ("PDF".equals(fmt)) badgeColor = new Color(0xEF4444);
+            else badgeColor = Theme.ACCENT;
+            fileNameLbl.setText(genFile.file.getName());
+            long bytes = genFile.file.isFile() ? genFile.file.length() : 0L;
+            String parentName = genFile.file.getParentFile() != null ? genFile.file.getParentFile().getName() : "";
+            fileMetaLbl.setText(Attachment.formatBytes(bytes)
+                    + (parentName.isEmpty() ? "" : (" \u00B7 Saved to " + parentName)));
+            deliverableCard.setVisible(true);
+        } else {
+            deliverableCard.setVisible(false);
+        }
 
         String pShort = currentPrompt.replaceAll("\\s+", " ");
         if (pShort.length() > 42) pShort = pShort.substring(0, 39) + "\u2026";
@@ -9397,6 +10008,38 @@ class LiquidGlassSheet extends JPanel {
         dismissing = true;
         animLastNanos = System.nanoTime();
         if (!animTimer.isRunning()) animTimer.start();
+    }
+
+    private void openGeneratedFile() {
+        Brain.GeneratedFileInfo gf = currentGenFile;
+        if (gf == null || gf.file == null || !gf.file.exists()) return;
+        try {
+            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.OPEN)) {
+                Desktop.getDesktop().open(gf.file);
+                return;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (Brain.isWin()) new ProcessBuilder("explorer.exe", gf.file.getAbsolutePath()).start();
+            else if (Brain.isMac()) new ProcessBuilder("open", gf.file.getAbsolutePath()).start();
+            else new ProcessBuilder("xdg-open", gf.file.getAbsolutePath()).start();
+        } catch (Throwable ignored) {}
+    }
+
+    private void showGeneratedInFolder() {
+        Brain.GeneratedFileInfo gf = currentGenFile;
+        if (gf == null || gf.file == null) return;
+        try {
+            if (Brain.isWin() && gf.file.exists()) {
+                new ProcessBuilder("explorer.exe", "/select," + gf.file.getAbsolutePath()).start();
+                return;
+            }
+            File dir = gf.file.getParentFile();
+            if (dir != null && dir.isDirectory() && Desktop.isDesktopSupported()
+                    && Desktop.getDesktop().isSupported(Desktop.Action.OPEN)) {
+                Desktop.getDesktop().open(dir);
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void copyBody() {
@@ -10671,8 +11314,9 @@ class SiriStage extends JPanel {
 }
 
 final class QuickSummonBar extends JDialog {
-    static final int BAR_W       = 580;
+    static final int BAR_W       = 608;
     static final int CTX_H       = 28;
+    static final int ATTACH_H    = 32;
     static final int CMD_H       = 50;
     static final int BASE_H      = CTX_H + CMD_H;
     static final int MAX_REPLY_H = 200;
@@ -10685,10 +11329,12 @@ final class QuickSummonBar extends JDialog {
     private final Brain brain;
     private final JPanel root;
     private final ContextStrip ctxStrip;
+    private final JPanel attachStrip;
     private final CommandRow cmdRow;
     private final JTextField inputField;
     private final JScrollPane replyScroll;
     private final JTextArea replyArea;
+    private final List<Attachment> attachedDocs = new ArrayList<>();
 
     private volatile GlobalHotkeyHook.WindowContext activeCtx = new GlobalHotkeyHook.WindowContext("", "", 0L);
     private volatile boolean includeScreen = false;
@@ -10736,6 +11382,10 @@ final class QuickSummonBar extends JDialog {
         root.setOpaque(false);
 
         ctxStrip = new ContextStrip();
+        attachStrip = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4));
+        attachStrip.setOpaque(false);
+        attachStrip.setVisible(false);
+        attachStrip.setBorder(new EmptyBorder(2, 12, 0, 12));
         cmdRow = new CommandRow();
 
         inputField = new JTextField() {
@@ -10747,7 +11397,7 @@ final class QuickSummonBar extends JDialog {
                     g2.setColor(Theme.TEXT3);
                     FontMetrics fm = g2.getFontMetrics();
                     String ph = listeningMic ? "Listening\u2026"
-                            : (thinking ? "Thinking\u2026" : "Ask PROTON or run a routine...");
+                            : (thinking ? "Thinking\u2026" : "Ask PROTON, attach docs/folders, or run a routine...");
                     g2.drawString(ph, 2, (getHeight() + fm.getAscent() - fm.getDescent()) / 2);
                     g2.dispose();
                 }
@@ -10781,15 +11431,21 @@ final class QuickSummonBar extends JDialog {
         replyScroll.getVerticalScrollBar().setUnitIncrement(14);
         replyScroll.setVisible(false);
 
+        JPanel midStack = new JPanel(new BorderLayout());
+        midStack.setOpaque(false);
+        midStack.add(attachStrip, BorderLayout.NORTH);
+        midStack.add(cmdRow, BorderLayout.CENTER);
+
         JPanel topStack = new JPanel(new BorderLayout());
         topStack.setOpaque(false);
         topStack.add(ctxStrip, BorderLayout.NORTH);
-        topStack.add(cmdRow, BorderLayout.CENTER);
+        topStack.add(midStack, BorderLayout.CENTER);
 
         root.add(topStack, BorderLayout.NORTH);
         root.add(replyScroll, BorderLayout.CENTER);
         setContentPane(root);
         setSize(BAR_W, BASE_H);
+        installDropTargets();
 
         addComponentListener(new ComponentAdapter() {
             @Override public void componentResized(ComponentEvent e) { updateBarShape(); }
@@ -10837,6 +11493,7 @@ final class QuickSummonBar extends JDialog {
             capturingScreen = false;
             replyArea.setText("");
             replyScroll.setVisible(false);
+            clearAttachments();
             inputField.setText("");
             inputField.setCaretColor(Theme.ACCENT);
             positionTop22Percent();
@@ -10899,10 +11556,160 @@ final class QuickSummonBar extends JDialog {
         summonGen++;
         stopMicIfRunning();
         removeEscDispatcher();
+        clearAttachments();
         thinking = false;
         capturingScreen = false;
         listeningMic = false;
         setVisible(false);
+    }
+
+    private int currentBaseH() {
+        return BASE_H + (attachedDocs.isEmpty() ? 0 : ATTACH_H);
+    }
+
+    private void installDropTargets() {
+        DropTargetAdapter dta = new DropTargetAdapter() {
+            @Override public void dragEnter(DropTargetDragEvent dtde) {
+                if (dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                    dtde.acceptDrag(DnDConstants.ACTION_COPY);
+                } else {
+                    dtde.rejectDrag();
+                }
+            }
+            @Override public void dragOver(DropTargetDragEvent dtde) {
+                if (dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) dtde.acceptDrag(DnDConstants.ACTION_COPY);
+            }
+            @Override public void drop(DropTargetDropEvent dtde) {
+                if (!dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                    dtde.rejectDrop();
+                    return;
+                }
+                dtde.acceptDrop(DnDConstants.ACTION_COPY);
+                boolean ok = false;
+                try {
+                    @SuppressWarnings("unchecked")
+                    List<File> files = (List<File>) dtde.getTransferable()
+                            .getTransferData(DataFlavor.javaFileListFlavor);
+                    ok = attachFiles(files);
+                } catch (Throwable ignored) {}
+                dtde.dropComplete(ok);
+            }
+        };
+        Component[] targets = {this, root, ctxStrip, attachStrip, cmdRow, inputField, replyScroll};
+        for (Component c : targets) {
+            if (c != null) new DropTarget(c, DnDConstants.ACTION_COPY, dta, true);
+        }
+    }
+
+    boolean attachFiles(Collection<File> files) {
+        if (files == null || files.isEmpty()) return false;
+        boolean added = false;
+        for (File f : files) {
+            Attachment att = Attachment.fromFile(f);
+            if (att == null) continue;
+            boolean dup = false;
+            if (att.file != null) {
+                for (Attachment ex : attachedDocs) {
+                    if (ex.file != null && ex.file.getAbsolutePath().equalsIgnoreCase(att.file.getAbsolutePath())) {
+                        dup = true; break;
+                    }
+                }
+            }
+            if (!dup) {
+                if (attachedDocs.size() >= 6) attachedDocs.remove(0);
+                attachedDocs.add(att);
+                added = true;
+            }
+        }
+        if (added) {
+            rebuildAttachStrip();
+            inputField.requestFocusInWindow();
+        }
+        return added;
+    }
+
+    private void pickAttachFiles() {
+        capturingScreen = true;
+        try {
+            List<File> picked = UiKit.openFileOrFolderPicker(QuickSummonBar.this);
+            if (picked != null && !picked.isEmpty()) attachFiles(picked);
+        } finally {
+            openedAtMs = System.currentTimeMillis();
+            capturingScreen = false;
+            SwingUtilities.invokeLater(() -> {
+                if (isVisible()) {
+                    toFront();
+                    inputField.requestFocusInWindow();
+                }
+            });
+        }
+    }
+
+    private void clearAttachments() {
+        if (attachedDocs.isEmpty()) return;
+        attachedDocs.clear();
+        rebuildAttachStrip();
+    }
+
+    private void rebuildAttachStrip() {
+        attachStrip.removeAll();
+        boolean has = !attachedDocs.isEmpty();
+        attachStrip.setVisible(has);
+        for (final Attachment att : attachedDocs) {
+            JPanel pill = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 2)) {
+                @Override protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = UiKit.aa(g);
+                    int w = getWidth(), h = getHeight();
+                    RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, h, h);
+                    g2.setColor(new Color(20, 26, 44, 232));
+                    g2.fill(rr);
+                    g2.setColor(Theme.alpha(att.dotColor(), 0.55));
+                    g2.setStroke(new BasicStroke(1f));
+                    g2.draw(rr);
+                    g2.dispose();
+                }
+            };
+            pill.setOpaque(false);
+            pill.setBorder(new EmptyBorder(1, 7, 1, 5));
+            JComponent dotComp = new JComponent() {
+                { setPreferredSize(new Dimension(8, 16)); setOpaque(false); }
+                @Override protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = UiKit.aa(g);
+                    g2.setColor(att.dotColor());
+                    g2.fill(new Ellipse2D.Float(1f, 5f, 6f, 6f));
+                    g2.dispose();
+                }
+            };
+            JLabel lbl = new JLabel(att.pillLabel());
+            lbl.setForeground(new Color(0xE2E8F0));
+            lbl.setFont(Fnt.get(Font.BOLD, 10.5f));
+            JLabel rm = new JLabel("\u00D7") {
+                {
+                    setForeground(new Color(0x94A3B8));
+                    setFont(Fnt.get(Font.BOLD, 12f));
+                    setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                    addMouseListener(new MouseAdapter() {
+                        @Override public void mouseClicked(MouseEvent e) {
+                            attachedDocs.remove(att);
+                            rebuildAttachStrip();
+                            inputField.requestFocusInWindow();
+                        }
+                    });
+                }
+            };
+            pill.add(dotComp);
+            pill.add(lbl);
+            pill.add(rm);
+            attachStrip.add(pill);
+        }
+        attachStrip.revalidate();
+        attachStrip.repaint();
+        int curH = replyScroll.isVisible() ? Math.max(currentBaseH() + 56, getHeight()) : currentBaseH();
+        setSize(BAR_W, curH);
+        updateBarShape();
+        ctxStrip.repaint();
+        root.revalidate();
+        root.repaint();
     }
 
     void disposeBar() {
@@ -10912,12 +11719,14 @@ final class QuickSummonBar extends JDialog {
 
     private void openFullProton() {
         dismiss();
-        if (owner != null) owner.restoreFromCompanion();
+        if (owner != null) owner.showFromTray();
     }
 
     void submitCurrentInput(boolean viaMic) {
         String text = inputField.getText() == null ? "" : inputField.getText().trim();
-        if (text.isEmpty() || thinking) return;
+        if (text.isEmpty() && attachedDocs.isEmpty()) return;
+        if (thinking) return;
+        if (text.isEmpty()) text = "Summarize and explain the attached content.";
         executeQuery(text, includeScreen, viaMic);
     }
 
@@ -10959,21 +11768,24 @@ final class QuickSummonBar extends JDialog {
     private void executeQuery(final String query, final boolean toggleScreen, final boolean viaMic) {
         final int gen = ++summonGen;
         final GlobalHotkeyHook.WindowContext ctxSnap = activeCtx;
+        final List<Attachment> docSnap = attachedDocs.isEmpty()
+                ? Collections.emptyList() : new ArrayList<>(attachedDocs);
+        clearAttachments();
         thinking = true;
         SwingUtilities.invokeLater(() -> {
             replyArea.setText("Thinking\u2026");
             replyScroll.setVisible(true);
-            setSize(BAR_W, BASE_H + 56);
+            setSize(BAR_W, currentBaseH() + 56);
             updateBarShape();
             cmdRow.repaint();
         });
 
         new Thread(() -> {
             try {
-                List<Attachment> atts = Collections.emptyList();
+                List<Attachment> atts = new ArrayList<>(docSnap);
                 if (wantsScreenCapture(query, toggleScreen)) {
                     Attachment sc = captureScreenCleanly();
-                    if (sc != null) atts = Collections.singletonList(sc);
+                    if (sc != null) atts.add(sc);
                 }
                 if (gen != summonGen) return;
 
@@ -10982,9 +11794,11 @@ final class QuickSummonBar extends JDialog {
                 final String r = reply.trim();
                 if (gen != summonGen) return;
 
+                final Brain.GeneratedFileInfo genFileSnap = brain.lastGeneratedFile;
                 boolean handoff = owner != null && (owner.isTerminalVisible()
                         || owner.isDiagnosticsVisible()
                         || (brain.codeIde != null && brain.codeIde.isVisible())
+                        || genFileSnap != null
                         || (!brain.lastReplyWasActionOrLocal && LiquidGlassSheet.shouldOpenForReply(r)));
 
                 SwingUtilities.invokeLater(() -> {
@@ -10993,14 +11807,15 @@ final class QuickSummonBar extends JDialog {
                     cmdRow.repaint();
                     if (handoff) {
                         dismiss();
-                        owner.restoreFromCompanion();
+                        owner.showFromTray();
                         if (!owner.isTerminalVisible()
                                 && !owner.isDiagnosticsVisible()
-                                && LiquidGlassSheet.shouldOpenForReply(r)) {
-                            owner.showLiquidGlassSheet(query, r);
+                                && (genFileSnap != null || LiquidGlassSheet.shouldOpenForReply(r))) {
+                            owner.showLiquidGlassSheet(query, r, genFileSnap);
                         }
                         if (viaMic) {
-                            String say = LiquidGlassSheet.shouldOpenForReply(r) ? Brain.spokenSummaryForSheet(r) : r;
+                            String say = (genFileSnap != null || LiquidGlassSheet.shouldOpenForReply(r))
+                                    ? Brain.spokenSummaryForSheet(r) : r;
                             new Thread(() -> { try { brain.speak(say); } catch (Throwable ignored) {} }, "qs-tts").start();
                         }
                     } else {
@@ -11027,7 +11842,7 @@ final class QuickSummonBar extends JDialog {
         replyScroll.setVisible(true);
         replyArea.setSize(new Dimension(BAR_W - 36, 1000));
         int prefH = Math.max(54, Math.min(MAX_REPLY_H, replyArea.getPreferredSize().height + 10));
-        setSize(BAR_W, BASE_H + prefH);
+        setSize(BAR_W, currentBaseH() + prefH);
         updateBarShape();
         revalidate();
         repaint();
@@ -11099,9 +11914,10 @@ final class QuickSummonBar extends JDialog {
     }
 
     private final class ContextStrip extends JPanel {
+        private final Rectangle attachBtnR = new Rectangle();
         private final Rectangle screenPillR = new Rectangle();
         private final Rectangle openBtnR = new Rectangle();
-        private boolean hoverScreen = false, hoverOpen = false;
+        private boolean hoverAttach = false, hoverScreen = false, hoverOpen = false;
 
         ContextStrip() {
             setOpaque(false);
@@ -11109,16 +11925,23 @@ final class QuickSummonBar extends JDialog {
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
             addMouseMotionListener(new MouseMotionAdapter() {
                 @Override public void mouseMoved(MouseEvent e) {
+                    boolean ha = attachBtnR.contains(e.getPoint());
                     boolean hs = screenPillR.contains(e.getPoint());
                     boolean ho = openBtnR.contains(e.getPoint());
-                    if (hs != hoverScreen || ho != hoverOpen) { hoverScreen = hs; hoverOpen = ho; repaint(); }
+                    if (ha != hoverAttach || hs != hoverScreen || ho != hoverOpen) {
+                        hoverAttach = ha; hoverScreen = hs; hoverOpen = ho; repaint();
+                    }
                 }
             });
             addMouseListener(new MouseAdapter() {
-                @Override public void mouseExited(MouseEvent e) { hoverScreen = false; hoverOpen = false; repaint(); }
+                @Override public void mouseExited(MouseEvent e) {
+                    hoverAttach = false; hoverScreen = false; hoverOpen = false; repaint();
+                }
                 @Override public void mouseClicked(MouseEvent e) {
                     if (!SwingUtilities.isLeftMouseButton(e)) return;
-                    if (screenPillR.contains(e.getPoint())) {
+                    if (attachBtnR.contains(e.getPoint())) {
+                        pickAttachFiles();
+                    } else if (screenPillR.contains(e.getPoint())) {
                         includeScreen = !includeScreen;
                         repaint();
                         inputField.requestFocusInWindow();
@@ -11179,13 +12002,26 @@ final class QuickSummonBar extends JDialog {
             g2.setColor(includeScreen ? Theme.ACTIVE_TINT : (hoverScreen ? Theme.TEXT : Theme.TEXT3));
             g2.drawString("Include Screen", sx + 21, sy + (sh + ofm.getAscent() - ofm.getDescent()) / 2);
 
+            int aw = 64, ah = 18, axBtn = sx - 6 - aw, ayBtn = oy;
+            attachBtnR.setBounds(axBtn, ayBtn, aw, ah);
+            RoundRectangle2D arr = new RoundRectangle2D.Float(axBtn + 0.5f, ayBtn + 0.5f, aw - 1f, ah - 1f, ah, ah);
+            boolean hasAtt = !attachedDocs.isEmpty();
+            g2.setColor(hasAtt ? Theme.alpha(Theme.ACCENT, 0.22) : (hoverAttach ? new Color(0x1D253A) : new Color(0x121828)));
+            g2.fill(arr);
+            g2.setColor(hasAtt ? Theme.alpha(Theme.ACCENT, 0.70) : (hoverAttach ? Theme.BORDER_HOVER : Theme.BORDER));
+            g2.draw(arr);
+            Icons.clip(g2, axBtn + 12.0, ayBtn + ah / 2.0, 10.0, hasAtt ? Theme.ACCENT : Theme.TEXT3, 1.2f);
+            g2.setFont(Fnt.get(Font.BOLD, 9.8f));
+            g2.setColor(hasAtt ? Theme.ACTIVE_TINT : (hoverAttach ? Theme.TEXT : Theme.TEXT3));
+            g2.drawString("Attach", axBtn + 20, ayBtn + (ah + ofm.getAscent() - ofm.getDescent()) / 2);
+
             // Left Theme dot + truncated foreground app label
             int dx = 16, dy = h / 2;
             g2.setColor(Theme.ACCENT);
             g2.fill(new Ellipse2D.Float(dx, dy - 3, 6, 6));
             String ctxTxt = activeCtx.displayLabel();
             int tx = dx + 12;
-            int maxW = Math.max(40, sx - tx - 10);
+            int maxW = Math.max(40, axBtn - tx - 10);
             g2.setFont(Fnt.get(Font.PLAIN, 10.8f));
             g2.setColor(Theme.TEXT2);
             FontMetrics tfm = g2.getFontMetrics();
@@ -16393,23 +17229,46 @@ final class Attachment {
             "csv", "txt", "md", "log", "yml", "yaml"));
 
     final boolean isImage;
+    final boolean isDirectory;
     final String name;
     final String ext;
     final File file;
     final BufferedImage image;
     final String textContent;
     final boolean truncated;
+    final long fileSizeBytes;
+    final int folderFileCount;
     private BufferedImage cachedThumb;
 
-    private Attachment(boolean isImage, String name, String ext, File file,
-                       BufferedImage image, String textContent, boolean truncated) {
+    private Attachment(boolean isImage, boolean isDirectory, String name, String ext, File file,
+                       BufferedImage image, String textContent, boolean truncated,
+                       long fileSizeBytes, int folderFileCount) {
         this.isImage = isImage;
+        this.isDirectory = isDirectory;
         this.name = (name == null || name.isEmpty()) ? (isImage ? "image.png" : "file.txt") : name;
         this.ext = ext == null ? "" : ext.toLowerCase(Locale.ROOT);
         this.file = file;
         this.image = image;
         this.textContent = textContent;
         this.truncated = truncated;
+        this.fileSizeBytes = Math.max(0L, fileSizeBytes);
+        this.folderFileCount = Math.max(0, folderFileCount);
+    }
+
+    static String formatBytes(long bytes) {
+        if (bytes < 1024L) return bytes + " B";
+        if (bytes < 1024L * 1024L) return String.format(Locale.ENGLISH, "%.1f KB", bytes / 1024.0);
+        return String.format(Locale.ENGLISH, "%.1f MB", bytes / (1024.0 * 1024.0));
+    }
+
+    String pillLabel() {
+        if (isDirectory) {
+            return name + " (" + folderFileCount + (folderFileCount == 1 ? " file)" : " files)");
+        }
+        if (fileSizeBytes > 0L) {
+            return name + " (" + formatBytes(fileSizeBytes) + ")";
+        }
+        return name;
     }
 
     static String extOf(String name) {
@@ -16452,19 +17311,35 @@ final class Attachment {
     static Attachment forImage(String name, Image img) {
         BufferedImage bi = toBufferedImage(img);
         if (bi == null) return null;
-        return new Attachment(true, name, "png", null, bi, null, false);
+        return new Attachment(true, false, name, "png", null, bi, null, false, 0L, 0);
     }
 
     static Attachment fromFile(File f) {
-        if (f == null || !f.isFile() || !f.canRead()) return null;
+        if (f == null || !f.canRead()) return null;
+        if (f.isDirectory()) {
+            try {
+                DocReaderKit.FolderSummary fs = DocReaderKit.readFolder(f.toPath(), "");
+                if (fs.totalReadableFiles <= 0) return null;
+                return new Attachment(false, true, fs.folderName, "folder", f,
+                        null, fs.contextText, false, 0L, fs.totalReadableFiles);
+            } catch (Throwable ignored) { return null; }
+        }
+        if (!f.isFile()) return null;
         String ext = extOf(f.getName());
+        long size = f.length();
         try {
             if (isSupportedImageExt(ext)) {
                 BufferedImage img = ImageIO.read(f);
                 if (img == null) return null;
-                return new Attachment(true, f.getName(), ext, f, img, null, false);
+                return new Attachment(true, false, f.getName(), ext, f, img, null, false, size, 0);
             }
-            if (isSupportedTextExt(ext) || (ext.isEmpty() && f.length() <= 512_000L)) {
+            if (DocReaderKit.isSupportedDocumentExt(ext)) {
+                String txt = DocReaderKit.readFile(f.toPath(), "");
+                boolean trunc = txt.length() > MAX_TEXT_BYTES;
+                if (trunc) txt = txt.substring(0, MAX_TEXT_BYTES);
+                return new Attachment(false, false, f.getName(), ext, f, null, txt, trunc, size, 0);
+            }
+            if (isSupportedTextExt(ext) || (ext.isEmpty() && size <= 512_000L)) {
                 byte[] all = Files.readAllBytes(f.toPath());
                 int checkLen = Math.min(all.length, 4096);
                 for (int i = 0; i < checkLen; i++) {
@@ -16473,17 +17348,22 @@ final class Attachment {
                 boolean trunc = all.length > MAX_TEXT_BYTES;
                 int len = trunc ? MAX_TEXT_BYTES : all.length;
                 String txt = new String(all, 0, len, StandardCharsets.UTF_8);
-                return new Attachment(false, f.getName(), ext.isEmpty() ? "txt" : ext, f, null, txt, trunc);
+                return new Attachment(false, false, f.getName(), ext.isEmpty() ? "txt" : ext, f, null, txt, trunc, size, 0);
             }
         } catch (Throwable ignored) {}
         return null;
     }
 
     boolean isCodeFile() {
-        return !isImage && isCodeExt(ext);
+        return !isImage && !isDirectory && isCodeExt(ext);
     }
 
     Color dotColor() {
+        if (isDirectory) return new Color(0xF59E0B);
+        if ("docx".equals(ext)) return new Color(0x3B82F6);
+        if ("xlsx".equals(ext)) return new Color(0x10B981);
+        if ("pptx".equals(ext)) return new Color(0xF97316);
+        if ("pdf".equals(ext)) return new Color(0xEF4444);
         if ("java".equals(ext)) return new Color(0xF97316);
         if ("py".equals(ext)) return new Color(0xFACC15);
         if ("html".equals(ext) || "htm".equals(ext)) return new Color(0xFB7185);
@@ -17129,7 +18009,7 @@ class DockPanel extends JPanel {
     private final JButton skillsChipBtn;
     private final JButton termChipBtn;
     private boolean idleChipsVisible = true;
-    private Runnable onIdeChip, onSnipChip, onClipChip, onSkillsChip, onTermChip;
+    private Runnable onIdeChip, onAttachChip, onSnipChip, onClipChip, onSkillsChip, onTermChip;
     private static final int COMPOSER_H = 52, TOP_PAD = 6, CHIPS_H = 44, BASE_DOCK_H = 92;
 
     DockPanel(S s) {
@@ -17140,6 +18020,7 @@ class DockPanel extends JPanel {
 
         idleChipsBar.setOpaque(false);
         idleChipsBar.add(makeIdleChip("IDE", Icons::codeBrackets, "Open PROTON IDE", () -> { if (onIdeChip != null) onIdeChip.run(); }));
+        idleChipsBar.add(makeIdleChip("Attach", Icons::clip, "Attach docs, folders, images, or code", () -> { if (onAttachChip != null) onAttachChip.run(); }));
         idleChipsBar.add(makeIdleChip("Snip", Icons::scissors, "Capture screen region (Ctrl+Shift+S)", () -> { if (onSnipChip != null) onSnipChip.run(); }));
         clipChipBtn = makeIdleChip("Clipboard", Icons::clipboardAction, "Clipboard Quick Actions (Ctrl+Shift+C)", () -> { if (onClipChip != null) onClipChip.run(); });
         skillsChipBtn = makeIdleChip("Skills", Icons::skillBadge, "Manage saved skills", () -> { if (onSkillsChip != null) onSkillsChip.run(); });
@@ -17197,11 +18078,12 @@ class DockPanel extends JPanel {
     }
 
     void setIdleChipActions(Runnable onIde, Runnable onSnip, Runnable onClip, Runnable onSkills) {
-        setIdleChipActions(onIde, onSnip, onClip, onSkills, null);
+        setIdleChipActions(onIde, null, onSnip, onClip, onSkills, null);
     }
 
-    void setIdleChipActions(Runnable onIde, Runnable onSnip, Runnable onClip, Runnable onSkills, Runnable onTerm) {
+    void setIdleChipActions(Runnable onIde, Runnable onAttach, Runnable onSnip, Runnable onClip, Runnable onSkills, Runnable onTerm) {
         this.onIdeChip = onIde;
+        this.onAttachChip = onAttach;
         this.onSnipChip = onSnip;
         this.onClipChip = onClip;
         this.onSkillsChip = onSkills;
@@ -17669,7 +18551,7 @@ class ComposerPanel extends JPanel {
                 add(dotComp);
             }
 
-            JLabel nameLbl = new JLabel(att.name);
+            JLabel nameLbl = new JLabel(att.pillLabel());
             nameLbl.setForeground(new Color(0xE2E8F0));
             nameLbl.setFont(Fnt.get(Font.BOLD, 11f));
             add(nameLbl);
@@ -21212,6 +22094,1568 @@ final class FileOrganizer {
         return restored > 0
                 ? new UndoResult(restored, "Restored " + restored + " file" + (restored == 1 ? "" : "s") + " back to their original locations.")
                 : new UndoResult(0, "No moved files remained to restore.");
+    }
+}
+
+/* =============================================================== */
+/*  ZERO-DEPENDENCY DOCUMENT & CODEBASE READER (DocReaderKit)      */
+/* =============================================================== */
+
+final class DocReaderKit {
+    static final int FOLDER_CHAR_CAP = 14_000;
+    private static final int MAX_PLAIN_BYTES = 180_000;
+    private static final Set<String> SKIP_DIRS = new HashSet<>(Arrays.asList(
+            ".git", "node_modules", "target", "build", "dist", "out",
+            ".venv", "venv", "__pycache__", ".idea", ".gradle", ".vs", "bin", "obj"
+    ));
+    private static final Set<String> DOC_EXTS = new HashSet<>(Arrays.asList(
+            "docx", "xlsx", "pptx", "pdf"
+    ));
+    private static final Set<String> TEXT_EXTS = new HashSet<>(Arrays.asList(
+            "txt", "md", "csv", "json", "xml", "yaml", "yml", "log", "ini", "properties", "toml",
+            "java", "py", "cpp", "cc", "c", "h", "hpp", "js", "jsx", "mjs", "cjs",
+            "ts", "tsx", "html", "htm", "css", "scss", "sql", "sh", "bash", "bat", "cmd", "ps1", "rs", "go", "cs", "kt"
+    ));
+    private static final Set<String> STOPWORDS = new HashSet<>(Arrays.asList(
+            "the", "and", "for", "with", "that", "this", "from", "what", "when", "where", "which",
+            "how", "why", "who", "are", "was", "were", "have", "has", "had", "does", "did", "can",
+            "could", "would", "should", "about", "into", "over", "under", "your", "please", "tell",
+            "explain", "summarize", "read", "find", "file", "folder", "code", "project"
+    ));
+
+    static final class FolderSummary {
+        final int totalReadableFiles;
+        final int includedFiles;
+        final String folderName;
+        final String contextText;
+        FolderSummary(int totalReadableFiles, int includedFiles, String folderName, String contextText) {
+            this.totalReadableFiles = totalReadableFiles;
+            this.includedFiles = includedFiles;
+            this.folderName = folderName;
+            this.contextText = contextText;
+        }
+    }
+
+    static boolean isSupportedDocumentExt(String ext) {
+        return ext != null && DOC_EXTS.contains(ext.toLowerCase(Locale.ROOT));
+    }
+
+    static boolean isReadableExt(String ext) {
+        if (ext == null) return false;
+        String e = ext.toLowerCase(Locale.ROOT);
+        return DOC_EXTS.contains(e) || TEXT_EXTS.contains(e);
+    }
+
+    static String extOf(Path p) {
+        if (p == null || p.getFileName() == null) return "";
+        String name = p.getFileName().toString();
+        int dot = name.lastIndexOf('.');
+        return (dot >= 0 && dot < name.length() - 1) ? name.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
+    }
+
+    static String readFile(Path p) throws IOException {
+        return readFile(p, "");
+    }
+
+    static String readFile(Path p, String queryHint) throws IOException {
+        if (p == null) throw new IOException("No path provided.");
+        if (Files.isDirectory(p)) return readFolder(p, queryHint).contextText;
+        if (!Files.isRegularFile(p)) throw new IOException("File not found: " + p);
+        String ext = extOf(p);
+        if ("docx".equals(ext)) return readDocx(p);
+        if ("xlsx".equals(ext)) return readXlsx(p);
+        if ("pptx".equals(ext)) return readPptx(p);
+        if ("pdf".equals(ext))  return readPdf(p);
+        return readPlainText(p);
+    }
+
+    static String readPlainText(Path p) throws IOException {
+        byte[] all = Files.readAllBytes(p);
+        int checkLen = Math.min(all.length, 4096);
+        for (int i = 0; i < checkLen; i++) {
+            if (all[i] == 0) throw new IOException("Binary file is not plain UTF-8 text: " + p.getFileName());
+        }
+        int len = Math.min(all.length, MAX_PLAIN_BYTES);
+        String txt = new String(all, 0, len, StandardCharsets.UTF_8);
+        if (all.length > MAX_PLAIN_BYTES) txt += "\n[... truncated at 180 KB ...]";
+        return txt;
+    }
+
+    static String decodeXmlEntities(String s) {
+        if (s == null || s.isEmpty() || s.indexOf('&') < 0) return s == null ? "" : s;
+        StringBuilder sb = new StringBuilder(s.length());
+        int i = 0, n = s.length();
+        while (i < n) {
+            char ch = s.charAt(i);
+            if (ch == '&') {
+                int semi = s.indexOf(';', i + 1);
+                if (semi > i + 1 && semi - i <= 10) {
+                    String ent = s.substring(i + 1, semi);
+                    String rep = null;
+                    if ("amp".equals(ent)) rep = "&";
+                    else if ("lt".equals(ent)) rep = "<";
+                    else if ("gt".equals(ent)) rep = ">";
+                    else if ("quot".equals(ent)) rep = "\"";
+                    else if ("apos".equals(ent)) rep = "'";
+                    else if (ent.startsWith("#x") || ent.startsWith("#X")) {
+                        try {
+                            int cp = Integer.parseInt(ent.substring(2), 16);
+                            if (cp > 0) rep = new String(Character.toChars(cp));
+                        } catch (Throwable ignored) {}
+                    } else if (ent.startsWith("#")) {
+                        try {
+                            int cp = Integer.parseInt(ent.substring(1), 10);
+                            if (cp > 0) rep = new String(Character.toChars(cp));
+                        } catch (Throwable ignored) {}
+                    }
+                    if (rep != null) {
+                        sb.append(rep);
+                        i = semi + 1;
+                        continue;
+                    }
+                }
+            }
+            sb.append(ch);
+            i++;
+        }
+        return sb.toString();
+    }
+
+    private static Map<String, byte[]> readZipEntries(Path p, Set<String> exactOrPrefix) throws IOException {
+        Map<String, byte[]> entries = new LinkedHashMap<>();
+        try (ZipInputStream zin = new ZipInputStream(new BufferedInputStream(Files.newInputStream(p)))) {
+            ZipEntry ze;
+            byte[] buf = new byte[8192];
+            while ((ze = zin.getNextEntry()) != null) {
+                if (ze.isDirectory()) continue;
+                String name = ze.getName();
+                boolean want = exactOrPrefix == null;
+                if (!want) {
+                    for (String k : exactOrPrefix) {
+                        if (name.equals(k) || name.startsWith(k)) { want = true; break; }
+                    }
+                }
+                if (want) {
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    int n;
+                    while ((n = zin.read(buf)) > 0 && baos.size() < 8_000_000) baos.write(buf, 0, n);
+                    entries.put(name, baos.toByteArray());
+                }
+                zin.closeEntry();
+            }
+        }
+        return entries;
+    }
+
+    static String readDocx(Path p) throws IOException {
+        Map<String, byte[]> map = readZipEntries(p, new HashSet<>(Arrays.asList("word/document.xml")));
+        byte[] docBytes = map.get("word/document.xml");
+        if (docBytes == null) throw new IOException("Invalid DOCX: missing word/document.xml");
+        String xml = new String(docBytes, StandardCharsets.UTF_8);
+
+        // Preserve structure cleanly: headings, paragraph breaks, tabs, and table cells
+        StringBuilder out = new StringBuilder();
+        int idx = 0, len = xml.length();
+        boolean inCell = false;
+        while (idx < len) {
+            int pStart = xml.indexOf("<w:p", idx);
+            int trStart = xml.indexOf("<w:tr", idx);
+            if (pStart < 0 && trStart < 0) break;
+
+            int nextTag = (trStart >= 0 && (pStart < 0 || trStart < pStart)) ? trStart : pStart;
+            if (nextTag == trStart && nextTag >= 0 && (nextTag + 5 < len)
+                    && (xml.charAt(nextTag + 5) == '>' || xml.charAt(nextTag + 5) == ' ')) {
+                int trEnd = xml.indexOf("</w:tr>", nextTag);
+                if (trEnd < 0) trEnd = len;
+                String rowXml = xml.substring(nextTag, trEnd);
+                List<String> cells = extractDocxRowCells(rowXml);
+                if (!cells.isEmpty()) {
+                    out.append("| ").append(String.join(" | ", cells)).append(" |\n");
+                }
+                idx = trEnd + 7;
+                continue;
+            }
+            if (pStart >= 0) {
+                char after = (pStart + 4 < len) ? xml.charAt(pStart + 4) : ' ';
+                if (after != '>' && after != ' ') {
+                    idx = pStart + 4;
+                    continue;
+                }
+                int pEnd = xml.indexOf("</w:p>", pStart);
+                if (pEnd < 0) pEnd = len;
+                String pXml = xml.substring(pStart, pEnd);
+                String line = extractDocxParagraph(pXml);
+                if (!line.isEmpty()) {
+                    out.append(line).append('\n');
+                }
+                idx = pEnd + 6;
+                inCell = false;
+            }
+        }
+        String res = out.toString().replaceAll("\n{3,}", "\n\n").trim();
+        return res.isEmpty() ? "(Empty Word document)" : res;
+    }
+
+    private static List<String> extractDocxRowCells(String rowXml) {
+        List<String> cells = new ArrayList<>();
+        int idx = 0, len = rowXml.length();
+        while (idx < len) {
+            int tc = rowXml.indexOf("<w:tc", idx);
+            if (tc < 0) break;
+            char after = (tc + 5 < len) ? rowXml.charAt(tc + 5) : ' ';
+            if (after != '>' && after != ' ') { idx = tc + 5; continue; }
+            int tcEnd = rowXml.indexOf("</w:tc>", tc);
+            if (tcEnd < 0) tcEnd = len;
+            String cellXml = rowXml.substring(tc, tcEnd);
+            StringBuilder cellTxt = new StringBuilder();
+            int pIdx = 0;
+            while (pIdx < cellXml.length()) {
+                int ps = cellXml.indexOf("<w:p", pIdx);
+                if (ps < 0) break;
+                int pe = cellXml.indexOf("</w:p>", ps);
+                if (pe < 0) pe = cellXml.length();
+                String pt = extractWordRuns(cellXml.substring(ps, pe)).trim();
+                if (!pt.isEmpty()) {
+                    if (cellTxt.length() > 0) cellTxt.append(' ');
+                    cellTxt.append(pt);
+                }
+                pIdx = pe + 6;
+            }
+            cells.add(cellTxt.toString().replace("|", "\\|").trim());
+            idx = tcEnd + 7;
+        }
+        return cells;
+    }
+
+    private static String extractDocxParagraph(String pXml) {
+        String text = extractWordRuns(pXml).trim();
+        if (text.isEmpty()) return "";
+        java.util.regex.Matcher hm = java.util.regex.Pattern
+                .compile("<w:pStyle[^>]*w:val=\"([^\"]+)\"").matcher(pXml);
+        if (hm.find()) {
+            String st = hm.group(1).toLowerCase(Locale.ROOT);
+            if (st.equals("title") || st.equals("heading1")) return "# " + text;
+            if (st.equals("heading2")) return "## " + text;
+            if (st.equals("heading3") || st.equals("subtitle")) return "### " + text;
+        }
+        if (pXml.contains("<w:numPr>")) return "- " + text;
+        return text;
+    }
+
+    private static String extractWordRuns(String xml) {
+        StringBuilder sb = new StringBuilder();
+        String work = xml.replaceAll("<w:tab\\s*/>", "\t").replaceAll("<w:br[^>]*/?>", "\n");
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("<w:t(?:\\s+[^>]*)?>(.*?)</w:t>", java.util.regex.Pattern.DOTALL)
+                .matcher(work.replace("\t", "<w:t>\t</w:t>").replace("\n", "<w:t>\n</w:t>"));
+        while (m.find()) {
+            sb.append(decodeXmlEntities(m.group(1)));
+        }
+        return sb.toString();
+    }
+
+    static String readXlsx(Path p) throws IOException {
+        Map<String, byte[]> map = readZipEntries(p, new HashSet<>(Arrays.asList(
+                "xl/sharedStrings.xml", "xl/workbook.xml", "xl/worksheets/sheet")));
+        List<String> shared = new ArrayList<>();
+        byte[] ssBytes = map.get("xl/sharedStrings.xml");
+        if (ssBytes != null) {
+            String ssXml = new String(ssBytes, StandardCharsets.UTF_8);
+            java.util.regex.Matcher siM = java.util.regex.Pattern
+                    .compile("<si\\b[^>]*>(.*?)</si>", java.util.regex.Pattern.DOTALL).matcher(ssXml);
+            java.util.regex.Pattern tPat = java.util.regex.Pattern
+                    .compile("<t\\b[^>]*>(.*?)</t>", java.util.regex.Pattern.DOTALL);
+            while (siM.find()) {
+                String block = siM.group(1);
+                StringBuilder cell = new StringBuilder();
+                java.util.regex.Matcher tm = tPat.matcher(block);
+                while (tm.find()) cell.append(decodeXmlEntities(tm.group(1)));
+                shared.add(cell.toString());
+            }
+        }
+
+        List<String> sheetNames = new ArrayList<>();
+        byte[] wbBytes = map.get("xl/workbook.xml");
+        if (wbBytes != null) {
+            String wbXml = new String(wbBytes, StandardCharsets.UTF_8);
+            java.util.regex.Matcher sm = java.util.regex.Pattern
+                    .compile("<sheet\\b[^>]*name=\"([^\"]+)\"").matcher(wbXml);
+            while (sm.find()) sheetNames.add(decodeXmlEntities(sm.group(1)));
+        }
+
+        List<String> sheetPaths = new ArrayList<>();
+        for (String k : map.keySet()) {
+            if (k.startsWith("xl/worksheets/sheet") && k.endsWith(".xml")) sheetPaths.add(k);
+        }
+        sheetPaths.sort(Comparator.comparingInt(DocReaderKit::trailingNumber));
+        if (sheetPaths.isEmpty()) throw new IOException("Invalid XLSX: no worksheets found");
+
+        StringBuilder out = new StringBuilder();
+        for (int sIdx = 0; sIdx < sheetPaths.size(); sIdx++) {
+            String sp = sheetPaths.get(sIdx);
+            String title = sIdx < sheetNames.size() ? sheetNames.get(sIdx) : ("Sheet " + (sIdx + 1));
+            out.append("### Sheet: ").append(title).append('\n');
+            String xml = new String(map.get(sp), StandardCharsets.UTF_8);
+            List<List<String>> rows = parseXlsxSheetRows(xml, shared);
+            int maxCols = 0;
+            for (List<String> row : rows) maxCols = Math.max(maxCols, row.size());
+            if (maxCols == 0) {
+                out.append("(Empty sheet)\n\n");
+                continue;
+            }
+            for (int r = 0; r < rows.size(); r++) {
+                List<String> row = rows.get(r);
+                out.append("| ");
+                for (int c = 0; c < maxCols; c++) {
+                    String val = c < row.size() ? row.get(c) : "";
+                    if (c > 0) out.append(" | ");
+                    out.append(val.replace("|", "\\|").replaceAll("[\\r\\n]+", " "));
+                }
+                out.append(" |\n");
+                if (r == 0) {
+                    out.append("| ");
+                    for (int c = 0; c < maxCols; c++) {
+                        if (c > 0) out.append(" | ");
+                        out.append("---");
+                    }
+                    out.append(" |\n");
+                }
+            }
+            out.append('\n');
+        }
+        return out.toString().trim();
+    }
+
+    private static List<List<String>> parseXlsxSheetRows(String xml, List<String> shared) {
+        List<List<String>> rows = new ArrayList<>();
+        java.util.regex.Matcher rowM = java.util.regex.Pattern
+                .compile("<row\\b[^>]*>(.*?)</row>", java.util.regex.Pattern.DOTALL).matcher(xml);
+        java.util.regex.Pattern cellPat = java.util.regex.Pattern
+                .compile("<c\\b([^>]*)>(.*?)</c>", java.util.regex.Pattern.DOTALL);
+        java.util.regex.Pattern vPat = java.util.regex.Pattern
+                .compile("<v\\b[^>]*>(.*?)</v>", java.util.regex.Pattern.DOTALL);
+        java.util.regex.Pattern fPat = java.util.regex.Pattern
+                .compile("<f\\b[^>]*>(.*?)</f>", java.util.regex.Pattern.DOTALL);
+        java.util.regex.Pattern isPat = java.util.regex.Pattern
+                .compile("<t\\b[^>]*>(.*?)</t>", java.util.regex.Pattern.DOTALL);
+
+        while (rowM.find()) {
+            String rowBody = rowM.group(1);
+            List<String> cells = new ArrayList<>();
+            java.util.regex.Matcher cm = cellPat.matcher(rowBody);
+            while (cm.find()) {
+                String attrs = cm.group(1);
+                String body = cm.group(2);
+                String ref = attrVal(attrs, "r");
+                String type = attrVal(attrs, "t");
+                int colIdx = ref.isEmpty() ? cells.size() : colIndexFromRef(ref);
+                while (cells.size() <= colIdx) cells.add("");
+
+                String val = "";
+                if ("inlineStr".equals(type)) {
+                    StringBuilder sb = new StringBuilder();
+                    java.util.regex.Matcher ism = isPat.matcher(body);
+                    while (ism.find()) sb.append(decodeXmlEntities(ism.group(1)));
+                    val = sb.toString();
+                } else {
+                    java.util.regex.Matcher vm = vPat.matcher(body);
+                    if (vm.find()) {
+                        String rawV = decodeXmlEntities(vm.group(1)).trim();
+                        if ("s".equals(type)) {
+                            try {
+                                int si = Integer.parseInt(rawV);
+                                val = (si >= 0 && si < shared.size()) ? shared.get(si) : rawV;
+                            } catch (NumberFormatException nfe) { val = rawV; }
+                        } else if ("b".equals(type)) {
+                            val = "1".equals(rawV) ? "TRUE" : "FALSE";
+                        } else {
+                            val = rawV;
+                        }
+                    } else {
+                        java.util.regex.Matcher fm = fPat.matcher(body);
+                        if (fm.find()) val = "=" + decodeXmlEntities(fm.group(1)).trim();
+                    }
+                }
+                cells.set(colIdx, val);
+            }
+            if (!cells.isEmpty()) rows.add(cells);
+        }
+        return rows;
+    }
+
+    private static String attrVal(String attrs, String name) {
+        if (attrs == null) return "";
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\\b" + name + "\\s*=\\s*\"([^\"]*)\"").matcher(attrs);
+        return m.find() ? m.group(1) : "";
+    }
+
+    private static int colIndexFromRef(String ref) {
+        int col = 0;
+        for (int i = 0; i < ref.length(); i++) {
+            char ch = ref.charAt(i);
+            if (ch >= 'A' && ch <= 'Z') col = col * 26 + (ch - 'A' + 1);
+            else if (ch >= 'a' && ch <= 'z') col = col * 26 + (ch - 'a' + 1);
+            else break;
+        }
+        return Math.max(0, col - 1);
+    }
+
+    private static int trailingNumber(String s) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)\\.xml$").matcher(s);
+        if (m.find()) {
+            try { return Integer.parseInt(m.group(1)); } catch (Throwable ignored) {}
+        }
+        return Integer.MAX_VALUE;
+    }
+
+    static String readPptx(Path p) throws IOException {
+        Map<String, byte[]> map = readZipEntries(p, new HashSet<>(Arrays.asList("ppt/slides/slide")));
+        List<String> slidePaths = new ArrayList<>();
+        for (String k : map.keySet()) {
+            if (k.matches("ppt/slides/slide\\d+\\.xml")) slidePaths.add(k);
+        }
+        slidePaths.sort(Comparator.comparingInt(DocReaderKit::trailingNumber));
+        if (slidePaths.isEmpty()) throw new IOException("Invalid PPTX: no slides found");
+
+        StringBuilder out = new StringBuilder();
+        java.util.regex.Pattern pPat = java.util.regex.Pattern
+                .compile("<a:p\\b[^>]*>(.*?)</a:p>", java.util.regex.Pattern.DOTALL);
+        java.util.regex.Pattern tPat = java.util.regex.Pattern
+                .compile("<a:t\\b[^>]*>(.*?)</a:t>", java.util.regex.Pattern.DOTALL);
+        for (int i = 0; i < slidePaths.size(); i++) {
+            out.append("## Slide ").append(i + 1).append('\n');
+            String xml = new String(map.get(slidePaths.get(i)), StandardCharsets.UTF_8);
+            java.util.regex.Matcher pm = pPat.matcher(xml);
+            boolean anyLine = false;
+            while (pm.find()) {
+                String pBody = pm.group(1);
+                StringBuilder line = new StringBuilder();
+                java.util.regex.Matcher tm = tPat.matcher(pBody);
+                while (tm.find()) line.append(decodeXmlEntities(tm.group(1)));
+                String txt = line.toString().trim();
+                if (!txt.isEmpty()) {
+                    out.append(anyLine ? "- " : "**Title:** ").append(txt).append('\n');
+                    anyLine = true;
+                }
+            }
+            if (!anyLine) out.append("(Blank slide)\n");
+            out.append('\n');
+        }
+        return out.toString().trim();
+    }
+
+    static String readPdf(Path p) throws IOException {
+        byte[] raw = Files.readAllBytes(p);
+        String latin = new String(raw, StandardCharsets.ISO_8859_1);
+        StringBuilder extracted = new StringBuilder();
+
+        int idx = 0, len = latin.length();
+        while (idx < len) {
+            int st = latin.indexOf("stream", idx);
+            if (st < 0) break;
+            if (st > 0 && Character.isLetterOrDigit(latin.charAt(st - 1))) {
+                idx = st + 6;
+                continue;
+            }
+            int dataStart = st + 6;
+            if (dataStart < len && latin.charAt(dataStart) == '\r') dataStart++;
+            if (dataStart < len && latin.charAt(dataStart) == '\n') dataStart++;
+            int en = latin.indexOf("endstream", dataStart);
+            if (en < 0) break;
+
+            int dictStart = Math.max(0, st - 420);
+            String dictHint = latin.substring(dictStart, st);
+            int streamLen = Math.max(0, en - dataStart);
+            while (streamLen > 0 && (raw[dataStart + streamLen - 1] == '\n' || raw[dataStart + streamLen - 1] == '\r')) {
+                streamLen--;
+            }
+            byte[] chunk = Arrays.copyOfRange(raw, dataStart, dataStart + streamLen);
+            String decoded = null;
+            if (dictHint.contains("/FlateDecode") || dictHint.contains("/Fl")) {
+                byte[] inf = inflatePdfStream(chunk);
+                if (inf != null && inf.length > 0) decoded = new String(inf, StandardCharsets.ISO_8859_1);
+            } else if (!dictHint.contains("/Image") && !dictHint.contains("/DCTDecode")) {
+                decoded = new String(chunk, StandardCharsets.ISO_8859_1);
+            }
+            if (decoded != null && (decoded.contains("BT") || decoded.contains("Tj") || decoded.contains("TJ"))) {
+                String txt = extractPdfTextOperators(decoded);
+                if (!txt.isEmpty()) {
+                    if (extracted.length() > 0) extracted.append('\n');
+                    extracted.append(txt);
+                }
+            }
+            idx = en + 9;
+        }
+
+        // Fallback scan for uncompressed inline BT..ET directly in file
+        if (extracted.length() < 30 && latin.contains("BT") && latin.contains("ET")) {
+            String txt = extractPdfTextOperators(latin);
+            if (txt.length() > extracted.length()) {
+                extracted.setLength(0);
+                extracted.append(txt);
+            }
+        }
+
+        String clean = extracted.toString().replaceAll("[ \\t]+\\n", "\n").replaceAll("\n{3,}", "\n\n").trim();
+        int alnum = 0;
+        for (int i = 0; i < clean.length(); i++) {
+            if (Character.isLetterOrDigit(clean.charAt(i))) alnum++;
+        }
+        if (alnum < 12) {
+            return "[Scanned / Image-Based PDF (" + p.getFileName() + "): no extractable digital text was found. "
+                    + "Open the PDF and use Screen Snip so PROTON Vision can read it directly.]";
+        }
+        return clean.length() > MAX_PLAIN_BYTES ? clean.substring(0, MAX_PLAIN_BYTES) + "\n[... truncated ...]" : clean;
+    }
+
+    private static byte[] inflatePdfStream(byte[] compressed) {
+        if (compressed == null || compressed.length == 0) return null;
+        for (boolean nowrap : new boolean[]{false, true}) {
+            Inflater inf = new Inflater(nowrap);
+            try {
+                inf.setInput(compressed);
+                ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(compressed.length * 4, 262_144));
+                byte[] buf = new byte[4096];
+                while (!inf.finished()) {
+                    int count = inf.inflate(buf);
+                    if (count == 0) {
+                        if (inf.needsInput() || inf.needsDictionary()) break;
+                    } else {
+                        out.write(buf, 0, count);
+                    }
+                    if (out.size() > 4_000_000) break;
+                }
+                if (out.size() > 0) return out.toByteArray();
+            } catch (Throwable ignored) {
+            } finally {
+                inf.end();
+            }
+        }
+        return null;
+    }
+
+    private static String extractPdfTextOperators(String stream) {
+        StringBuilder out = new StringBuilder();
+        int i = 0, n = stream.length();
+        boolean inBt = false;
+        while (i < n) {
+            if (!inBt) {
+                int bt = stream.indexOf("BT", i);
+                if (bt < 0) break;
+                boolean prevOk = bt == 0 || Character.isWhitespace(stream.charAt(bt - 1));
+                boolean nextOk = bt + 2 >= n || Character.isWhitespace(stream.charAt(bt + 2));
+                if (prevOk && nextOk) {
+                    inBt = true;
+                    i = bt + 2;
+                } else {
+                    i = bt + 2;
+                }
+                continue;
+            }
+            char c = stream.charAt(i);
+            if (c == 'E' && i + 1 < n && stream.charAt(i + 1) == 'T'
+                    && (i == 0 || Character.isWhitespace(stream.charAt(i - 1)))
+                    && (i + 2 >= n || Character.isWhitespace(stream.charAt(i + 2)))) {
+                inBt = false;
+                if (out.length() > 0 && out.charAt(out.length() - 1) != '\n') out.append('\n');
+                i += 2;
+                continue;
+            }
+            if (c == '(') {
+                int[] nextIdx = new int[1];
+                String lit = readPdfLiteralString(stream, i, nextIdx);
+                i = nextIdx[0];
+                int look = skipPdfWs(stream, i);
+                if (matchOp(stream, look, "Tj") || matchOp(stream, look, "'") || matchOp(stream, look, "\"")) {
+                    out.append(lit);
+                    if (stream.charAt(look) == '\'' || stream.charAt(look) == '"') out.append('\n');
+                }
+                continue;
+            }
+            if (c == '<' && (i + 1 >= n || stream.charAt(i + 1) != '<')) {
+                int close = stream.indexOf('>', i + 1);
+                if (close > i) {
+                    String hex = readPdfHexString(stream.substring(i + 1, close));
+                    int look = skipPdfWs(stream, close + 1);
+                    if (matchOp(stream, look, "Tj") || matchOp(stream, look, "'")) out.append(hex);
+                    i = close + 1;
+                    continue;
+                }
+            }
+            if (c == '[') {
+                int[] nextIdx = new int[1];
+                String arrTxt = readPdfTjArray(stream, i, nextIdx);
+                int look = skipPdfWs(stream, nextIdx[0]);
+                if (matchOp(stream, look, "TJ")) out.append(arrTxt);
+                i = nextIdx[0];
+                continue;
+            }
+            if (matchOp(stream, i, "Td") || matchOp(stream, i, "TD") || matchOp(stream, i, "T*") || matchOp(stream, i, "Tm")) {
+                if (out.length() > 0 && out.charAt(out.length() - 1) != '\n') out.append('\n');
+                i += 2;
+                continue;
+            }
+            i++;
+        }
+        return out.toString();
+    }
+
+    private static int skipPdfWs(String s, int idx) {
+        while (idx < s.length() && Character.isWhitespace(s.charAt(idx))) idx++;
+        return idx;
+    }
+
+    private static boolean matchOp(String s, int idx, String op) {
+        if (idx < 0 || idx + op.length() > s.length()) return false;
+        if (!s.startsWith(op, idx)) return false;
+        boolean beforeOk = idx == 0 || !Character.isLetterOrDigit(s.charAt(idx - 1));
+        int afterIdx = idx + op.length();
+        boolean afterOk = afterIdx >= s.length() || !Character.isLetterOrDigit(s.charAt(afterIdx));
+        return beforeOk && afterOk;
+    }
+
+    private static String readPdfLiteralString(String s, int startParen, int[] outNext) {
+        StringBuilder sb = new StringBuilder();
+        int i = startParen + 1, n = s.length(), depth = 1;
+        while (i < n && depth > 0) {
+            char c = s.charAt(i);
+            if (c == '\\' && i + 1 < n) {
+                char nx = s.charAt(i + 1);
+                if (nx == 'n') { sb.append('\n'); i += 2; continue; }
+                if (nx == 'r') { sb.append('\r'); i += 2; continue; }
+                if (nx == 't') { sb.append('\t'); i += 2; continue; }
+                if (nx == 'b') { sb.append('\b'); i += 2; continue; }
+                if (nx == 'f') { sb.append('\f'); i += 2; continue; }
+                if (nx == '(' || nx == ')' || nx == '\\') { sb.append(nx); i += 2; continue; }
+                if (nx == '\r' || nx == '\n') { i += 2; continue; }
+                if (nx >= '0' && nx <= '7') {
+                    int end = Math.min(n, i + 4), k = i + 1;
+                    while (k < end && s.charAt(k) >= '0' && s.charAt(k) <= '7') k++;
+                    try { sb.append((char) Integer.parseInt(s.substring(i + 1, k), 8)); } catch (Throwable ignored) {}
+                    i = k;
+                    continue;
+                }
+                sb.append(nx);
+                i += 2;
+                continue;
+            }
+            if (c == '(') depth++;
+            else if (c == ')') {
+                depth--;
+                if (depth == 0) { i++; break; }
+            }
+            sb.append(c);
+            i++;
+        }
+        outNext[0] = i;
+        return sb.toString();
+    }
+
+    private static String readPdfHexString(String hexRaw) {
+        String clean = hexRaw.replaceAll("\\s+", "");
+        if ((clean.length() & 1) == 1) clean += "0";
+        byte[] b = new byte[clean.length() / 2];
+        for (int i = 0; i < b.length; i++) {
+            try { b[i] = (byte) Integer.parseInt(clean.substring(i * 2, i * 2 + 2), 16); }
+            catch (Throwable ignored) { b[i] = 32; }
+        }
+        if (b.length >= 2 && (b[0] & 0xFF) == 0xFE && (b[1] & 0xFF) == 0xFF) {
+            return new String(b, 2, b.length - 2, StandardCharsets.UTF_16BE);
+        }
+        return new String(b, StandardCharsets.ISO_8859_1);
+    }
+
+    private static String readPdfTjArray(String s, int startBr, int[] outNext) {
+        StringBuilder sb = new StringBuilder();
+        int i = startBr + 1, n = s.length();
+        while (i < n) {
+            char c = s.charAt(i);
+            if (c == ']') { i++; break; }
+            if (c == '(') {
+                int[] nxt = new int[1];
+                sb.append(readPdfLiteralString(s, i, nxt));
+                i = nxt[0];
+                continue;
+            }
+            if (c == '<') {
+                int close = s.indexOf('>', i + 1);
+                if (close > i) {
+                    sb.append(readPdfHexString(s.substring(i + 1, close)));
+                    i = close + 1;
+                    continue;
+                }
+            }
+            if (c == '-' || Character.isDigit(c)) {
+                int j = i + 1;
+                while (j < n && (Character.isDigit(s.charAt(j)) || s.charAt(j) == '.')) j++;
+                try {
+                    double kern = Double.parseDouble(s.substring(i, j));
+                    if (kern < -120.0 && sb.length() > 0 && !Character.isWhitespace(sb.charAt(sb.length() - 1))) {
+                        sb.append(' ');
+                    }
+                } catch (Throwable ignored) {}
+                i = j;
+                continue;
+            }
+            i++;
+        }
+        outNext[0] = i;
+        return sb.toString();
+    }
+
+    static FolderSummary readFolder(Path dir, String query) throws IOException {
+        if (dir == null || !Files.isDirectory(dir)) {
+            throw new IOException("Folder not found: " + dir);
+        }
+        List<Path> candidates = new ArrayList<>();
+        try (java.util.stream.Stream<Path> walk = Files.walk(dir, 5)) {
+            walk.filter(p -> {
+                Path rel = dir.relativize(p);
+                for (Path seg : rel) {
+                    if (SKIP_DIRS.contains(seg.toString().toLowerCase(Locale.ROOT))) return false;
+                }
+                if (!Files.isRegularFile(p)) return false;
+                String ext = extOf(p);
+                if (isReadableExt(ext)) return true;
+                try { return ext.isEmpty() && Files.size(p) <= 128_000L; } catch (Throwable ignored) { return false; }
+            }).limit(450).forEach(candidates::add);
+        }
+
+        List<String> terms = new ArrayList<>();
+        if (query != null) {
+            for (String tok : query.toLowerCase(Locale.ROOT).split("[^a-z0-9_.-]+")) {
+                if (tok.length() >= 2 && !STOPWORDS.contains(tok) && !terms.contains(tok)) {
+                    terms.add(tok);
+                }
+            }
+        }
+
+        final class RankedFile {
+            final Path path;
+            final String rel;
+            final String content;
+            final int score;
+            RankedFile(Path path, String rel, String content, int score) {
+                this.path = path; this.rel = rel; this.content = content; this.score = score;
+            }
+        }
+
+        List<RankedFile> ranked = new ArrayList<>();
+        for (Path p : candidates) {
+            String rel = dir.relativize(p).toString().replace('\\', '/');
+            String relLow = rel.toLowerCase(Locale.ROOT);
+            String txt;
+            try { txt = readFile(p, query); }
+            catch (Throwable t) { continue; }
+            if (txt == null || txt.isEmpty()) continue;
+
+            int score = 0;
+            String headLow = (txt.length() > 8000 ? txt.substring(0, 8000) : txt).toLowerCase(Locale.ROOT);
+            for (String term : terms) {
+                if (relLow.contains(term)) score += 14;
+                int idx = 0, hits = 0;
+                while (hits < 8 && (idx = headLow.indexOf(term, idx)) >= 0) {
+                    hits++;
+                    idx += term.length();
+                }
+                score += hits * 3;
+            }
+            if (relLow.equals("readme.md") || relLow.equals("main.java") || relLow.equals("package.json")) score += 4;
+            if (!relLow.contains("/")) score += 2;
+            ranked.add(new RankedFile(p, rel, txt, score));
+        }
+
+        ranked.sort((a, b) -> {
+            int cmp = Integer.compare(b.score, a.score);
+            return cmp != 0 ? cmp : a.rel.compareToIgnoreCase(b.rel);
+        });
+
+        String folderName = dir.getFileName() != null ? dir.getFileName().toString() : dir.toString();
+        StringBuilder sb = new StringBuilder();
+        sb.append("PROJECT FOLDER: ").append(folderName)
+          .append(" (").append(ranked.size()).append(" readable files)\n");
+        sb.append("FILE INDEX:\n");
+        for (int i = 0; i < Math.min(ranked.size(), 40); i++) {
+            sb.append("- ").append(ranked.get(i).rel).append('\n');
+        }
+        sb.append('\n');
+
+        int included = 0;
+        for (RankedFile rf : ranked) {
+            if (sb.length() >= FOLDER_CHAR_CAP - 120) break;
+            String header = "=== FILE: " + rf.rel + " ===\n";
+            int room = FOLDER_CHAR_CAP - sb.length() - header.length() - 24;
+            if (room < 160) break;
+            String body = rf.content.length() > room
+                    ? rf.content.substring(0, room) + "\n[... truncated ...]"
+                    : rf.content;
+            sb.append(header).append(body).append("\n\n");
+            included++;
+        }
+        String text = sb.toString();
+        if (text.length() > FOLDER_CHAR_CAP) text = text.substring(0, FOLDER_CHAR_CAP);
+        return new FolderSummary(ranked.size(), included, folderName, text);
+    }
+}
+
+/* =============================================================== */
+/*  AUTONOMOUS OFFICE & PDF GENERATOR (DocBuilderKit, java.base)   */
+/* =============================================================== */
+
+final class DocBuilderKit {
+    static final class SlideSpec {
+        final String title;
+        final List<String> bullets;
+        SlideSpec(String title, List<String> bullets) {
+            this.title = title == null ? "" : title.trim();
+            this.bullets = bullets == null ? Collections.emptyList() : bullets;
+        }
+    }
+
+    static Path defaultOutputDir() {
+        String home = System.getProperty("user.home", ".");
+        Path desktop = Paths.get(home, "Desktop");
+        if (Files.isDirectory(desktop)) return desktop;
+        Path docs = Paths.get(home, "Documents");
+        if (Files.isDirectory(docs)) return docs;
+        return Paths.get(home);
+    }
+
+    static String sanitizeBaseName(String raw, String fallback) {
+        String s = raw == null ? "" : raw.trim().replaceAll("[\\\\/:*?\"<>|\\r\\n]+", "_");
+        s = s.replaceAll("\\.(docx|xlsx|pptx|pdf)$", "").replaceAll("_+", "_").trim();
+        if (s.isEmpty()) s = fallback;
+        if (s.length() > 64) s = s.substring(0, 64).trim();
+        return s;
+    }
+
+    static Path resolveUniqueOutputPath(Path requestedOrNull, String defaultBase, String ext) throws IOException {
+        String cleanExt = ext.startsWith(".") ? ext.substring(1).toLowerCase(Locale.ROOT) : ext.toLowerCase(Locale.ROOT);
+        Path dir;
+        String base;
+        if (requestedOrNull != null) {
+            if (Files.isDirectory(requestedOrNull)) {
+                dir = requestedOrNull;
+                base = sanitizeBaseName(defaultBase, "PROTON_Document");
+            } else {
+                dir = requestedOrNull.getParent() != null ? requestedOrNull.getParent() : defaultOutputDir();
+                base = sanitizeBaseName(requestedOrNull.getFileName().toString(), defaultBase);
+            }
+        } else {
+            dir = defaultOutputDir();
+            base = sanitizeBaseName(defaultBase, "PROTON_Document");
+        }
+        Files.createDirectories(dir);
+        Path cand = dir.resolve(base + "." + cleanExt);
+        if (!Files.exists(cand)) return cand;
+        for (int n = 2; n < 1000; n++) {
+            Path alt = dir.resolve(base + "_" + n + "." + cleanExt);
+            if (!Files.exists(alt)) return alt;
+        }
+        return dir.resolve(base + "_" + System.currentTimeMillis() + "." + cleanExt);
+    }
+
+    static String xmlEscape(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(s.length() + 16);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') continue;
+            if (c == '&') sb.append("&amp;");
+            else if (c == '<') sb.append("&lt;");
+            else if (c == '>') sb.append("&gt;");
+            else if (c == '"') sb.append("&quot;");
+            else if (c == '\'') sb.append("&apos;");
+            else sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    private static void putZipEntry(ZipOutputStream zos, String name, String xml) throws IOException {
+        zos.putNextEntry(new ZipEntry(name));
+        zos.write(xml.getBytes(StandardCharsets.UTF_8));
+        zos.closeEntry();
+    }
+
+    /* ---------------- 1. WORD (.docx) GENERATOR ---------------- */
+
+    static Path buildDocx(Path out, String title, String markdownContent) throws IOException {
+        Path dest = out != null ? out : resolveUniqueOutputPath(null, title, "docx");
+        if (dest.getParent() != null) Files.createDirectories(dest.getParent());
+
+        String contentTypes = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n"
+                + "  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n"
+                + "  <Default Extension=\"xml\" ContentType=\"application/xml\"/>\n"
+                + "  <Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\n"
+                + "  <Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>\n"
+                + "</Types>";
+
+        String rootRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
+                + "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>\n"
+                + "</Relationships>";
+
+        String docRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
+                + "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\n"
+                + "</Relationships>";
+
+        String styles = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\n"
+                + "  <w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\">\n"
+                + "    <w:name w:val=\"Normal\"/>\n"
+                + "    <w:pPr><w:spacing w:after=\"140\" w:line=\"276\" w:lineRule=\"auto\"/></w:pPr>\n"
+                + "    <w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\"/><w:color w:val=\"1F2937\"/><w:sz w:val=\"22\"/></w:rPr>\n"
+                + "  </w:style>\n"
+                + "  <w:style w:type=\"paragraph\" w:styleId=\"Title\">\n"
+                + "    <w:name w:val=\"Title\"/>\n"
+                + "    <w:pPr><w:spacing w:after=\"180\"/></w:pPr>\n"
+                + "    <w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\"/><w:b/><w:color w:val=\"0F172A\"/><w:sz w:val=\"44\"/></w:rPr>\n"
+                + "  </w:style>\n"
+                + "  <w:style w:type=\"paragraph\" w:styleId=\"Heading1\">\n"
+                + "    <w:name w:val=\"heading 1\"/>\n"
+                + "    <w:pPr><w:spacing w:before=\"260\" w:after=\"100\"/></w:pPr>\n"
+                + "    <w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\"/><w:b/><w:color w:val=\"0F172A\"/><w:sz w:val=\"34\"/></w:rPr>\n"
+                + "  </w:style>\n"
+                + "  <w:style w:type=\"paragraph\" w:styleId=\"Heading2\">\n"
+                + "    <w:name w:val=\"heading 2\"/>\n"
+                + "    <w:pPr><w:spacing w:before=\"220\" w:after=\"80\"/></w:pPr>\n"
+                + "    <w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\"/><w:b/><w:color w:val=\"1E3A8A\"/><w:sz w:val=\"28\"/></w:rPr>\n"
+                + "  </w:style>\n"
+                + "  <w:style w:type=\"paragraph\" w:styleId=\"Heading3\">\n"
+                + "    <w:name w:val=\"heading 3\"/>\n"
+                + "    <w:pPr><w:spacing w:before=\"160\" w:after=\"60\"/></w:pPr>\n"
+                + "    <w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\"/><w:b/><w:color w:val=\"334155\"/><w:sz w:val=\"24\"/></w:rPr>\n"
+                + "  </w:style>\n"
+                + "</w:styles>";
+
+        StringBuilder body = new StringBuilder();
+        String md = markdownContent == null ? "" : markdownContent.replace("\r\n", "\n");
+        String[] lines = md.split("\n", -1);
+        String cleanTitle = title == null ? "" : title.trim();
+        boolean firstLineHasTitle = lines.length > 0 && lines[0].trim().startsWith("# ");
+        if (!cleanTitle.isEmpty() && !firstLineHasTitle) {
+            body.append("<w:p><w:pPr><w:pStyle w:val=\"Title\"/></w:pPr><w:r><w:t xml:space=\"preserve\">")
+                .append(xmlEscape(cleanTitle)).append("</w:t></w:r></w:p>\n");
+        }
+
+        int i = 0;
+        while (i < lines.length) {
+            String raw = lines[i];
+            String t = raw.trim();
+            if (t.isEmpty()) { i++; continue; }
+
+            // Markdown Table block -> native bordered <w:tbl>
+            if (t.startsWith("|") && t.contains("|")) {
+                List<List<String>> tableRows = new ArrayList<>();
+                while (i < lines.length && lines[i].trim().startsWith("|")) {
+                    String rLine = lines[i].trim();
+                    if (!isMdSeparatorRow(rLine)) {
+                        tableRows.add(splitMdRow(rLine));
+                    }
+                    i++;
+                }
+                if (!tableRows.isEmpty()) body.append(buildDocxTable(tableRows));
+                continue;
+            }
+
+            if (t.startsWith("### ")) {
+                body.append(docxStyledPara("Heading3", t.substring(4).trim().replace("**", "")));
+            } else if (t.startsWith("## ")) {
+                body.append(docxStyledPara("Heading2", t.substring(3).trim().replace("**", "")));
+            } else if (t.startsWith("# ")) {
+                body.append(docxStyledPara("Heading1", t.substring(2).trim().replace("**", "")));
+            } else if (t.matches("^(?:[-*+]|\\u2022)\\s+.*")) {
+                String bTxt = t.replaceFirst("^(?:[-*+]|\\u2022)\\s+", "");
+                body.append("<w:p><w:pPr><w:ind w:left=\"420\" w:hanging=\"220\"/><w:spacing w:after=\"80\"/></w:pPr>")
+                    .append("<w:r><w:t xml:space=\"preserve\">\u2022  </w:t></w:r>")
+                    .append(docxInlineRuns(bTxt, false))
+                    .append("</w:p>\n");
+            } else if (t.matches("^\\d+[.)]\\s+.*")) {
+                body.append("<w:p><w:pPr><w:ind w:left=\"420\" w:hanging=\"260\"/><w:spacing w:after=\"80\"/></w:pPr>")
+                    .append(docxInlineRuns(t, false))
+                    .append("</w:p>\n");
+            } else {
+                body.append("<w:p>").append(docxInlineRuns(t, false)).append("</w:p>\n");
+            }
+            i++;
+        }
+
+        String documentXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\n"
+                + "  <w:body>\n"
+                + body
+                + "    <w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\"/></w:sectPr>\n"
+                + "  </w:body>\n"
+                + "</w:document>";
+
+        try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(dest)))) {
+            putZipEntry(zos, "[Content_Types].xml", contentTypes);
+            putZipEntry(zos, "_rels/.rels", rootRels);
+            putZipEntry(zos, "word/_rels/document.xml.rels", docRels);
+            putZipEntry(zos, "word/styles.xml", styles);
+            putZipEntry(zos, "word/document.xml", documentXml);
+        }
+        return dest;
+    }
+
+    private static String docxStyledPara(String styleId, String text) {
+        return "<w:p><w:pPr><w:pStyle w:val=\"" + styleId + "\"/></w:pPr><w:r><w:t xml:space=\"preserve\">"
+                + xmlEscape(text) + "</w:t></w:r></w:p>\n";
+    }
+
+    private static String docxInlineRuns(String text, boolean forceBold) {
+        StringBuilder sb = new StringBuilder();
+        int pos = 0;
+        String s = text == null ? "" : text;
+        while (pos < s.length()) {
+            int st = s.indexOf("**", pos);
+            if (st < 0) {
+                sb.append(docxRun(s.substring(pos), forceBold));
+                break;
+            }
+            if (st > pos) sb.append(docxRun(s.substring(pos, st), forceBold));
+            int en = s.indexOf("**", st + 2);
+            if (en < 0) {
+                sb.append(docxRun(s.substring(st), forceBold));
+                break;
+            }
+            sb.append(docxRun(s.substring(st + 2, en), true));
+            pos = en + 2;
+        }
+        return sb.toString();
+    }
+
+    private static String docxRun(String text, boolean bold) {
+        return "<w:r>" + (bold ? "<w:rPr><w:b/></w:rPr>" : "")
+                + "<w:t xml:space=\"preserve\">" + xmlEscape(text) + "</w:t></w:r>";
+    }
+
+    private static boolean isMdSeparatorRow(String row) {
+        return row.matches("^\\|(?:\\s*:?-{2,}:?\\s*\\|)+$");
+    }
+
+    private static List<String> splitMdRow(String row) {
+        String work = row.trim();
+        if (work.startsWith("|")) work = work.substring(1);
+        if (work.endsWith("|")) work = work.substring(0, work.length() - 1);
+        String[] raw = work.split("\\|", -1);
+        List<String> out = new ArrayList<>();
+        for (String c : raw) out.add(c.trim());
+        return out;
+    }
+
+    private static String buildDocxTable(List<List<String>> rows) {
+        int cols = 0;
+        for (List<String> r : rows) cols = Math.max(cols, r.size());
+        if (cols == 0) return "";
+        int colW = Math.max(1200, 9360 / cols);
+        StringBuilder sb = new StringBuilder();
+        sb.append("<w:tbl><w:tblPr><w:tblW w:w=\"9360\" w:type=\"dxa\"/>")
+          .append("<w:tblBorders>")
+          .append("<w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"CBD5E1\"/>")
+          .append("<w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"CBD5E1\"/>")
+          .append("<w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"CBD5E1\"/>")
+          .append("<w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"CBD5E1\"/>")
+          .append("<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E2E8F0\"/>")
+          .append("<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E2E8F0\"/>")
+          .append("</w:tblBorders></w:tblPr>");
+        for (int r = 0; r < rows.size(); r++) {
+            List<String> row = rows.get(r);
+            boolean hdr = r == 0;
+            sb.append("<w:tr>");
+            for (int c = 0; c < cols; c++) {
+                String cell = c < row.size() ? row.get(c) : "";
+                sb.append("<w:tc><w:tcPr><w:tcW w:w=\"").append(colW).append("\" w:type=\"dxa\"/>");
+                if (hdr) sb.append("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"E2E8F0\"/>");
+                sb.append("<w:tcMar><w:top w:w=\"80\" w:type=\"dxa\"/><w:bottom w:w=\"80\" w:type=\"dxa\"/><w:left w:w=\"120\" w:type=\"dxa\"/><w:right w:w=\"120\" w:type=\"dxa\"/></w:tcMar></w:tcPr>");
+                sb.append("<w:p><w:pPr><w:spacing w:after=\"0\"/></w:pPr>")
+                  .append(docxInlineRuns(cell, hdr))
+                  .append("</w:p></w:tc>");
+            }
+            sb.append("</w:tr>");
+        }
+        sb.append("</w:tbl><w:p/>\n");
+        return sb.toString();
+    }
+
+    /* ---------------- 2. EXCEL (.xlsx) GENERATOR ---------------- */
+
+    private static String xlsxColName(int colIdx) {
+        StringBuilder sb = new StringBuilder();
+        int n = colIdx + 1;
+        while (n > 0) {
+            int rem = (n - 1) % 26;
+            sb.append((char) ('A' + rem));
+            n = (n - 1) / 26;
+        }
+        return sb.reverse().toString();
+    }
+
+    private static boolean isNumericCell(String v) {
+        return v != null && v.matches("^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$");
+    }
+
+    static Path buildXlsx(Path out, String sheetName, List<List<String>> rows) throws IOException {
+        Path dest = out != null ? out : resolveUniqueOutputPath(null, sheetName, "xlsx");
+        if (dest.getParent() != null) Files.createDirectories(dest.getParent());
+
+        String cleanSheet = sanitizeBaseName(sheetName, "Sheet1").replaceAll("[\\[\\]\\*/\\\\?:]+", " ").trim();
+        if (cleanSheet.length() > 31) cleanSheet = cleanSheet.substring(0, 31).trim();
+        if (cleanSheet.isEmpty()) cleanSheet = "Sheet1";
+
+        String contentTypes = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n"
+                + "  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n"
+                + "  <Default Extension=\"xml\" ContentType=\"application/xml\"/>\n"
+                + "  <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\n"
+                + "  <Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\n"
+                + "  <Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\n"
+                + "</Types>";
+
+        String rootRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
+                + "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\n"
+                + "</Relationships>";
+
+        String wbRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
+                + "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\n"
+                + "  <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\n"
+                + "</Relationships>";
+
+        String workbook = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
+                + "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\n"
+                + "  <sheets><sheet name=\"" + xmlEscape(cleanSheet) + "\" sheetId=\"1\" r:id=\"rId1\"/></sheets>\n"
+                + "  <calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/>\n"
+                + "</workbook>";
+
+        String styles = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n"
+                + "  <fonts count=\"2\">"
+                + "<font><sz val=\"11\"/><color rgb=\"FF1F2937\"/><name val=\"Calibri\"/></font>"
+                + "<font><b/><sz val=\"11\"/><color rgb=\"FF0F172A\"/><name val=\"Calibri\"/></font>"
+                + "</fonts>\n"
+                + "  <fills count=\"3\">"
+                + "<fill><patternFill patternType=\"none\"/></fill>"
+                + "<fill><patternFill patternType=\"gray125\"/></fill>"
+                + "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFE2E8F0\"/><bgColor indexed=\"64\"/></patternFill></fill>"
+                + "</fills>\n"
+                + "  <borders count=\"2\">"
+                + "<border><left/><right/><top/><bottom/><diagonal/></border>"
+                + "<border><left style=\"thin\"><color rgb=\"FFCBD5E1\"/></left><right style=\"thin\"><color rgb=\"FFCBD5E1\"/></right><top style=\"thin\"><color rgb=\"FFCBD5E1\"/></top><bottom style=\"thin\"><color rgb=\"FFCBD5E1\"/></bottom><diagonal/></border>"
+                + "</borders>\n"
+                + "  <cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>\n"
+                + "  <cellXfs count=\"3\">"
+                + "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
+                + "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\"/>"
+                + "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\"/>"
+                + "</cellXfs>\n"
+                + "</styleSheet>";
+
+        int maxCols = 1;
+        List<List<String>> safeRows = rows != null ? rows : Collections.emptyList();
+        for (List<String> r : safeRows) maxCols = Math.max(maxCols, r.size());
+        int[] colWidths = new int[maxCols];
+        Arrays.fill(colWidths, 12);
+        for (List<String> r : safeRows) {
+            for (int c = 0; c < r.size(); c++) {
+                String v = r.get(c) == null ? "" : r.get(c);
+                colWidths[c] = Math.min(48, Math.max(colWidths[c], v.length() + 4));
+            }
+        }
+
+        StringBuilder sheet = new StringBuilder();
+        sheet.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
+             .append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n")
+             .append("  <cols>");
+        for (int c = 0; c < maxCols; c++) {
+            sheet.append("<col min=\"").append(c + 1).append("\" max=\"").append(c + 1)
+                 .append("\" width=\"").append(colWidths[c]).append("\" customWidth=\"1\"/>");
+        }
+        sheet.append("</cols>\n  <sheetData>\n");
+        for (int r = 0; r < safeRows.size(); r++) {
+            List<String> row = safeRows.get(r);
+            sheet.append("    <row r=\"").append(r + 1).append("\">");
+            int styleIdx = (r == 0) ? 1 : 2;
+            for (int c = 0; c < row.size(); c++) {
+                String raw = row.get(c) == null ? "" : row.get(c).trim();
+                String ref = xlsxColName(c) + (r + 1);
+                if (raw.startsWith("=") && raw.length() > 1) {
+                    sheet.append("<c r=\"").append(ref).append("\" s=\"").append(styleIdx).append("\"><f>")
+                         .append(xmlEscape(raw.substring(1))).append("</f></c>");
+                } else if (isNumericCell(raw)) {
+                    sheet.append("<c r=\"").append(ref).append("\" t=\"n\" s=\"").append(styleIdx).append("\"><v>")
+                         .append(xmlEscape(raw)).append("</v></c>");
+                } else {
+                    sheet.append("<c r=\"").append(ref).append("\" t=\"inlineStr\" s=\"").append(styleIdx)
+                         .append("\"><is><t xml:space=\"preserve\">").append(xmlEscape(raw)).append("</t></is></c>");
+                }
+            }
+            sheet.append("</row>\n");
+        }
+        sheet.append("  </sheetData>\n</worksheet>");
+
+        try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(dest)))) {
+            putZipEntry(zos, "[Content_Types].xml", contentTypes);
+            putZipEntry(zos, "_rels/.rels", rootRels);
+            putZipEntry(zos, "xl/_rels/workbook.xml.rels", wbRels);
+            putZipEntry(zos, "xl/workbook.xml", workbook);
+            putZipEntry(zos, "xl/styles.xml", styles);
+            putZipEntry(zos, "xl/worksheets/sheet1.xml", sheet.toString());
+        }
+        return dest;
+    }
+
+    /* ---------------- 3. POWERPOINT (.pptx) GENERATOR ---------------- */
+
+    static Path buildPptx(Path out, String deckTitle, List<SlideSpec> slides) throws IOException {
+        Path dest = out != null ? out : resolveUniqueOutputPath(null, deckTitle, "pptx");
+        if (dest.getParent() != null) Files.createDirectories(dest.getParent());
+
+        List<SlideSpec> deck = new ArrayList<>();
+        if (slides != null && !slides.isEmpty()) {
+            deck.addAll(slides);
+        } else {
+            deck.add(new SlideSpec(deckTitle == null || deckTitle.isEmpty() ? "Presentation" : deckTitle,
+                    Collections.singletonList("Generated by PROTON AI")));
+        }
+
+        StringBuilder ctSlides = new StringBuilder();
+        StringBuilder presRels = new StringBuilder();
+        StringBuilder sldIds = new StringBuilder();
+        for (int i = 0; i < deck.size(); i++) {
+            int n = i + 1;
+            ctSlides.append("  <Override PartName=\"/ppt/slides/slide").append(n)
+                    .append(".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>\n");
+            presRels.append("  <Relationship Id=\"rId").append(i + 3)
+                    .append("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide")
+                    .append(n).append(".xml\"/>\n");
+            sldIds.append("<p:sldId id=\"").append(256 + i).append("\" r:id=\"rId").append(i + 3).append("\"/>");
+        }
+
+        String contentTypes = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n"
+                + "  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n"
+                + "  <Default Extension=\"xml\" ContentType=\"application/xml\"/>\n"
+                + "  <Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\n"
+                + "  <Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>\n"
+                + "  <Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>\n"
+                + "  <Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>\n"
+                + ctSlides
+                + "</Types>";
+
+        String rootRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
+                + "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"ppt/presentation.xml\"/>\n"
+                + "</Relationships>";
+
+        String presRelsXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
+                + "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/>\n"
+                + "  <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"theme/theme1.xml\"/>\n"
+                + presRels
+                + "</Relationships>";
+
+        String presentationXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<p:presentation xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+                + "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+                + "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">\n"
+                + "  <p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>\n"
+                + "  <p:sldIdLst>" + sldIds + "</p:sldIdLst>\n"
+                + "  <p:sldSz cx=\"12192000\" cy=\"6858000\" type=\"screen16x9\"/>\n"
+                + "  <p:notesSz cx=\"6858000\" cy=\"9144000\"/>\n"
+                + "</p:presentation>";
+
+        String masterRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
+                + "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\n"
+                + "  <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"../theme/theme1.xml\"/>\n"
+                + "</Relationships>";
+
+        String masterXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<p:sldMaster xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+                + "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+                + "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">\n"
+                + "  <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>"
+                + "<p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>"
+                + "</p:spTree></p:cSld>\n"
+                + "  <p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>\n"
+                + "  <p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/></p:sldLayoutIdLst>\n"
+                + "</p:sldMaster>";
+
+        String layoutRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
+                + "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"../slideMasters/slideMaster1.xml\"/>\n"
+                + "</Relationships>";
+
+        String layoutXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<p:sldLayout xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+                + "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+                + "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" type=\"blank\" preserve=\"1\">\n"
+                + "  <p:cSld name=\"Blank\"><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>"
+                + "<p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>"
+                + "</p:spTree></p:cSld>\n"
+                + "</p:sldLayout>";
+
+        String themeXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"PROTON Theme\">\n"
+                + "  <a:themeElements>\n"
+                + "    <a:clrScheme name=\"PROTON\">\n"
+                + "      <a:dk1><a:srgbClr val=\"0F172A\"/></a:dk1><a:lt1><a:srgbClr val=\"F8FAFC\"/></a:lt1>\n"
+                + "      <a:dk2><a:srgbClr val=\"1E293B\"/></a:dk2><a:lt2><a:srgbClr val=\"E2E8F0\"/></a:lt2>\n"
+                + "      <a:accent1><a:srgbClr val=\"38BDF8\"/></a:accent1><a:accent2><a:srgbClr val=\"6366F1\"/></a:accent2>\n"
+                + "      <a:accent3><a:srgbClr val=\"34D399\"/></a:accent3><a:accent4><a:srgbClr val=\"F59E0B\"/></a:accent4>\n"
+                + "      <a:accent5><a:srgbClr val=\"A855F7\"/></a:accent5><a:accent6><a:srgbClr val=\"EC4899\"/></a:accent6>\n"
+                + "      <a:hlink><a:srgbClr val=\"38BDF8\"/></a:hlink><a:folHlink><a:srgbClr val=\"818CF8\"/></a:folHlink>\n"
+                + "    </a:clrScheme>\n"
+                + "    <a:fontScheme name=\"Office\"><a:majorFont><a:latin typeface=\"Calibri\"/></a:majorFont><a:minorFont><a:latin typeface=\"Calibri\"/></a:minorFont></a:fontScheme>\n"
+                + "    <a:fmtScheme name=\"Office\"><a:fillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme>\n"
+                + "  </a:themeElements>\n"
+                + "</a:theme>";
+
+        String slideRelXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
+                + "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\n"
+                + "</Relationships>";
+
+        try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(dest)))) {
+            putZipEntry(zos, "[Content_Types].xml", contentTypes);
+            putZipEntry(zos, "_rels/.rels", rootRels);
+            putZipEntry(zos, "ppt/_rels/presentation.xml.rels", presRelsXml);
+            putZipEntry(zos, "ppt/presentation.xml", presentationXml);
+            putZipEntry(zos, "ppt/slideMasters/_rels/slideMaster1.xml.rels", masterRels);
+            putZipEntry(zos, "ppt/slideMasters/slideMaster1.xml", masterXml);
+            putZipEntry(zos, "ppt/slideLayouts/_rels/slideLayout1.xml.rels", layoutRels);
+            putZipEntry(zos, "ppt/slideLayouts/slideLayout1.xml", layoutXml);
+            putZipEntry(zos, "ppt/theme/theme1.xml", themeXml);
+            for (int i = 0; i < deck.size(); i++) {
+                int n = i + 1;
+                putZipEntry(zos, "ppt/slides/_rels/slide" + n + ".xml.rels", slideRelXml);
+                putZipEntry(zos, "ppt/slides/slide" + n + ".xml", buildSlideXml(deck.get(i), n, deck.size()));
+            }
+        }
+        return dest;
+    }
+
+    private static String buildSlideXml(SlideSpec sp, int idx, int total) {
+        StringBuilder bulletsXml = new StringBuilder();
+        int bulletSz = sp.bullets.size() > 6 ? 1700 : 1950;
+        for (String b : sp.bullets) {
+            if (b == null || b.trim().isEmpty()) continue;
+            bulletsXml.append("<a:p><a:pPr marL=\"342900\" indent=\"-342900\"><a:spcBef><a:spcPts val=\"1000\"/></a:spcBef>"
+                    + "<a:buClr><a:srgbClr val=\"38BDF8\"/></a:buClr><a:buChar char=\"\u2022\"/></a:pPr>"
+                    + "<a:r><a:rPr lang=\"en-US\" sz=\"").append(bulletSz)
+                    .append("\" dirty=\"0\"><a:solidFill><a:srgbClr val=\"E2E8F0\"/></a:solidFill></a:rPr>"
+                    + "<a:t>").append(xmlEscape(b.trim().replace("**", ""))).append("</a:t></a:r></a:p>");
+        }
+        if (bulletsXml.length() == 0) {
+            bulletsXml.append("<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1800\"><a:solidFill><a:srgbClr val=\"94A3B8\"/></a:solidFill></a:rPr>"
+                    + "<a:t>Generated by PROTON AI</a:t></a:r></a:p>");
+        }
+        int titleSz = (idx == 1) ? 3400 : 2800;
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+                + "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+                + "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">\n"
+                + "  <p:cSld>\n"
+                + "    <p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"0F172A\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>\n"
+                + "    <p:spTree>\n"
+                + "      <p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>\n"
+                + "      <p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>\n"
+                + "      <p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Accent\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"
+                + "<p:spPr><a:xfrm><a:off x=\"685800\" y=\"457200\"/><a:ext cx=\"1371600\" cy=\"73152\"/></a:xfrm>"
+                + "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val=\"38BDF8\"/></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr></p:sp>\n"
+                + "      <p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Title\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>"
+                + "<p:spPr><a:xfrm><a:off x=\"685800\" y=\"640080\"/><a:ext cx=\"10820400\" cy=\"1097280\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr>"
+                + "<p:txBody><a:bodyPr wrap=\"square\"/><a:lstStyle/><a:p><a:r><a:rPr lang=\"en-US\" sz=\"" + titleSz + "\" b=\"1\" dirty=\"0\">"
+                + "<a:solidFill><a:srgbClr val=\"F8FAFC\"/></a:solidFill></a:rPr><a:t>" + xmlEscape(sp.title) + "</a:t></a:r></a:p></p:txBody></p:sp>\n"
+                + "      <p:sp><p:nvSpPr><p:cNvPr id=\"4\" name=\"Body\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>"
+                + "<p:spPr><a:xfrm><a:off x=\"685800\" y=\"1920240\"/><a:ext cx=\"10820400\" cy=\"4206240\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr>"
+                + "<p:txBody><a:bodyPr wrap=\"square\"/><a:lstStyle/>" + bulletsXml + "</p:txBody></p:sp>\n"
+                + "      <p:sp><p:nvSpPr><p:cNvPr id=\"5\" name=\"Footer\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>"
+                + "<p:spPr><a:xfrm><a:off x=\"685800\" y=\"6263640\"/><a:ext cx=\"10820400\" cy=\"365760\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr>"
+                + "<p:txBody><a:bodyPr wrap=\"square\"/><a:lstStyle/><a:p><a:pPr algn=\"r\"/><a:r><a:rPr lang=\"en-US\" sz=\"1050\"><a:solidFill><a:srgbClr val=\"64748B\"/></a:solidFill></a:rPr>"
+                + "<a:t>" + xmlEscape(main.APP_NAME + " \u00B7 Slide " + idx + " of " + total) + "</a:t></a:r></a:p></p:txBody></p:sp>\n"
+                + "    </p:spTree>\n"
+                + "  </p:cSld>\n"
+                + "</p:sld>";
+    }
+
+    /* ---------------- 4. NATIVE PDF 1.4 GENERATOR ---------------- */
+
+    private static String pdfSafeText(String s) {
+        if (s == null) return "";
+        String t = s.replace('\u2022', '-')
+                .replace('\u2014', '-').replace('\u2013', '-')
+                .replace('\u2018', '\'').replace('\u2019', '\'')
+                .replace('\u201C', '"').replace('\u201D', '"')
+                .replace('\u2026', '.').replace('\t', ' ');
+        StringBuilder sb = new StringBuilder(t.length());
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c >= 32 && c <= 255) sb.append(c);
+            else if (c > 255) sb.append(' ');
+        }
+        return sb.toString();
+    }
+
+    private static String pdfEscape(String s) {
+        String safe = pdfSafeText(s);
+        return safe.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)");
+    }
+
+    private static List<String> wrapPdfLine(String text, float fontSize, float maxWidthPt) {
+        List<String> out = new ArrayList<>();
+        String t = pdfSafeText(text).trim();
+        if (t.isEmpty()) { out.add(""); return out; }
+        float avgCharW = fontSize * 0.50f;
+        int maxChars = Math.max(24, (int) (maxWidthPt / avgCharW));
+        while (t.length() > maxChars) {
+            int cut = t.lastIndexOf(' ', maxChars);
+            if (cut <= 0) cut = maxChars;
+            out.add(t.substring(0, cut).trim());
+            t = t.substring(cut).trim();
+        }
+        if (!t.isEmpty()) out.add(t);
+        return out;
+    }
+
+    static Path buildPdf(Path out, String title, String content) throws IOException {
+        Path dest = out != null ? out : resolveUniqueOutputPath(null, title, "pdf");
+        if (dest.getParent() != null) Files.createDirectories(dest.getParent());
+
+        List<String> pageStreams = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        final float marginX = 54f, maxW = 504f, topY = 738f, bottomY = 64f;
+        float[] yRef = {topY};
+
+        Runnable finishPage = () -> {
+            pageStreams.add(cur.toString());
+            cur.setLength(0);
+            yRef[0] = topY;
+        };
+
+        String md = content == null ? "" : content.replace("\r\n", "\n");
+        String[] rawLines = md.split("\n", -1);
+        String cleanTitle = title == null ? "" : title.trim();
+        boolean firstHasH1 = rawLines.length > 0 && rawLines[0].trim().startsWith("# ");
+        if (!cleanTitle.isEmpty() && !firstHasH1) {
+            for (String wl : wrapPdfLine(cleanTitle, 18f, maxW)) {
+                cur.append(String.format(Locale.US, "BT /F2 18 Tf 0.06 0.09 0.16 rg %.1f %.1f Td (%s) Tj ET\n",
+                        marginX, yRef[0], pdfEscape(wl)));
+                yRef[0] -= 24f;
+            }
+            cur.append(String.format(Locale.US, "0.22 0.74 0.97 RG 1.2 w %.1f %.1f m %.1f %.1f l S\n",
+                    marginX, yRef[0] + 8f, marginX + maxW, yRef[0] + 8f));
+            yRef[0] -= 10f;
+        }
+
+        for (String raw : rawLines) {
+            String t = raw.trim();
+            if (t.isEmpty()) {
+                yRef[0] -= 8f;
+                if (yRef[0] < bottomY) finishPage.run();
+                continue;
+            }
+            String font = "/F1";
+            float sz = 10.5f;
+            float lead = 15f;
+            float indent = 0f;
+            String text = t;
+
+            if (t.startsWith("### ")) {
+                font = "/F2"; sz = 12f; lead = 17f; yRef[0] -= 4f;
+                text = t.substring(4).trim().replace("**", "");
+            } else if (t.startsWith("## ")) {
+                font = "/F2"; sz = 14f; lead = 19f; yRef[0] -= 8f;
+                text = t.substring(3).trim().replace("**", "");
+            } else if (t.startsWith("# ")) {
+                font = "/F2"; sz = 17f; lead = 23f; yRef[0] -= 6f;
+                text = t.substring(2).trim().replace("**", "");
+            } else if (t.startsWith("|") && isMdSeparatorRow(t)) {
+                continue;
+            } else if (t.startsWith("|")) {
+                List<String> cols = splitMdRow(t);
+                text = String.join("   |   ", cols).replace("**", "");
+                sz = 9.5f; lead = 14f;
+            } else if (t.matches("^(?:[-*+]|\\u2022)\\s+.*")) {
+                indent = 12f;
+                text = "-  " + t.replaceFirst("^(?:[-*+]|\\u2022)\\s+", "").replace("**", "");
+            } else {
+                text = t.replace("**", "");
+            }
+
+            List<String> wrapped = wrapPdfLine(text, sz, maxW - indent);
+            for (String wl : wrapped) {
+                if (yRef[0] - lead < bottomY) finishPage.run();
+                cur.append(String.format(Locale.US, "BT %s %.1f Tf 0.12 0.16 0.23 rg %.1f %.1f Td (%s) Tj ET\n",
+                        font, sz, marginX + indent, yRef[0], pdfEscape(wl)));
+                yRef[0] -= lead;
+            }
+        }
+        if (cur.length() > 0 || pageStreams.isEmpty()) finishPage.run();
+
+        int totalPages = pageStreams.size();
+        for (int p = 0; p < totalPages; p++) {
+            String footer = String.format(Locale.US,
+                    "BT /F1 8.5 Tf 0.45 0.50 0.58 rg 54.0 34.0 Td (%s) Tj ET\n",
+                    pdfEscape(main.APP_NAME + "  -  Page " + (p + 1) + " of " + totalPages));
+            pageStreams.set(p, pageStreams.get(p) + footer);
+        }
+
+        // Write valid PDF 1.4 binary with exact byte-offset xref table
+        ByteArrayOutputStream pdf = new ByteArrayOutputStream(8192);
+        pdf.write("%PDF-1.4\n%\u00E2\u00E3\u00CF\u00D3\n".getBytes(StandardCharsets.ISO_8859_1));
+        int objCount = 4 + totalPages * 2;
+        long[] offsets = new long[objCount + 1];
+
+        StringBuilder kids = new StringBuilder();
+        for (int p = 0; p < totalPages; p++) {
+            int pageObj = 5 + p * 2;
+            if (p > 0) kids.append(' ');
+            kids.append(pageObj).append(" 0 R");
+        }
+
+        writePdfObj(pdf, offsets, 1, "<< /Type /Catalog /Pages 2 0 R >>");
+        writePdfObj(pdf, offsets, 2, "<< /Type /Pages /Kids [ " + kids + " ] /Count " + totalPages + " >>");
+        writePdfObj(pdf, offsets, 3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+        writePdfObj(pdf, offsets, 4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
+
+        for (int p = 0; p < totalPages; p++) {
+            int pageObj = 5 + p * 2;
+            int contentObj = 6 + p * 2;
+            byte[] streamBytes = pageStreams.get(p).getBytes(StandardCharsets.ISO_8859_1);
+            writePdfObj(pdf, offsets, pageObj,
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents " + contentObj + " 0 R >>");
+            offsets[contentObj] = pdf.size();
+            pdf.write((contentObj + " 0 obj\n<< /Length " + streamBytes.length + " >>\nstream\n")
+                    .getBytes(StandardCharsets.ISO_8859_1));
+            pdf.write(streamBytes);
+            pdf.write("\nendstream\nendobj\n".getBytes(StandardCharsets.ISO_8859_1));
+        }
+
+        long xrefStart = pdf.size();
+        StringBuilder xref = new StringBuilder();
+        xref.append("xref\n0 ").append(objCount + 1).append('\n');
+        xref.append("0000000000 65535 f \n");
+        for (int id = 1; id <= objCount; id++) {
+            xref.append(String.format(Locale.US, "%010d 00000 n \n", offsets[id]));
+        }
+        xref.append("trailer\n<< /Size ").append(objCount + 1).append(" /Root 1 0 R >>\n");
+        xref.append("startxref\n").append(xrefStart).append("\n%%EOF\n");
+        pdf.write(xref.toString().getBytes(StandardCharsets.ISO_8859_1));
+
+        Files.write(dest, pdf.toByteArray());
+        return dest;
+    }
+
+    private static void writePdfObj(ByteArrayOutputStream pdf, long[] offsets, int id, String dict) throws IOException {
+        offsets[id] = pdf.size();
+        pdf.write((id + " 0 obj\n" + dict + "\nendobj\n").getBytes(StandardCharsets.ISO_8859_1));
     }
 }
 
@@ -25878,6 +28322,18 @@ class Brain {
     volatile boolean ideActive = false;
     volatile boolean lastReplyWasActionOrLocal = false;
 
+    static final class GeneratedFileInfo {
+        final File file;
+        final String formatBadge;
+        final String summary;
+        GeneratedFileInfo(File file, String formatBadge, String summary) {
+            this.file = file;
+            this.formatBadge = formatBadge;
+            this.summary = summary == null ? "" : summary;
+        }
+    }
+    volatile GeneratedFileInfo lastGeneratedFile = null;
+
     void disposeIde() {
         ProtonIDE w = codeIde;
         codeIde = null;
@@ -27436,13 +29892,27 @@ class Brain {
         sb.append("ATTACHED FILES:\n");
         for (Attachment a : files) {
             if (a.isImage) continue;
+            if (a.isDirectory && a.file != null) {
+                try {
+                    DocReaderKit.FolderSummary fs = DocReaderKit.readFolder(a.file.toPath(), userText);
+                    sb.append("--- FOLDER: ").append(fs.folderName)
+                      .append(" (").append(fs.includedFiles).append("/").append(fs.totalReadableFiles)
+                      .append(" files included) ---\n")
+                      .append(fs.contextText)
+                      .append("\n--- END FOLDER ---\n\n");
+                    continue;
+                } catch (Throwable ignored) {}
+            }
             sb.append("--- FILE: ").append(a.name).append(" (").append(a.ext).append(") ---\n");
             if (a.textContent != null) sb.append(a.textContent);
             if (a.truncated) sb.append("\n[... truncated at 120 KB ...]");
             sb.append("\n--- END FILE ---\n\n");
         }
-        sb.append("USER REQUEST: ").append(userText == null ? "" : userText.trim());
-        return sb.toString();
+        String q = (userText == null || userText.trim().isEmpty())
+                ? "Summarize and explain the attached content." : userText.trim();
+        sb.append("USER REQUEST: ").append(q);
+        String out = sb.toString();
+        return out.length() > 28_000 ? (out.substring(0, 28_000) + "\n[... truncated ...]") : out;
     }
 
     private static String compactAttachmentSummary(List<Attachment> atts, String userText) {
@@ -27713,6 +30183,7 @@ class Brain {
         synchronized (planLock) {
             final GlobalHotkeyHook.WindowContext prevWin = activeWindowCtx;
             activeWindowCtx = windowCtx;
+            lastGeneratedFile = null;
             try {
             log("user: " + userText
                     + (attachments != null && !attachments.isEmpty() ? " [attachments=" + attachments.size() + "]" : "")
@@ -27837,6 +30308,16 @@ class Brain {
                 String local = tryLocalOsReflex(userText);
                 if (local != null) { lastReplyWasActionOrLocal = true; remember("assistant", local); return local; }
             } catch (Throwable t) { log("local reflex failed: " + shortStr(String.valueOf(t.getMessage()))); }
+
+            // Document Architect & Local Reader (DOCX / XLSX / PPTX / PDF / Folder Q&A).
+            try {
+                String docRes = tryDocumentTask(userText);
+                if (docRes != null) {
+                    lastReplyWasActionOrLocal = (lastGeneratedFile == null && !LiquidGlassSheet.shouldOpenForReply(docRes));
+                    remember("assistant", docRes);
+                    return closeWith(docRes);
+                }
+            } catch (Throwable t) { log("document task failed: " + shortStr(String.valueOf(t.getMessage()))); }
 
             // BlueJ: vision-driven mouse workflow (project -> class -> code -> compile).
             if (isBlueJTask(userText)) {
@@ -28050,7 +30531,7 @@ class Brain {
                     }
                     if ("gui".equals(s.action) && res != null) p.speech = guiSpeech(res, p.speech);
                     noteFailure(s, res);
-                    if (("skill".equals(s.action) || "newskill".equals(s.action)) && res != null) p.speech = res;
+                    if (("skill".equals(s.action) || "newskill".equals(s.action) || isDocAction(s.action)) && res != null) p.speech = res;
                     if (res != null && !res.isEmpty()) log("  -> " + res);
                     if (s.waitMs > 0) Thread.sleep(s.waitMs);
                 }
@@ -28089,7 +30570,7 @@ class Brain {
                     }
                     if ("gui".equals(s.action) && res != null) p.speech = guiSpeech(res, p.speech);
                     noteFailure(s, res);
-                    if (("skill".equals(s.action) || "newskill".equals(s.action)) && res != null) p.speech = res;
+                    if (("skill".equals(s.action) || "newskill".equals(s.action) || isDocAction(s.action)) && res != null) p.speech = res;
                     if (res != null && !res.isEmpty()) log("  -> " + res);
                     if (s.waitMs > 0) sleepAbortable(s.waitMs);
                     if (hooks.isAborted()) throw new CompanionAbort();
@@ -30045,7 +32526,7 @@ class Brain {
             reply = (reply + " One thing didn't go through: " + f.replaceAll("[.]+$", "") + ".").trim();
         }
         remember("assistant", reply);
-        if (p.steps != null && !p.steps.isEmpty()) lastReplyWasActionOrLocal = true;
+        if (p.steps != null && !p.steps.isEmpty() && lastGeneratedFile == null) lastReplyWasActionOrLocal = true;
         return closeWith(reply);
     }
 
@@ -30149,7 +32630,8 @@ class Brain {
         "  type (exact pasted text), writecode (\"<lang>: <task>\"), writetext (prose continuation), press (enter|esc|tab|space|up|down|left|right|f5),\n" +
         "  hotkey (\"ctrl+c\", \"alt+f4\"), focus (window substring), findclick (UI element), findmove (UI element), move (\"x,y\"),\n" +
         "  moverel (\"right 200\"), click (left|right|middle), closeapp (window name), listapps, doubleclick, rightclick,\n" +
-        "  scroll, volume, screenshot, lock, shell, wait, clipread, reset, chat.\n" +
+        "  scroll, volume, screenshot, lock, shell, wait, clipread, read_doc (path), create_docx (topic/spec),\n" +
+        "  create_xlsx (spreadsheet spec), create_pptx (presentation topic), create_pdf (document topic), reset, chat.\n" +
         "</desktop_automation_rules>\n\n" +
         "<communication_style>\n" +
         "- Respond directly with ZERO conversational filler, no markdown fences around the JSON, and no text outside the JSON object.\n" +
@@ -30807,6 +33289,11 @@ class Brain {
                 case "rightclick":  return actRightClick(target);
                 case "scroll":      return actScroll(target);
                 case "clipread":    return actClipRead();
+                case "read_doc": case "readdoc":         return actReadDoc(target, original);
+                case "create_docx": case "createdocx":   return actCreateDocx(target, original);
+                case "create_xlsx": case "createdocs": case "createxlsx": return actCreateXlsx(target, original);
+                case "create_pptx": case "createpptx":   return actCreatePptx(target, original);
+                case "create_pdf": case "createpdf":     return actCreatePdf(target, original);
                 case "findclick":   return actFindClick(target);
                 case "findmove":    return actFindMove(target);
                 case "finddoubleclick": return actFindDoubleClick(target);
@@ -30819,6 +33306,295 @@ class Brain {
                 default:            return null;
             }
         } catch (Throwable e) { return "failed: " + e.getMessage(); }
+    }
+
+    private static boolean isDocAction(String a) {
+        if (a == null) return false;
+        String lo = a.toLowerCase(Locale.ROOT);
+        return "read_doc".equals(lo) || "readdoc".equals(lo)
+                || "create_docx".equals(lo) || "createdocx".equals(lo)
+                || "create_xlsx".equals(lo) || "createxlsx".equals(lo)
+                || "create_pptx".equals(lo) || "createpptx".equals(lo)
+                || "create_pdf".equals(lo) || "createpdf".equals(lo);
+    }
+
+    private static final java.util.regex.Pattern DOC_CREATE_VERB_RX = java.util.regex.Pattern.compile(
+            "(?i)\\b(?:create|make|generate|build|write|draft|produce|prepare|save|export)\\b");
+    private static final java.util.regex.Pattern DOC_GUI_APP_RX = java.util.regex.Pattern.compile(
+            "(?i)\\b(?:open|launch|start|switch\\s+to)\\s+(?:microsoft\\s+|ms\\s+)?(?:word|excel|powerpoint|libreoffice|notepad)\\b");
+    private static final java.util.regex.Pattern SLIDE_COUNT_RX = java.util.regex.Pattern.compile(
+            "(?i)\\b(\\d{1,2})[-\\s]*(?:slide|slides)\\b");
+
+    static String detectDocCreateFormat(String prompt) {
+        if (prompt == null || prompt.trim().isEmpty()) return null;
+        if (DOC_GUI_APP_RX.matcher(prompt).find()) return null;
+        if (!DOC_CREATE_VERB_RX.matcher(prompt).find()) return null;
+        String lo = prompt.toLowerCase(Locale.ROOT);
+        if (lo.matches(".*(?:\\.xlsx\\b|\\bexcel\\b|\\bspreadsheet\\b|\\bworkbook\\b).*")) return "xlsx";
+        if (lo.matches(".*(?:\\.pptx\\b|\\bpowerpoint\\b|\\bppt\\b|\\bslide\\s*deck\\b|\\bpresentation\\b|\\d+[-\\s]*slides?\\b).*")) return "pptx";
+        if (lo.matches(".*(?:\\.docx\\b|\\bword\\s+(?:doc|document|report|file|memo|guide|summary|proposal)\\b).*")) return "docx";
+        if (lo.matches(".*(?:\\.pdf\\b|\\bpdf\\s+(?:file|doc|document|report|study\\s*sheet|cheat\\s*sheet|notes|guide|summary)\\b).*")) return "pdf";
+        return null;
+    }
+
+    private static Path extractExistingPathFromText(String text) {
+        if (text == null || text.trim().isEmpty()) return null;
+        java.util.regex.Matcher qm = java.util.regex.Pattern.compile("\"([^\"]+)\"|'([^']+)'").matcher(text);
+        List<String> cands = new ArrayList<>();
+        while (qm.find()) {
+            cands.add(qm.group(1) != null ? qm.group(1) : qm.group(2));
+        }
+        java.util.regex.Matcher wm = java.util.regex.Pattern.compile("([A-Za-z]:\\\\[^\\r\\n\"'<>|*?;]+|~/[^\\s\"']+)").matcher(text);
+        while (wm.find()) cands.add(wm.group(1));
+        for (String raw : cands) {
+            String s = raw == null ? "" : raw.trim().replaceAll("[.,;:!?]+$", "");
+            if (s.isEmpty()) continue;
+            if (s.startsWith("~/")) s = System.getProperty("user.home", ".") + File.separator + s.substring(2);
+            try {
+                Path p = Paths.get(s);
+                if (Files.exists(p)) return p;
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private String completeDocAi(String sys, String user, int maxTokens) {
+        if (!hasAnyAi()) return null;
+        String msgs = "{\"role\":\"system\",\"content\":" + js(sys) + "},{\"role\":\"user\",\"content\":" + js(user) + "}";
+        try {
+            return cleanComplex(completeTargets(deepTargets(), "doc-arch", msgs, maxTokens, 0.3));
+        } catch (Throwable t) {
+            log("doc AI completion fallback: " + shortStr(String.valueOf(t.getMessage())));
+            return null;
+        }
+    }
+
+    private String extractDocTopic(String prompt) {
+        String s = prompt == null ? "Report" : prompt.trim();
+        s = s.replaceFirst("(?i)^(?:please\\s+|can you\\s+|could you\\s+)?(?:create|make|generate|build|write|draft|prepare)\\s+(?:a|an|me\\s+a|me\\s+an)?\\s*", "");
+        s = s.replaceFirst("(?i)^(?:\\d{1,2}[-\\s]*slides?\\s+)?(?:word|docx|excel|xlsx|powerpoint|pptx|pdf)\\s+(?:report|document|doc|file|spreadsheet|workbook|presentation|deck|study\\s*sheet|guide|notes|summary)?\\s*(?:about|on|for|of)?\\s*", "");
+        s = s.replaceAll("[\"'`]+", "").trim();
+        if (s.isEmpty()) s = "PROTON Report";
+        return Character.toUpperCase(s.charAt(0)) + s.substring(1);
+    }
+
+    String tryDocumentTask(String userText) {
+        if (userText == null || userText.trim().isEmpty()) return null;
+        String fmt = detectDocCreateFormat(userText);
+        if ("docx".equals(fmt)) return actCreateDocx(userText, userText);
+        if ("xlsx".equals(fmt)) return actCreateXlsx(userText, userText);
+        if ("pptx".equals(fmt)) return actCreatePptx(userText, userText);
+        if ("pdf".equals(fmt))  return actCreatePdf(userText, userText);
+
+        String lo = userText.toLowerCase(Locale.ROOT);
+        if (lo.matches(".*\\b(?:read|summarize|analyse|analyze|inspect|explain|what'?s in|whats in|extract)\\b.*")) {
+            Path p = extractExistingPathFromText(userText);
+            if (p != null) {
+                if (Files.isDirectory(p) || DocReaderKit.isReadableExt(DocReaderKit.extOf(p))) {
+                    return actReadDoc(p.toString(), userText);
+                }
+            }
+        }
+        return null;
+    }
+
+    String actReadDoc(String pathTarget, String original) {
+        try {
+            Path p = null;
+            if (pathTarget != null && !pathTarget.trim().isEmpty()) {
+                Path cand = Paths.get(pathTarget.trim().replaceAll("^[\"']+|[\"']+$", ""));
+                if (Files.exists(cand)) p = cand;
+            }
+            if (p == null) p = extractExistingPathFromText(original);
+            if (p == null || !Files.exists(p)) return "I couldn't find that document or folder path on disk.";
+
+            String q = (original == null || original.trim().isEmpty()) ? "Summarize the key points clearly." : original.trim();
+            String content = DocReaderKit.readFile(p, q);
+            if (content == null || content.trim().isEmpty()) return "The file appears empty.";
+            String capped = content.length() > 14_000 ? content.substring(0, 14_000) + "\n[... truncated ...]" : content;
+
+            String sys = "<role>\nYou are PROTON reading a local file/folder on the user's PC.\n</role>\n"
+                    + "<communication_style>\nAnswer accurately and concisely based strictly on the extracted contents.\n</communication_style>";
+            String usr = "SOURCE: " + p.getFileName() + "\nREQUEST: " + q + "\n\nEXTRACTED CONTENT:\n" + capped;
+            String ans = completeDocAi(sys, usr, 2200);
+            if (ans != null && !ans.trim().isEmpty()) return ans.trim();
+            return "Extracted from **" + p.getFileName() + "**:\n\n"
+                    + (capped.length() > 1600 ? capped.substring(0, 1600) + "\u2026" : capped);
+        } catch (Throwable t) {
+            return "Couldn't read document: " + shortStr(String.valueOf(t.getMessage()));
+        }
+    }
+
+    private String actCreateRichTextDoc(String formatExt, String spec, String original) {
+        String req = (original != null && !original.trim().isEmpty()) ? original.trim()
+                : (spec == null ? "Report" : spec.trim());
+        String topic = extractDocTopic(req);
+        String sys = "You are PROTON's Autonomous Document Architect.\n"
+                + "Write a well-structured, informative Markdown document fulfilling the user's request.\n"
+                + "Use `# Title`, `## Section` headings, concise `- bullet` points, and a clean Markdown table (`| Col1 | Col2 |`) if comparison/data helps.\n"
+                + "Output ONLY the clean Markdown document content (no JSON wrappers, no outer code fences).";
+        String md = completeDocAi(sys, "REQUEST: " + req + "\nSPEC: " + (spec == null ? "" : spec), 2800);
+        if (md == null || md.trim().isEmpty()) {
+            md = "# " + topic + "\n\n## Overview\n\n- Prepared by PROTON AI.\n\n## Key Highlights\n\n- Summary for: " + req;
+        }
+        try {
+            String baseName = DocBuilderKit.sanitizeBaseName(topic, "PROTON_" + formatExt.toUpperCase(Locale.ROOT));
+            Path out = DocBuilderKit.resolveUniqueOutputPath(null, baseName, formatExt);
+            Path written = "pdf".equals(formatExt)
+                    ? DocBuilderKit.buildPdf(out, topic, md)
+                    : DocBuilderKit.buildDocx(out, topic, md);
+            String badge = formatExt.toUpperCase(Locale.ROOT);
+            long bytes = Files.size(written);
+            String parent = written.getParent() != null ? written.getParent().getFileName().toString() : "Desktop";
+            String summary = "Saved **" + written.getFileName() + "** (" + Attachment.formatBytes(bytes)
+                    + ") to `" + parent + "`.\n\n" + (md.length() > 1800 ? md.substring(0, 1800) + "\u2026" : md);
+            lastGeneratedFile = new GeneratedFileInfo(written.toFile(), badge, summary);
+            return summary;
+        } catch (Throwable t) {
+            return "Couldn't create " + formatExt.toUpperCase(Locale.ROOT) + " file: " + shortStr(String.valueOf(t.getMessage()));
+        }
+    }
+
+    String actCreateDocx(String spec, String original) {
+        return actCreateRichTextDoc("docx", spec, original);
+    }
+
+    String actCreatePdf(String spec, String original) {
+        return actCreateRichTextDoc("pdf", spec, original);
+    }
+
+    String actCreateXlsx(String spec, String original) {
+        String req = (original != null && !original.trim().isEmpty()) ? original.trim()
+                : (spec == null ? "Spreadsheet" : spec.trim());
+        String topic = extractDocTopic(req);
+        String sys = "You are PROTON's Autonomous Spreadsheet Architect.\n"
+                + "Return ONLY valid JSON matching:\n"
+                + "{\"sheetName\":\"Budget\",\"rows\":[[\"Item\",\"Estimated\",\"Actual\",\"Variance\"],[\"Rent\",1200,1200,\"=C2-B2\"],[\"Total\",\"=SUM(B2:B2)\",\"=SUM(C2:C2)\",\"=C3-B3\"]]}\n"
+                + "Include realistic sample values and REAL Excel formulas starting with `=` (e.g. `=SUM(...)`, `=AVERAGE(...)`) wherever totals or calculations apply. Output JSON ONLY.";
+        String raw = completeDocAi(sys, "REQUEST: " + req + "\nSPEC: " + (spec == null ? "" : spec), 2200);
+
+        String sheetName = topic;
+        List<List<String>> rows = new ArrayList<>();
+        try {
+            String j = extractJson(raw);
+            Object obj = j != null ? jparse(j) : null;
+            if (obj instanceof Map) {
+                Map<?, ?> m = (Map<?, ?>) obj;
+                if (m.get("sheetName") != null && !m.get("sheetName").toString().trim().isEmpty()) {
+                    sheetName = m.get("sheetName").toString().trim();
+                }
+                Object rObj = m.get("rows");
+                if (rObj instanceof List) {
+                    for (Object rowO : (List<?>) rObj) {
+                        if (!(rowO instanceof List)) continue;
+                        List<String> row = new ArrayList<>();
+                        for (Object cell : (List<?>) rowO) row.add(cell == null ? "" : cell.toString());
+                        if (!row.isEmpty()) rows.add(row);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        if (rows.isEmpty() && raw != null && raw.contains("|")) {
+            for (String line : raw.split("\\r?\\n")) {
+                String t = line.trim();
+                if (!t.startsWith("|") || t.matches("^\\|(?:\\s*:?-{2,}:?\\s*\\|)+$")) continue;
+                String inner = t.substring(1, t.endsWith("|") ? t.length() - 1 : t.length());
+                List<String> row = new ArrayList<>();
+                for (String c : inner.split("\\|", -1)) row.add(c.trim());
+                if (!row.isEmpty()) rows.add(row);
+            }
+        }
+        if (rows.isEmpty()) {
+            rows.add(Arrays.asList("Category", "Amount", "Notes"));
+            rows.add(Arrays.asList("Item 1", "100", "Sample entry"));
+            rows.add(Arrays.asList("Item 2", "250", "Sample entry"));
+            rows.add(Arrays.asList("Total", "=SUM(B2:B3)", "Calculated automatically"));
+        }
+
+        try {
+            Path out = DocBuilderKit.resolveUniqueOutputPath(null, DocBuilderKit.sanitizeBaseName(topic, "PROTON_Sheet"), "xlsx");
+            Path written = DocBuilderKit.buildXlsx(out, sheetName, rows);
+            long bytes = Files.size(written);
+            String parent = written.getParent() != null ? written.getParent().getFileName().toString() : "Desktop";
+            String summary = "Saved **" + written.getFileName() + "** (" + Attachment.formatBytes(bytes)
+                    + ") to `" + parent + "` with " + rows.size() + " rows on sheet `" + sheetName + "`.";
+            lastGeneratedFile = new GeneratedFileInfo(written.toFile(), "XLSX", summary);
+            return summary;
+        } catch (Throwable t) {
+            return "Couldn't create Excel workbook: " + shortStr(String.valueOf(t.getMessage()));
+        }
+    }
+
+    String actCreatePptx(String spec, String original) {
+        String req = (original != null && !original.trim().isEmpty()) ? original.trim()
+                : (spec == null ? "Presentation" : spec.trim());
+        String topic = extractDocTopic(req);
+        int wantSlides = 5;
+        java.util.regex.Matcher sm = SLIDE_COUNT_RX.matcher(req);
+        if (sm.find()) {
+            try { wantSlides = Math.max(2, Math.min(15, Integer.parseInt(sm.group(1)))); } catch (Throwable ignored) {}
+        }
+        String sys = "You are PROTON's Autonomous Presentation Architect.\n"
+                + "Return ONLY valid JSON with exactly " + wantSlides + " slides matching:\n"
+                + "{\"title\":\"Deck Title\",\"slides\":[{\"title\":\"Slide 1 Title\",\"bullets\":[\"Point 1\",\"Point 2\",\"Point 3\"]}]}\n"
+                + "Keep each slide concise with 3-5 crisp bullet points. Output JSON ONLY.";
+        String raw = completeDocAi(sys, "REQUEST: " + req + "\nSPEC: " + (spec == null ? "" : spec), 2600);
+
+        String deckTitle = topic;
+        List<DocBuilderKit.SlideSpec> slides = new ArrayList<>();
+        try {
+            String j = extractJson(raw);
+            Object obj = j != null ? jparse(j) : null;
+            if (obj instanceof Map) {
+                Map<?, ?> m = (Map<?, ?>) obj;
+                if (m.get("title") != null && !m.get("title").toString().trim().isEmpty()) {
+                    deckTitle = m.get("title").toString().trim();
+                }
+                Object sObj = m.get("slides");
+                if (sObj instanceof List) {
+                    for (Object item : (List<?>) sObj) {
+                        if (!(item instanceof Map)) continue;
+                        Map<?, ?> smMap = (Map<?, ?>) item;
+                        String st = smMap.get("title") == null ? "Slide" : smMap.get("title").toString().trim();
+                        List<String> bs = new ArrayList<>();
+                        Object bObj = smMap.get("bullets");
+                        if (bObj instanceof List) {
+                            for (Object b : (List<?>) bObj) if (b != null) bs.add(b.toString().trim());
+                        }
+                        slides.add(new DocBuilderKit.SlideSpec(st, bs));
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        if (slides.isEmpty()) {
+            slides.add(new DocBuilderKit.SlideSpec(deckTitle, Arrays.asList("Executive Overview", "Prepared by PROTON AI")));
+            for (int k = 2; k <= wantSlides; k++) {
+                slides.add(new DocBuilderKit.SlideSpec(deckTitle + " - Part " + k, Arrays.asList("Key concept " + k, "Supporting detail")));
+            }
+        }
+
+        try {
+            Path out = DocBuilderKit.resolveUniqueOutputPath(null, DocBuilderKit.sanitizeBaseName(deckTitle, "PROTON_Deck"), "pptx");
+            Path written = DocBuilderKit.buildPptx(out, deckTitle, slides);
+            long bytes = Files.size(written);
+            String parent = written.getParent() != null ? written.getParent().getFileName().toString() : "Desktop";
+            StringBuilder md = new StringBuilder();
+            md.append("Saved **").append(written.getFileName()).append("** (")
+              .append(Attachment.formatBytes(bytes)).append(") to `").append(parent)
+              .append("` with ").append(slides.size()).append(" slides.\n\n");
+            for (int i = 0; i < slides.size(); i++) {
+                md.append("### Slide ").append(i + 1).append(": ").append(slides.get(i).title).append('\n');
+                for (String b : slides.get(i).bullets) md.append("- ").append(b).append('\n');
+                md.append('\n');
+            }
+            String summary = md.toString().trim();
+            lastGeneratedFile = new GeneratedFileInfo(written.toFile(), "PPTX", summary);
+            return summary;
+        } catch (Throwable t) {
+            return "Couldn't create PowerPoint deck: " + shortStr(String.valueOf(t.getMessage()));
+        }
     }
 
     String actOpenApp(String t, String sentence) {

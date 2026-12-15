@@ -44,6 +44,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.*;
 import java.util.List;
@@ -66,6 +68,8 @@ import javax.imageio.ImageWriter;
 import javax.imageio.plugins.jpeg.JPEGImageWriteParam;
 import javax.imageio.stream.MemoryCacheImageOutputStream;
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 import javax.sound.sampled.*;
 
 public class main {
@@ -74,7 +78,7 @@ public class main {
      *  VERSIONING & BRAND IDENTITY (Single Source of Truth)
      * ============================================================ */
     static final String APP_NAME            = "PROTON AI";
-    static final String APP_VERSION         = "v1.5.0"; // <-- Change version here
+    static final String APP_VERSION         = "v1.52.0"; // <-- Change version here
     static final String APP_COMPANY         = "Dev365";
     static final String APP_COPYRIGHT_SHORT = "\u00A9 2026 " + APP_COMPANY;
     static final String APP_COPYRIGHT       = APP_COPYRIGHT_SHORT + ". All rights reserved.";
@@ -92,12 +96,17 @@ public class main {
     static volatile boolean startInTray = false;
 
     public static void main(String[] args) {
+        BootGuard.installCrashHandler();
         if (args != null) {
             for (String a : args) {
                 if ("--tray".equalsIgnoreCase(a) || "-tray".equalsIgnoreCase(a)) {
                     startInTray = true;
                 }
             }
+        }
+        if (BootGuard.checkAndHealBeforeBoot(startInTray)) {
+            System.exit(0);
+            return;
         }
         if (!"true".equalsIgnoreCase(System.getProperty("proton.disableSingleInstance"))) {
             if (!SingleInstanceLock.acquireOrSignalShow(SingleInstanceLock.DEFAULT_PORT)) {
@@ -224,16 +233,31 @@ public class main {
         } else {
             showWithFade(frame);
         }
+        BootGuard.scheduleHealthyConfirm();
+        String healedTo = BootGuard.consumeHealedNotice();
+        if (healedTo != null && !healedTo.isEmpty()) {
+            ProactiveToast.show(
+                    "PROTON Auto-Healed",
+                    "Rolled back unstable update to " + healedTo + ".",
+                    null, 1, null);
+        }
         UpdateKit.startAutoWatch();
     }
 
     static void restartApp() {
+        restartAppWithExtraArg(null);
+    }
+
+    static void restartAppWithExtraArg(String extraArg) {
         try {
             // 1) Packaged Hermes-style EXE: relaunch the native launcher directly (no console window)
             if ("true".equalsIgnoreCase(System.getProperty("proton.packaged"))) {
                 String jpkgExe = System.getProperty("jpackage.app-path", "");
                 if (!jpkgExe.isEmpty() && new File(jpkgExe).isFile()) {
-                    new ProcessBuilder(jpkgExe).start();
+                    List<String> pc = new ArrayList<>();
+                    pc.add(jpkgExe);
+                    if (extraArg != null && !extraArg.isEmpty()) pc.add(extraArg);
+                    new ProcessBuilder(pc).start();
                     System.exit(0);
                     return;
                 }
@@ -242,7 +266,10 @@ public class main {
                 if (!appDir.isEmpty() && !exeName.isEmpty()) {
                     File exe = new File(new File(appDir).getParentFile(), exeName);
                     if (exe.isFile()) {
-                        new ProcessBuilder(exe.getAbsolutePath()).start();
+                        List<String> pc = new ArrayList<>();
+                        pc.add(exe.getAbsolutePath());
+                        if (extraArg != null && !extraArg.isEmpty()) pc.add(extraArg);
+                        new ProcessBuilder(pc).start();
                         System.exit(0);
                         return;
                     }
@@ -278,6 +305,7 @@ public class main {
                 cmd.add(cp == null || cp.isEmpty() ? "." : cp);
                 cmd.add("main");
             }
+            if (extraArg != null && !extraArg.isEmpty()) cmd.add(extraArg);
             new ProcessBuilder(cmd).start();
         } catch (Throwable ignored) {
             // Keep the current window alive if the relaunch could not be started.
@@ -307,8 +335,10 @@ public class main {
 }
 
 /* =============================================================== */
+
 /*  SINGLE-INSTANCE LOCK (127.0.0.1 Loopback Guard)                */
 /* =============================================================== */
+
 
 final class SingleInstanceLock {
     static final int DEFAULT_PORT = 47891;
@@ -389,8 +419,10 @@ final class SingleInstanceLock {
 }
 
 /* =============================================================== */
+
 /*  WINDOWS SYSTEM TRAY + STARTUP REGISTRATION (v1.4.26)           */
 /* =============================================================== */
+
 
 final class ProtonTray {
     static final String RUN_REG_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -470,7 +502,15 @@ final class ProtonTray {
         return "Quick Summon (" + GlobalHotkeyHook.activeBindingLabel + ")";
     }
 
+    static String liveMenuLabel() {
+        return "Start PROTON Live (Alt+Shift+Space)";
+    }
+
     static synchronized boolean install(Runnable onOpen, Runnable onQuickSummon, Runnable onQuit) {
+        return install(onOpen, onQuickSummon, null, onQuit);
+    }
+
+    static synchronized boolean install(Runnable onOpen, Runnable onQuickSummon, Runnable onLive, Runnable onQuit) {
         if (trayIcon != null) {
             refreshTheme();
             return true;
@@ -498,6 +538,11 @@ final class ProtonTray {
             });
             menu.add(openItem);
             menu.add(qsItem);
+            if (onLive != null) {
+                MenuItem liveItem = new MenuItem(liveMenuLabel());
+                liveItem.addActionListener(e -> SwingUtilities.invokeLater(onLive));
+                menu.add(liveItem);
+            }
             menu.addSeparator();
             menu.add(quitItem);
 
@@ -618,8 +663,10 @@ final class ProtonTray {
 }
 
 /* =============================================================== */
+
 /*  BRAND LOGO -- embedded 256x256 32-bit RGBA circular PNG      */
 /* =============================================================== */
+
 
 final class BrandLogo {
     private static final String B64_A = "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";
@@ -740,8 +787,10 @@ final class BrandLogo {
 }
 
 /* =============================================================== */
+
 /*  LOADING WINDOW -- floating obsidian liquid-glass boot splash   */
 /* =============================================================== */
+
 
 @SuppressWarnings("serial")
 class LoadingWindow extends JWindow {
@@ -1008,8 +1057,10 @@ class LoadingWindow extends JWindow {
 }
 
 /* =============================================================== */
+
 /*  THEME + FONTS + UIKIT                                          */
 /* =============================================================== */
+
 
 final class Theme {
     static final class AccentPreset {
@@ -1339,13 +1390,58 @@ final class UiKit {
     }
 
     static List<File> openNativeFilePicker(Component parent, boolean multiSelect, File initDir) {
+        Window owner = parent instanceof Window ? (Window) parent
+                : (parent != null ? SwingUtilities.getWindowAncestor(parent) : null);
+        return NativeFilePicker.pickFiles(owner, multiSelect, initDir);
+    }
+}
+
+/* =============================================================== */
+
+/*  NATIVE WINDOWS 11 FILE EXPLORER PICKER (COM IFileOpenDialog)   */
+/* =============================================================== */
+
+
+final class NativeFilePicker {
+    private static final boolean IS_WINDOWS =
+            System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+
+    static final String DEFAULT_FILTER =
+            "All Supported (*.docx;*.xlsx;*.pptx;*.pdf;*.txt;*.md;*.csv;*.json;*.java;*.py;*.js;*.html;*.css;*.png;*.jpg)|"
+            + "*.docx;*.xlsx;*.pptx;*.pdf;*.txt;*.md;*.csv;*.json;*.java;*.py;*.js;*.html;*.css;*.png;*.jpg|"
+            + "Documents (*.docx;*.xlsx;*.pptx;*.pdf;*.txt;*.md)|*.docx;*.xlsx;*.pptx;*.pdf;*.txt;*.md|"
+            + "Code Files (*.java;*.py;*.cpp;*.c;*.js;*.ts;*.html;*.css;*.json)|*.java;*.py;*.cpp;*.c;*.js;*.ts;*.html;*.css;*.json|"
+            + "All Files (*.*)|*.*";
+
+    /** Opens the native Windows 11 File Explorer file dialog and returns the selected file (or null). */
+    static File pickFile(Window owner) {
+        List<File> list = pickFiles(owner, false, null);
+        return list.isEmpty() ? null : list.get(0);
+    }
+
+    /** Opens the native Windows 11 File Explorer file dialog starting at initDir. */
+    static File pickFile(Window owner, File initDir) {
+        List<File> list = pickFiles(owner, false, initDir);
+        return list.isEmpty() ? null : list.get(0);
+    }
+
+    /** Opens the native Windows 11 File Explorer dialog (supports single or multi-select). */
+    static List<File> pickFiles(Window owner, boolean multiSelect, File initDir) {
         List<File> picked = new ArrayList<>();
-        boolean isWin = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
-        if (isWin) {
+        if (IS_WINDOWS) {
             try {
-                String ps = "Add-Type -AssemblyName System.Windows.Forms\r\n"
+                String ps = "$ProgressPreference = 'SilentlyContinue'\r\n"
+                        + "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n"
+                        + "Add-Type -AssemblyName System.Windows.Forms\r\n"
+                        + "Add-Type -AssemblyName System.Drawing\r\n"
                         + "[System.Windows.Forms.Application]::EnableVisualStyles()\r\n"
                         + "$owner = New-Object System.Windows.Forms.Form\r\n"
+                        + "$owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None\r\n"
+                        + "$owner.ShowInTaskbar = $false\r\n"
+                        + "$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual\r\n"
+                        + "$owner.Location = New-Object System.Drawing.Point(-32000, -32000)\r\n"
+                        + "$owner.Size = New-Object System.Drawing.Size(1, 1)\r\n"
+                        + "$owner.Opacity = 0\r\n"
                         + "$owner.TopMost = $true\r\n"
                         + "$dlg = New-Object System.Windows.Forms.OpenFileDialog\r\n"
                         + "$dlg.AutoUpgradeEnabled = $true\r\n"
@@ -1355,35 +1451,35 @@ final class UiKit {
                         + "    $dlg.InitialDirectory = $env:PROTON_PICK_DIR\r\n"
                         + "}\r\n"
                         + "$dlg.Filter = $env:PROTON_PICK_FILTER\r\n"
-                        + "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {\r\n"
-                        + "    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n"
-                        + "    foreach ($f in $dlg.FileNames) {\r\n"
-                        + "        if ($f) { [Console]::WriteLine($f) }\r\n"
+                        + "try {\r\n"
+                        + "    $owner.Show()\r\n"
+                        + "    $owner.Activate()\r\n"
+                        + "    if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {\r\n"
+                        + "        foreach ($f in $dlg.FileNames) {\r\n"
+                        + "            if ($f) { [Console]::WriteLine($f) }\r\n"
+                        + "        }\r\n"
                         + "    }\r\n"
-                        + "}\r\n"
-                        + "$owner.Dispose()\r\n";
+                        + "} finally {\r\n"
+                        + "    try { $dlg.Dispose() } catch {}\r\n"
+                        + "    try { $owner.Close(); $owner.Dispose() } catch {}\r\n"
+                        + "}\r\n";
                 String enc = Base64.getEncoder().encodeToString(ps.getBytes(StandardCharsets.UTF_16LE));
                 ProcessBuilder pb = new ProcessBuilder(
-                        "powershell.exe", "-NoProfile", "-STA", "-WindowStyle", "Hidden", "-EncodedCommand", enc);
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-STA", "-EncodedCommand", enc);
                 Map<String, String> env = pb.environment();
                 env.put("PROTON_PICK_MULTI", multiSelect ? "1" : "0");
-                env.put("PROTON_PICK_TITLE", multiSelect ? "Attach Files" : "Open File");
-                if (initDir != null && initDir.isDirectory()) {
-                    env.put("PROTON_PICK_DIR", initDir.getAbsolutePath());
-                } else {
-                    env.put("PROTON_PICK_DIR", System.getProperty("user.home", "."));
-                }
-                env.put("PROTON_PICK_FILTER",
-                        "Supported Files (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.java;*.py;*.js;*.ts;*.tsx;*.jsx;*.html;*.css;*.json;*.xml;*.md;*.txt;*.c;*.cpp;*.h;*.rs;*.go;*.ps1;*.bat;*.sh;*.yaml;*.yml;*.sql)|"
-                        + "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.java;*.py;*.js;*.ts;*.tsx;*.jsx;*.html;*.css;*.json;*.xml;*.md;*.txt;*.c;*.cpp;*.h;*.rs;*.go;*.ps1;*.bat;*.sh;*.yaml;*.yml;*.sql|"
-                        + "Images (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp)|*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp|"
-                        + "Code & Text (*.java;*.py;*.js;*.ts;*.tsx;*.jsx;*.html;*.css;*.json;*.xml;*.md;*.txt;*.c;*.cpp;*.h;*.rs;*.go;*.ps1;*.bat;*.sh;*.yaml;*.yml;*.sql)|"
-                        + "*.java;*.py;*.js;*.ts;*.tsx;*.jsx;*.html;*.css;*.json;*.xml;*.md;*.txt;*.c;*.cpp;*.h;*.rs;*.go;*.ps1;*.bat;*.sh;*.yaml;*.yml;*.sql|"
-                        + "All Files (*.*)|*.*");
+                env.put("PROTON_PICK_TITLE", multiSelect ? "Attach Files" : "Attach File");
+                env.put("PROTON_PICK_DIR", (initDir != null && initDir.isDirectory())
+                        ? initDir.getAbsolutePath() : System.getProperty("user.home", "."));
+                env.put("PROTON_PICK_FILTER", DEFAULT_FILTER);
                 Process p = pb.start();
                 String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-                boolean finished = p.waitFor(180, TimeUnit.SECONDS);
-                if (finished && p.exitValue() == 0) {
+                boolean finished = p.waitFor(240, TimeUnit.SECONDS);
+                if (!finished) {
+                    p.destroyForcibly();
+                    return picked;
+                }
+                if (p.exitValue() == 0) {
                     for (String line : out.split("\\R")) {
                         String trimmed = line.trim();
                         if (!trimmed.isEmpty()) {
@@ -1397,9 +1493,8 @@ final class UiKit {
         }
         try {
             Runnable r = () -> {
-                Frame ownerFrame = parent instanceof Frame ? (Frame) parent
-                        : (parent != null ? (Frame) SwingUtilities.getWindowAncestor(parent) : null);
-                FileDialog fd = new FileDialog(ownerFrame, multiSelect ? "Attach Files" : "Open File", FileDialog.LOAD);
+                Frame ownerFrame = owner instanceof Frame ? (Frame) owner : null;
+                FileDialog fd = new FileDialog(ownerFrame, multiSelect ? "Attach Files" : "Attach File", FileDialog.LOAD);
                 fd.setMultipleMode(multiSelect);
                 if (initDir != null && initDir.isDirectory()) fd.setDirectory(initDir.getAbsolutePath());
                 fd.setVisible(true);
@@ -1414,34 +1509,346 @@ final class UiKit {
         return picked;
     }
 
-    static List<File> openFileOrFolderPicker(Component parent) {
-        List<File> out = new ArrayList<>();
-        try {
-            Runnable pick = () -> {
-                JFileChooser fc = new JFileChooser(new File(System.getProperty("user.home", ".")));
-                fc.setDialogTitle("Attach Files or Project Folder");
-                fc.setFileSelectionMode(JFileChooser.FILES_AND_DIRECTORIES);
-                fc.setMultiSelectionEnabled(true);
-                fc.setAcceptAllFileFilterUsed(true);
-                if (fc.showOpenDialog(parent) == JFileChooser.APPROVE_OPTION) {
-                    File[] sel = fc.getSelectedFiles();
-                    if (sel != null && sel.length > 0) {
-                        for (File f : sel) if (f != null && f.exists()) out.add(f);
-                    } else if (fc.getSelectedFile() != null && fc.getSelectedFile().exists()) {
-                        out.add(fc.getSelectedFile());
+    /** Returns the PowerShell script that invokes COM IFileOpenDialog with FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST. */
+    static String buildFolderPickerPsScript() {
+        return "$ProgressPreference = 'SilentlyContinue'\r\n"
+                + "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n"
+                + "Add-Type -AssemblyName System.Windows.Forms\r\n"
+                + "Add-Type -AssemblyName System.Drawing\r\n"
+                + "[System.Windows.Forms.Application]::EnableVisualStyles()\r\n"
+                + "$cs = @\"\r\n"
+                + "using System;\r\n"
+                + "using System.Runtime.InteropServices;\r\n"
+                + "public static class ProtonComFolderDialog {\r\n"
+                + "    private const uint FOS_PICKFOLDERS     = 0x00000020;\r\n"
+                + "    private const uint FOS_FORCEFILESYSTEM = 0x00000040;\r\n"
+                + "    private const uint FOS_PATHMUSTEXIST   = 0x00000800;\r\n"
+                + "    private const uint SIGDN_FILESYSPATH   = 0x80058000;\r\n"
+                + "    private const uint ERROR_CANCELLED     = 0x800704C7;\r\n"
+                + "    [ComImport, Guid(\"DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7\")]\r\n"
+                + "    private class FileOpenDialogRCW {}\r\n"
+                + "    [ComImport, Guid(\"43826d1e-e718-42ee-bc55-a1e261c37bfe\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\r\n"
+                + "    private interface IShellItem {\r\n"
+                + "        void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);\r\n"
+                + "        void GetParent(out IShellItem ppsi);\r\n"
+                + "        void GetDisplayName(uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);\r\n"
+                + "        void GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);\r\n"
+                + "        void Compare(IShellItem psi, uint hint, out int piOrder);\r\n"
+                + "    }\r\n"
+                + "    [ComImport, Guid(\"d57c7288-d4ad-4768-be02-9d969532d960\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\r\n"
+                + "    private interface IFileOpenDialog {\r\n"
+                + "        [PreserveSig] uint Show(IntPtr hwndParent);\r\n"
+                + "        void SetFileTypes(uint cFileTypes, IntPtr rgFilterSpec);\r\n"
+                + "        void SetFileTypeIndex(uint iFileType);\r\n"
+                + "        void GetFileTypeIndex(out uint piFileType);\r\n"
+                + "        void Advise(IntPtr pfde, out uint pdwCookie);\r\n"
+                + "        void Unadvise(uint dwCookie);\r\n"
+                + "        void SetOptions(uint fos);\r\n"
+                + "        void GetOptions(out uint pfos);\r\n"
+                + "        void SetDefaultFolder(IShellItem psi);\r\n"
+                + "        void SetFolder(IShellItem psi);\r\n"
+                + "        void GetFolder(out IShellItem ppsi);\r\n"
+                + "        void GetCurrentSelection(out IShellItem ppsi);\r\n"
+                + "        void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);\r\n"
+                + "        void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);\r\n"
+                + "        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);\r\n"
+                + "        void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);\r\n"
+                + "        void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);\r\n"
+                + "        void GetResult(out IShellItem ppsi);\r\n"
+                + "        void AddPlace(IShellItem psi, int alignment);\r\n"
+                + "        void SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExtension);\r\n"
+                + "        void Close(int hr);\r\n"
+                + "        void SetClientGuid(ref Guid guid);\r\n"
+                + "        void ClearClientData();\r\n"
+                + "        void SetFilter(IntPtr pFilter);\r\n"
+                + "        void GetResults(out IntPtr ppenum);\r\n"
+                + "        void GetSelectedItems(out IntPtr ppsai);\r\n"
+                + "    }\r\n"
+                + "    [DllImport(\"shell32.dll\", CharSet = CharSet.Unicode, PreserveSig = true)]\r\n"
+                + "    private static extern int SHCreateItemFromParsingName(string pszPath, IntPtr pbc, ref Guid riid, out IShellItem ppv);\r\n"
+                + "    public static string PickFolder(IntPtr ownerHwnd, string title, string initialDir) {\r\n"
+                + "        IFileOpenDialog dlg = (IFileOpenDialog)new FileOpenDialogRCW();\r\n"
+                + "        try {\r\n"
+                + "            uint opts;\r\n"
+                + "            dlg.GetOptions(out opts);\r\n"
+                + "            dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);\r\n"
+                + "            if (!string.IsNullOrEmpty(title)) dlg.SetTitle(title);\r\n"
+                + "            if (!string.IsNullOrEmpty(initialDir)) {\r\n"
+                + "                Guid iidShellItem = new Guid(\"43826d1e-e718-42ee-bc55-a1e261c37bfe\");\r\n"
+                + "                IShellItem initItem;\r\n"
+                + "                if (SHCreateItemFromParsingName(initialDir, IntPtr.Zero, ref iidShellItem, out initItem) == 0 && initItem != null) {\r\n"
+                + "                    dlg.SetFolder(initItem);\r\n"
+                + "                    Marshal.ReleaseComObject(initItem);\r\n"
+                + "                }\r\n"
+                + "            }\r\n"
+                + "            uint hr = dlg.Show(ownerHwnd);\r\n"
+                + "            if (hr == ERROR_CANCELLED || hr != 0) return null;\r\n"
+                + "            IShellItem item;\r\n"
+                + "            dlg.GetResult(out item);\r\n"
+                + "            if (item == null) return null;\r\n"
+                + "            try {\r\n"
+                + "                string path;\r\n"
+                + "                item.GetDisplayName(SIGDN_FILESYSPATH, out path);\r\n"
+                + "                return path;\r\n"
+                + "            } finally {\r\n"
+                + "                Marshal.ReleaseComObject(item);\r\n"
+                + "            }\r\n"
+                + "        } finally {\r\n"
+                + "            Marshal.FinalReleaseComObject(dlg);\r\n"
+                + "        }\r\n"
+                + "    }\r\n"
+                + "}\r\n"
+                + "\"@\r\n"
+                + "if (-not ([System.Management.Automation.PSTypeName]'ProtonComFolderDialog').Type) {\r\n"
+                + "    Add-Type -TypeDefinition $cs -Language CSharp\r\n"
+                + "}\r\n"
+                + "$owner = New-Object System.Windows.Forms.Form\r\n"
+                + "$owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None\r\n"
+                + "$owner.ShowInTaskbar = $false\r\n"
+                + "$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual\r\n"
+                + "$owner.Location = New-Object System.Drawing.Point(-32000, -32000)\r\n"
+                + "$owner.Size = New-Object System.Drawing.Size(1, 1)\r\n"
+                + "$owner.Opacity = 0\r\n"
+                + "$owner.TopMost = $true\r\n"
+                + "try {\r\n"
+                + "    $owner.Show()\r\n"
+                + "    $owner.Activate()\r\n"
+                + "    $dir = if ($env:PROTON_PICK_DIR -and (Test-Path -LiteralPath $env:PROTON_PICK_DIR)) { $env:PROTON_PICK_DIR } else { $null }\r\n"
+                + "    $chosen = [ProtonComFolderDialog]::PickFolder($owner.Handle, $env:PROTON_PICK_TITLE, $dir)\r\n"
+                + "    if ($chosen) { [Console]::WriteLine($chosen) }\r\n"
+                + "} finally {\r\n"
+                + "    try { $owner.Close(); $owner.Dispose() } catch {}\r\n"
+                + "}\r\n";
+    }
+
+    /** Opens the modern Windows 11 File Explorer folder picker via COM IFileOpenDialog (FOS_PICKFOLDERS). */
+    static File pickFolder(Window owner) {
+        return pickFolder(owner, null);
+    }
+
+    static File pickFolder(Window owner, File initDir) {
+        if (IS_WINDOWS) {
+            try {
+                String ps = buildFolderPickerPsScript();
+                String enc = Base64.getEncoder().encodeToString(ps.getBytes(StandardCharsets.UTF_16LE));
+                ProcessBuilder pb = new ProcessBuilder(
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-STA", "-EncodedCommand", enc);
+                Map<String, String> env = pb.environment();
+                env.put("PROTON_PICK_TITLE", "Attach Project Folder");
+                env.put("PROTON_PICK_DIR", (initDir != null && initDir.isDirectory())
+                        ? initDir.getAbsolutePath() : System.getProperty("user.home", "."));
+                Process p = pb.start();
+                String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                boolean finished = p.waitFor(240, TimeUnit.SECONDS);
+                if (!finished) {
+                    p.destroyForcibly();
+                    return null;
+                }
+                if (p.exitValue() == 0) {
+                    for (String line : out.split("\\R")) {
+                        String trimmed = line.trim();
+                        if (!trimmed.isEmpty()) {
+                            File dir = new File(trimmed);
+                            if (dir.isDirectory()) return dir;
+                        }
                     }
+                    return null;
+                }
+            } catch (Throwable ignored) {}
+        }
+        final File[] res = new File[1];
+        try {
+            Runnable r = () -> {
+                String prev = System.getProperty("apple.awt.fileDialogForDirectories");
+                System.setProperty("apple.awt.fileDialogForDirectories", "true");
+                try {
+                    Frame ownerFrame = owner instanceof Frame ? (Frame) owner : null;
+                    FileDialog fd = new FileDialog(ownerFrame, "Select Folder", FileDialog.LOAD);
+                    if (initDir != null && initDir.isDirectory()) fd.setDirectory(initDir.getAbsolutePath());
+                    fd.setVisible(true);
+                    if (fd.getFile() != null) {
+                        File cand = new File(fd.getDirectory(), fd.getFile());
+                        if (cand.isDirectory()) res[0] = cand;
+                        else if (cand.getParentFile() != null && cand.getParentFile().isDirectory()) res[0] = cand.getParentFile();
+                    }
+                } finally {
+                    if (prev == null) System.clearProperty("apple.awt.fileDialogForDirectories");
+                    else System.setProperty("apple.awt.fileDialogForDirectories", prev);
                 }
             };
-            if (SwingUtilities.isEventDispatchThread()) pick.run();
-            else SwingUtilities.invokeAndWait(pick);
+            if (SwingUtilities.isEventDispatchThread()) r.run();
+            else SwingUtilities.invokeAndWait(r);
         } catch (Throwable ignored) {}
-        return out;
+        return res[0];
+    }
+
+    /** Shows the dark Midnight-Graphite 2-option Attach menu anchored to anchor (runs pickers off-EDT). */
+    static void showAttachMenu(
+            Window owner,
+            Component anchor,
+            int anchorX,
+            int anchorY,
+            boolean preferAbove,
+            Runnable onBeforePick,
+            Runnable onMenuCanceled,
+            java.util.function.Consumer<File> onPicked,
+            Runnable onPickerFinished) {
+        final boolean[] launched = {false};
+        JPopupMenu popup = new JPopupMenu() {
+            @Override public void paint(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 12f, 12f);
+                g2.setColor(new Color(14, 18, 30, 246));
+                g2.fill(rr);
+                g2.setPaint(new GradientPaint(0, 0, new Color(255, 255, 255, 42), 0, h, Theme.alpha(Theme.ACCENT, 0.25)));
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(rr);
+                g2.dispose();
+                super.paintChildren(g);
+            }
+        };
+        popup.setOpaque(false);
+        popup.setLightWeightPopupEnabled(true);
+        popup.setBorder(new EmptyBorder(6, 6, 6, 6));
+
+        JPanel box = new JPanel();
+        box.setOpaque(false);
+        box.setLayout(new BoxLayout(box, BoxLayout.Y_AXIS));
+        box.add(makeAttachOptionRow("Attach File...", false, () -> {
+            launched[0] = true;
+            popup.setVisible(false);
+            if (onBeforePick != null) onBeforePick.run();
+            Thread th = new Thread(() -> {
+                File f = null;
+                try { f = pickFile(owner); } catch (Throwable ignored) {}
+                final File res = f;
+                SwingUtilities.invokeLater(() -> {
+                    try {
+                        if (res != null && onPicked != null) onPicked.accept(res);
+                    } finally {
+                        if (onPickerFinished != null) onPickerFinished.run();
+                    }
+                });
+            }, "proton-native-file-picker");
+            th.setDaemon(true);
+            th.start();
+        }));
+        box.add(Box.createVerticalStrut(3));
+        box.add(makeAttachOptionRow("Attach Folder...", true, () -> {
+            launched[0] = true;
+            popup.setVisible(false);
+            if (onBeforePick != null) onBeforePick.run();
+            Thread th = new Thread(() -> {
+                File dir = null;
+                try { dir = pickFolder(owner); } catch (Throwable ignored) {}
+                final File res = dir;
+                SwingUtilities.invokeLater(() -> {
+                    try {
+                        if (res != null && onPicked != null) onPicked.accept(res);
+                    } finally {
+                        if (onPickerFinished != null) onPickerFinished.run();
+                    }
+                });
+            }, "proton-native-folder-picker");
+            th.setDaemon(true);
+            th.start();
+        }));
+        popup.add(box);
+        popup.addPopupMenuListener(new javax.swing.event.PopupMenuListener() {
+            @Override public void popupMenuWillBecomeVisible(javax.swing.event.PopupMenuEvent e) {}
+            @Override public void popupMenuWillBecomeInvisible(javax.swing.event.PopupMenuEvent e) {
+                if (!launched[0] && onMenuCanceled != null) {
+                    SwingUtilities.invokeLater(onMenuCanceled);
+                }
+            }
+            @Override public void popupMenuCanceled(javax.swing.event.PopupMenuEvent e) {
+                if (!launched[0] && onMenuCanceled != null) {
+                    SwingUtilities.invokeLater(onMenuCanceled);
+                }
+            }
+        });
+
+        Dimension ps = popup.getPreferredSize();
+        Component invoker = (anchor != null && anchor.isShowing()) ? anchor
+                : (owner != null && owner.isShowing() ? owner : null);
+        if (invoker == null) {
+            if (onMenuCanceled != null) onMenuCanceled.run();
+            return;
+        }
+        int showY = preferAbove ? (anchorY - ps.height - 6) : anchorY;
+        if (preferAbove) {
+            try {
+                Point pOnScreen = invoker.getLocationOnScreen();
+                if (pOnScreen.y + showY < 8) showY = anchorY + invoker.getHeight() + 6;
+            } catch (Throwable ignored) {}
+        }
+        popup.show(invoker, anchorX, showY);
+    }
+
+    private static JButton makeAttachOptionRow(String label, boolean isFolder, Runnable onClick) {
+        JButton b = new JButton(label) {
+            private boolean hover = false;
+            {
+                setOpaque(false);
+                setContentAreaFilled(false);
+                setBorderPainted(false);
+                setFocusPainted(false);
+                setHorizontalAlignment(SwingConstants.LEFT);
+                setFont(Fnt.get(Font.PLAIN, 12.2f));
+                setForeground(Theme.TEXT);
+                setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                setBorder(new EmptyBorder(6, 30, 6, 14));
+                setMaximumSize(new Dimension(210, 32));
+                setPreferredSize(new Dimension(176, 32));
+                addMouseListener(new MouseAdapter() {
+                    @Override public void mouseEntered(MouseEvent e) { hover = true; repaint(); }
+                    @Override public void mouseExited(MouseEvent e) { hover = false; repaint(); }
+                });
+                addActionListener(e -> onClick.run());
+            }
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                if (hover) {
+                    RoundRectangle2D rr = new RoundRectangle2D.Float(1f, 1f, w - 2f, h - 2f, 8f, 8f);
+                    g2.setColor(Theme.alpha(Theme.ACCENT, 0.16));
+                    g2.fill(rr);
+                    g2.setColor(Theme.alpha(Theme.ACCENT, 0.38));
+                    g2.setStroke(new BasicStroke(1f));
+                    g2.draw(rr);
+                }
+                g2.setColor(hover ? Theme.ACCENT : Theme.TEXT2);
+                g2.setStroke(new BasicStroke(1.35f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                int ix = 11, iy = h / 2 - 5;
+                if (isFolder) {
+                    Path2D.Float fp = new Path2D.Float();
+                    fp.moveTo(ix, iy + 2);
+                    fp.lineTo(ix + 4.5, iy + 2);
+                    fp.lineTo(ix + 6.2, iy + 4);
+                    fp.lineTo(ix + 12, iy + 4);
+                    fp.lineTo(ix + 12, iy + 10);
+                    fp.lineTo(ix, iy + 10);
+                    fp.closePath();
+                    g2.draw(fp);
+                } else {
+                    g2.draw(new RoundRectangle2D.Float(ix + 1.5f, iy + 0.5f, 9f, 11f, 2f, 2f));
+                    g2.draw(new Line2D.Float(ix + 4f, iy + 4.5f, ix + 8f, iy + 4.5f));
+                    g2.draw(new Line2D.Float(ix + 4f, iy + 7.2f, ix + 8f, iy + 7.2f));
+                }
+                g2.dispose();
+                super.paintComponent(g);
+            }
+        };
+        return b;
     }
 }
 
 /* =============================================================== */
+
 /*  FIRST-RUN SETUP -- independent free-tier BYOK setup            */
 /* =============================================================== */
+
 
 @SuppressWarnings("serial")
 class SetupWindow extends JFrame {
@@ -2072,8 +2479,10 @@ class SetupWindow extends JFrame {
 }
 
 /* =============================================================== */
+
 /*  SHARED STATE                                                   */
 /* =============================================================== */
+
 
 /** Dedicated operating modes: full workstation vs. hands-free voice coworker. */
 enum AppMode { ASSISTANT, VOICE }
@@ -2129,8 +2538,10 @@ final class S {
 }
 
 /* =============================================================== */
+
 /*  WINDOW CHROME: resize border, title bar, window buttons        */
 /* =============================================================== */
+
 
 @SuppressWarnings("serial")
 class ResizePanel extends JPanel {
@@ -2394,8 +2805,10 @@ class TitleBar extends JPanel {
 }
 
 /* =============================================================== */
+
 /*  PROTON FRAME                                                   */
 /* =============================================================== */
+
 
 @SuppressWarnings("serial")
 class ProtonFrame extends JFrame {
@@ -2482,7 +2895,8 @@ class ProtonFrame extends JFrame {
         ambient  = new AmbientPanel();
         titleBar = new TitleBar(this);
         rail     = new RailPanel(s, glass);
-        topBar   = new TopBar(s, this::openSettingsAtLocalAi);
+        topBar   = new TopBar(s, this::openSettingsAtLocalAi, () -> ProtonLiveEngine.toggle(brain, ProtonFrame.this));
+        ProtonLiveEngine.setTopBarHook(topBar::repaint);
         stage    = new StagePanel(s);
         dock     = new DockPanel(s);
         orb      = stage.orb;
@@ -2522,7 +2936,7 @@ class ProtonFrame extends JFrame {
         wireCompanionHooks();
         dock.setIdleChipActions(
                 this::openIdeWindow,
-                this::openAttachDialog,
+                () -> openAttachDialog(dock.getAttachChip()),
                 this::startRegionSnip,
                 this::toggleClipboardQuickActions,
                 this::showSkillsCard,
@@ -2567,6 +2981,7 @@ class ProtonFrame extends JFrame {
         if (!GraphicsEnvironment.isHeadless() && !"true".equalsIgnoreCase(System.getProperty("proton.disableGlobalHooks"))) {
             GlobalHotkeyHook.start(
                     ctx -> SwingUtilities.invokeLater(() -> toggleQuickSummon(ctx)),
+                    ctx -> SwingUtilities.invokeLater(() -> ProtonLiveEngine.toggle(brain, ProtonFrame.this)),
                     () -> SwingUtilities.invokeLater(() -> {
                         ProtonTray.refreshTooltip();
                         if (settingsPanel != null) settingsPanel.refreshQuickSummonState();
@@ -3527,6 +3942,7 @@ class ProtonFrame extends JFrame {
         ProtonTray.install(
                 this::showFromTray,
                 () -> toggleQuickSummon(GlobalHotkeyHook.getActiveWindowContext()),
+                () -> ProtonLiveEngine.toggle(brain, ProtonFrame.this),
                 this::shutdown);
     }
 
@@ -3617,6 +4033,8 @@ class ProtonFrame extends JFrame {
             outsideClickListener = null;
         }
         stopWake();
+        try { ProtonLiveEngine.stop(); } catch (Throwable ignored) {}
+        try { SnapTriggerKit.disarm(); } catch (Throwable ignored) {}
         removeTray();
         if (liquidGlass != null) liquidGlass.stopTimers();
         if (ticker != null) ticker.stop();
@@ -3781,11 +4199,28 @@ class ProtonFrame extends JFrame {
     }
 
     void openAttachDialog() {
+        openAttachDialog(dock != null && dock.getAttachChip().isShowing()
+                ? (Component) dock.getAttachChip()
+                : (composer != null ? (Component) composer.attach : ProtonFrame.this));
+    }
+
+    void openAttachDialog(Component anchor) {
         dismissPopovers();
-        List<File> chosen = UiKit.openFileOrFolderPicker(ProtonFrame.this);
-        if (chosen != null && !chosen.isEmpty()) {
-            attachFiles(chosen);
-        }
+        Component target = anchor != null && anchor.isShowing() ? anchor : ProtonFrame.this;
+        NativeFilePicker.showAttachMenu(
+                ProtonFrame.this,
+                target,
+                0,
+                0,
+                true,
+                null,
+                null,
+                picked -> {
+                    if (picked != null && picked.exists()) {
+                        attachFiles(Collections.singletonList(picked));
+                    }
+                },
+                null);
     }
 
     void openAttachmentInIde(Attachment att) {
@@ -4250,12 +4685,16 @@ class ProtonFrame extends JFrame {
 }
 
 /* =============================================================== */
+
 /*  MIC CAPTURE  (records + voice activity detection)              */
 /* =============================================================== */
 
+
 /* =============================================================== */
+
 /*  SETTINGS STORE + WAKE WORD ("Hey Proton")                      */
 /* =============================================================== */
+
 
 final class Prefs {
     private static final File F = new File(System.getProperty("user.home"), ".proton-ai.properties");
@@ -4293,8 +4732,10 @@ final class Prefs {
 }
 
 /* =============================================================== */
+
 /*  ZERO-MODULE HTTP + COMPILER BRIDGE (java.base Only)            */
 /* =============================================================== */
+
 
 final class NetKit {
     static final class HttpRes {
@@ -4471,9 +4912,11 @@ final class NetKit {
 }
 
 /* =============================================================== */
+
 /*  OFFLINE LOCAL AI -- auto-discovery + inference for Ollama &    */
 /*  LM Studio (OpenAI-compatible /v1/chat/completions endpoint).   */
 /* =============================================================== */
+
 
 final class LocalAiKit {
     static final String MODE_CLOUD  = "cloud";
@@ -4882,8 +5325,336 @@ final class LocalAiKit {
 }
 
 /* =============================================================== */
-/*  GITHUB UPDATER -- checks Hellototech/Proton for new commits,    */
-/*  installs the newest main.java and recompiles it.                */
+
+/* =============================================================== */
+/*  ANTI-BRICK SELF-HEALING, WATCHDOG & CRASH LOGGER (BootGuard)   */
+/* =============================================================== */
+
+final class BootGuard {
+    static final int HEALTHY_CONFIRM_MS = 8000;
+    static final long MAX_CRASH_LOG_BYTES = 256L * 1024L;
+    static volatile File protonDirOverride = null;
+    private static volatile boolean crashHandlerInstalled = false;
+    private static volatile javax.swing.Timer healthyTimer = null;
+
+    private BootGuard() {}
+
+    static File protonDir() {
+        if (protonDirOverride != null) return protonDirOverride;
+        return new File(System.getProperty("user.home", "."), ".proton");
+    }
+
+    static File backupLastGoodDir() {
+        return new File(new File(protonDir(), "backup"), "last_good");
+    }
+
+    static File backupMetaFile() {
+        return new File(backupLastGoodDir(), "backup_meta.json");
+    }
+
+    static File bootStateFile() {
+        return new File(protonDir(), "boot_state.json");
+    }
+
+    static File crashLogFile() {
+        return new File(protonDir(), "crash.log");
+    }
+
+    private static void ensureDir(File d) {
+        if (d != null && !d.isDirectory()) d.mkdirs();
+    }
+
+    static synchronized void installCrashHandler() {
+        if (crashHandlerInstalled) return;
+        crashHandlerInstalled = true;
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((th, ex) -> {
+            logCrash(th != null ? th.getName() : "unknown", ex);
+            if (prev != null) {
+                try { prev.uncaughtException(th, ex); } catch (Throwable ignored) {}
+            } else if (ex != null) {
+                ex.printStackTrace(System.err);
+            }
+        });
+    }
+
+    static synchronized void logCrash(String threadName, Throwable ex) {
+        try {
+            File f = crashLogFile();
+            ensureDir(f.getParentFile());
+            StringWriter sw = new StringWriter();
+            PrintWriter pw = new PrintWriter(sw);
+            pw.println("[" + java.time.Instant.now().toString() + "] [" + main.APP_VERSION + "] thread=" + threadName);
+            if (ex != null) ex.printStackTrace(pw);
+            pw.println("---");
+            pw.flush();
+            byte[] add = sw.toString().getBytes(StandardCharsets.UTF_8);
+            if (f.isFile() && f.length() + add.length > MAX_CRASH_LOG_BYTES) {
+                byte[] existing = Files.readAllBytes(f.toPath());
+                int keep = (int) Math.min(existing.length, MAX_CRASH_LOG_BYTES / 2);
+                int off = existing.length - keep;
+                byte[] merged = new byte[keep + add.length];
+                System.arraycopy(existing, off, merged, 0, keep);
+                System.arraycopy(add, 0, merged, keep, add.length);
+                Files.write(f.toPath(), merged);
+            } else {
+                Files.write(f.toPath(), add,
+                        java.nio.file.StandardOpenOption.CREATE,
+                        java.nio.file.StandardOpenOption.APPEND);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static String jsonEsc(String s) {
+        if (s == null) return "\"\"";
+        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\r", "").replace("\n", " ") + "\"";
+    }
+
+    private static String readStringField(String json, String key, String def) {
+        if (json == null) return def;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\"" + java.util.regex.Pattern.quote(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"")
+                .matcher(json);
+        if (!m.find()) return def;
+        return m.group(1).replace("\\\"", "\"").replace("\\\\", "\\");
+    }
+
+    private static boolean readBoolField(String json, String key, boolean def) {
+        if (json == null) return def;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\"" + java.util.regex.Pattern.quote(key) + "\"\\s*:\\s*(true|false)")
+                .matcher(json);
+        return m.find() ? "true".equals(m.group(1)) : def;
+    }
+
+    private static int readIntField(String json, String key, int def) {
+        if (json == null) return def;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\"" + java.util.regex.Pattern.quote(key) + "\"\\s*:\\s*(-?\\d+)")
+                .matcher(json);
+        if (!m.find()) return def;
+        try { return Integer.parseInt(m.group(1)); } catch (Throwable ignored) { return def; }
+    }
+
+    private static void writeTextAtomic(File f, String txt) throws IOException {
+        ensureDir(f.getParentFile());
+        File tmp = new File(f.getPath() + ".tmp");
+        Files.write(tmp.toPath(), txt.getBytes(StandardCharsets.UTF_8));
+        Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    static synchronized void writeBootState(boolean pendingVerify, int attempts,
+                                            String prevVer, String newVer, String healedNotice) {
+        try {
+            String json = "{\n"
+                    + "  \"pendingVerify\": " + pendingVerify + ",\n"
+                    + "  \"attempts\": " + attempts + ",\n"
+                    + "  \"prevVersion\": " + jsonEsc(prevVer) + ",\n"
+                    + "  \"newVersion\": " + jsonEsc(newVer) + ",\n"
+                    + "  \"healedNotice\": " + jsonEsc(healedNotice) + "\n"
+                    + "}\n";
+            writeTextAtomic(bootStateFile(), json);
+        } catch (Throwable ignored) {}
+    }
+
+    static synchronized boolean isPendingVerify() {
+        try {
+            File f = bootStateFile();
+            if (!f.isFile()) return false;
+            String raw = Files.readString(f.toPath(), StandardCharsets.UTF_8);
+            return readBoolField(raw, "pendingVerify", false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Copies current verified main.java + compiled .class files into ~/.proton/backup/last_good/. */
+    static synchronized boolean createBackupSnapshot(String currentVersion) {
+        return createBackupSnapshot(UpdateKit.appDir(), UpdateKit.classesDir(UpdateKit.appDir()), currentVersion);
+    }
+
+    static synchronized boolean createBackupSnapshot(File appDir, File classesDir, String currentVersion) {
+        try {
+            File bdir = backupLastGoodDir();
+            ensureDir(bdir);
+            File[] stale = bdir.listFiles();
+            if (stale != null) {
+                for (File s : stale) {
+                    if (s.isDirectory()) UpdateKit.deleteTree(s);
+                    else if (s.getName().endsWith(".class") || s.getName().equals("main.java")) s.delete();
+                }
+            }
+            File srcJava = new File(appDir, "main.java");
+            if (srcJava.isFile()) {
+                UpdateKit.copyFile(srcJava, new File(bdir, "main.java"));
+            }
+            File clsOut = UpdateKit.isPackaged() ? new File(bdir, "classes") : bdir;
+            ensureDir(clsOut);
+            if (classesDir != null && classesDir.isDirectory()) {
+                UpdateKit.copyTree(classesDir, clsOut);
+            }
+            String meta = "{\n"
+                    + "  \"version\": " + jsonEsc(currentVersion == null ? main.APP_VERSION : currentVersion) + ",\n"
+                    + "  \"timestamp\": " + jsonEsc(java.time.Instant.now().toString()) + ",\n"
+                    + "  \"timestampMs\": " + System.currentTimeMillis() + "\n"
+                    + "}\n";
+            writeTextAtomic(backupMetaFile(), meta);
+            return true;
+        } catch (Throwable ex) {
+            logCrash("boot-guard-backup", ex);
+            return false;
+        }
+    }
+
+    static boolean hasBackup() {
+        File bdir = backupLastGoodDir();
+        if (!bdir.isDirectory()) return false;
+        return new File(bdir, "main.java").isFile() || new File(bdir, "main.class").isFile()
+                || new File(new File(bdir, "classes"), "main.class").isFile();
+    }
+
+    static String backupVersion() {
+        try {
+            File mf = backupMetaFile();
+            if (!mf.isFile()) return "";
+            String raw = Files.readString(mf.toPath(), StandardCharsets.UTF_8);
+            return readStringField(raw, "version", "");
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    static synchronized void markPendingVerify(String prevVersion, String newVersion) {
+        writeBootState(true, 0, prevVersion, newVersion, "");
+    }
+
+    static synchronized boolean restoreBackupInto(File appDir, File classesDir) {
+        try {
+            if (!hasBackup()) return false;
+            File bdir = backupLastGoodDir();
+            File bakJava = new File(bdir, "main.java");
+            if (bakJava.isFile()) {
+                UpdateKit.copyFile(bakJava, new File(appDir, "main.java"));
+            }
+            File srcClsDir = new File(bdir, "classes").isDirectory() ? new File(bdir, "classes") : bdir;
+            if (classesDir != null) {
+                ensureDir(classesDir);
+                File[] existing = classesDir.listFiles((d, n) -> n.endsWith(".class"));
+                if (existing != null) for (File ef : existing) ef.delete();
+                UpdateKit.copyTree(srcClsDir, classesDir);
+            }
+            return true;
+        } catch (Throwable ex) {
+            logCrash("boot-guard-restore", ex);
+            return false;
+        }
+    }
+
+    /** Called at startup before SingleInstanceLock. Returns true if it auto-healed & relaunched. */
+    static synchronized boolean checkAndHealBeforeBoot(boolean trayFlag) {
+        return checkAndHealBeforeBoot(UpdateKit.appDir(), UpdateKit.classesDir(UpdateKit.appDir()), trayFlag, true);
+    }
+
+    static synchronized boolean checkAndHealBeforeBoot(File appDir, File classesDir, boolean trayFlag, boolean doRelaunch) {
+        try {
+            File sf = bootStateFile();
+            if (!sf.isFile()) return false;
+            String raw = Files.readString(sf.toPath(), StandardCharsets.UTF_8);
+            boolean pending = readBoolField(raw, "pendingVerify", false);
+            if (!pending) return false;
+            int attempts = readIntField(raw, "attempts", 0);
+            String prevVer = readStringField(raw, "prevVersion", "");
+            String newVer = readStringField(raw, "newVersion", "");
+            if (attempts >= 2) {
+                boolean restored = restoreBackupInto(appDir, classesDir);
+                String targetVer = !prevVer.isEmpty() ? prevVer : backupVersion();
+                if (targetVer.isEmpty()) targetVer = "previous version";
+                writeBootState(false, 0, prevVer, newVer, restored ? targetVer : "");
+                if (restored) {
+                    System.err.println("[proton] boot-guard: auto-healed unstable update (" + newVer + " -> " + targetVer + ")");
+                    if (doRelaunch) {
+                        main.restartAppWithExtraArg(trayFlag ? "--tray" : null);
+                        return true;
+                    }
+                    return true;
+                }
+                return false;
+            }
+            writeBootState(true, attempts + 1, prevVer, newVer, "");
+        } catch (Throwable ex) {
+            logCrash("boot-guard-check", ex);
+        }
+        return false;
+    }
+
+    static synchronized void confirmHealthyNow() {
+        try {
+            File sf = bootStateFile();
+            if (!sf.isFile()) return;
+            String raw = Files.readString(sf.toPath(), StandardCharsets.UTF_8);
+            if (!readBoolField(raw, "pendingVerify", false)) return;
+            String prevVer = readStringField(raw, "prevVersion", "");
+            String newVer = readStringField(raw, "newVersion", "");
+            String notice = readStringField(raw, "healedNotice", "");
+            writeBootState(false, 0, prevVer, newVer, notice);
+            System.out.println("[proton] boot-guard: build verified healthy (pendingVerify=false)");
+        } catch (Throwable ignored) {}
+    }
+
+    static void scheduleHealthyConfirm() {
+        try {
+            if (!isPendingVerify()) return;
+            if (healthyTimer != null) healthyTimer.stop();
+            healthyTimer = new javax.swing.Timer(HEALTHY_CONFIRM_MS, e -> {
+                confirmHealthyNow();
+                if (healthyTimer != null) healthyTimer.stop();
+            });
+            healthyTimer.setRepeats(false);
+            healthyTimer.start();
+        } catch (Throwable ignored) {}
+    }
+
+    static synchronized String consumeHealedNotice() {
+        try {
+            File sf = bootStateFile();
+            if (!sf.isFile()) return "";
+            String raw = Files.readString(sf.toPath(), StandardCharsets.UTF_8);
+            String notice = readStringField(raw, "healedNotice", "");
+            if (notice.isEmpty()) return "";
+            boolean pending = readBoolField(raw, "pendingVerify", false);
+            int attempts = readIntField(raw, "attempts", 0);
+            String prevVer = readStringField(raw, "prevVersion", "");
+            String newVer = readStringField(raw, "newVersion", "");
+            writeBootState(pending, attempts, prevVer, newVer, "");
+            return notice;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    static void rollbackNowAsync() {
+        Thread th = new Thread(() -> {
+            if (!hasBackup()) return;
+            String targetVer = backupVersion();
+            if (targetVer.isEmpty()) targetVer = "previous version";
+            boolean ok = restoreBackupInto(UpdateKit.appDir(), UpdateKit.classesDir(UpdateKit.appDir()));
+            if (ok) {
+                writeBootState(false, 0, targetVer, main.APP_VERSION, targetVer);
+                MemoryToast.show("Rolling back PROTON", "Restoring " + targetVer + " \u00B7 restarting\u2026", 0);
+                try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
+                SwingUtilities.invokeLater(main::restartApp);
+            } else {
+                ProactiveToast.show("Rollback Failed", "Could not restore backup files.", null, 2, null);
+            }
+        }, "proton-rollback");
+        th.setDaemon(true);
+        th.start();
+    }
+}
+
+/* =============================================================== */
+/*  GITHUB UPDATER v2 -- staged pre-flight compile + BootGuard     */
 /* =============================================================== */
 
 final class UpdateKit {
@@ -5030,8 +5801,11 @@ final class UpdateKit {
             File buildDir = new File(tmp, "build");
             compile(src, buildDir);
 
-            set(INSTALLING, "Installing update\u2026");
+            set(INSTALLING, "Backing up verified build\u2026");
+            BootGuard.createBackupSnapshot(appDir, classesTarget, main.APP_VERSION);
             if (target.isFile()) copyFile(target, backup);
+            String nextVer = extractRemoteVersion(src, shortSha(sha));
+            set(INSTALLING, "Installing update\u2026");
             try {
                 copyFile(src, target);
                 // Clear old .class files in app\classes\ when packaged so removed inner classes don't linger
@@ -5042,9 +5816,11 @@ final class UpdateKit {
                 copyTree(buildDir, classesTarget);
             } catch (IOException ce) {
                 if (backup.isFile()) copyFile(backup, target);
+                BootGuard.restoreBackupInto(appDir, classesTarget);
                 throw ce;
             }
             Prefs.setString("update.commit", sha);
+            BootGuard.markPendingVerify(main.APP_VERSION, nextVer);
 
             if (restartWhenDone) {
                 set(UPDATED, "Updated (" + main.APP_VERSION + ") \u00B7 restarting\u2026");
@@ -5150,12 +5926,44 @@ final class UpdateKit {
         return out;
     }
 
-    private static void compile(File source, File classesDir) throws IOException {
+    private static String extractRemoteVersion(File src, String fallback) {
+        try {
+            String head = Files.readString(src.toPath(), StandardCharsets.UTF_8);
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("APP_VERSION\\s*=\\s*\"([^\"]+)\"").matcher(head);
+            if (m.find()) return m.group(1).trim();
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    static void compile(File source, File classesDir) throws IOException {
         if (!classesDir.isDirectory() && !classesDir.mkdirs())
             throw new IOException("Couldn't prepare the update folder.");
+        IOException firstErr = null;
+        try {
+            compileWithMode(source, classesDir, true);
+        } catch (IOException ex) {
+            firstErr = ex;
+            String msg = String.valueOf(ex.getMessage()).toLowerCase(Locale.ROOT);
+            if (msg.contains("limit-modules") || msg.contains("invalid flag") || msg.contains("unrecognized option")) {
+                compileWithMode(source, classesDir, false);
+                firstErr = null;
+            }
+        }
+        if (firstErr != null) throw firstErr;
+        File verifiedMain = new File(classesDir, "main.class");
+        if (!verifiedMain.isFile() || verifiedMain.length() <= 0) {
+            throw new IOException("Staged compile produced no main.class — update aborted.");
+        }
+    }
+
+    private static void compileWithMode(File source, File classesDir, boolean limitModules) throws IOException {
         ByteArrayOutputStream err = new ByteArrayOutputStream();
-        int rc = NetKit.trySystemJavaCompiler(err, "-encoding", "UTF-8", "-d",
-                classesDir.getAbsolutePath(), source.getAbsolutePath());
+        int rc = limitModules
+                ? NetKit.trySystemJavaCompiler(err, "-encoding", "UTF-8", "--limit-modules", "java.base,java.desktop",
+                        "-d", classesDir.getAbsolutePath(), source.getAbsolutePath())
+                : NetKit.trySystemJavaCompiler(err, "-encoding", "UTF-8",
+                        "-d", classesDir.getAbsolutePath(), source.getAbsolutePath());
         if (rc != Integer.MIN_VALUE) {
             if (rc != 0) throw new IOException(compileError(
                     new String(err.toByteArray(), StandardCharsets.UTF_8)));
@@ -5170,8 +5978,13 @@ final class UpdateKit {
                     + File.separator + "bin" + File.separator + "javac");
         }
         if (!javac.isFile()) throw new IOException("Java compiler not found on this PC.");
-        ProcessBuilder pb = new ProcessBuilder(javac.getAbsolutePath(),
-                "-encoding", "UTF-8", "-d", classesDir.getAbsolutePath(), source.getAbsolutePath());
+        List<String> cmd = new ArrayList<>();
+        cmd.add(javac.getAbsolutePath());
+        cmd.add("-encoding"); cmd.add("UTF-8");
+        if (limitModules) { cmd.add("--limit-modules"); cmd.add("java.base,java.desktop"); }
+        cmd.add("-d"); cmd.add(classesDir.getAbsolutePath());
+        cmd.add(source.getAbsolutePath());
+        ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
         Process p = pb.start();
         String log = readAll(p.getInputStream());
@@ -5198,12 +6011,12 @@ final class UpdateKit {
         return "Update failed \u00B7 " + pick;
     }
 
-        private static boolean isPackaged() {
+        static boolean isPackaged() {
         return "true".equalsIgnoreCase(System.getProperty("proton.packaged"));
         }
 
     /** Folder that holds the running main.java (app\ when packaged, project folder from source). */
-    private static File appDir() {
+    static File appDir() {
         String prop = System.getProperty("proton.appdir", "");
         if (!prop.isEmpty()) {
             File d = new File(prop);
@@ -5227,7 +6040,7 @@ final class UpdateKit {
     }
 
     /** Where compiled .class files live: app\classes\ when packaged, appDir\ from source. */
-    private static File classesDir(File appDir) {
+    static File classesDir(File appDir) {
         if (isPackaged()) {
             File cls = new File(appDir, "classes");
             if (!cls.isDirectory()) cls.mkdirs();
@@ -5236,7 +6049,7 @@ final class UpdateKit {
         return appDir;
     }
 
-    private static void copyFile(File from, File to) throws IOException {
+    static void copyFile(File from, File to) throws IOException {
         if (to.getParentFile() != null) Files.createDirectories(to.getParentFile().toPath());
         IOException last = null;
         for (int attempt = 0; attempt < 3; attempt++) {
@@ -5254,7 +6067,7 @@ final class UpdateKit {
         throw last;
     }
 
-    private static void copyTree(File from, File to) throws IOException {
+    static void copyTree(File from, File to) throws IOException {
         File[] kids = from.listFiles();
         if (kids == null) return;
         if (!to.isDirectory() && !to.mkdirs()) throw new IOException("Couldn't write the update.");
@@ -5265,7 +6078,7 @@ final class UpdateKit {
         }
     }
 
-    private static void deleteTree(File f) {
+    static void deleteTree(File f) {
         try {
             if (f == null || !f.exists()) return;
             File[] kids = f.listFiles();
@@ -5401,8 +6214,10 @@ final class WakeWord {
 }
 
 /* =============================================================== */
+
 /*  NOISE CANCELLATION -- real-time mic denoiser (pure Java)       */
 /* =============================================================== */
+
 
 /**
  * Streaming noise suppressor for the microphone: 90 Hz high-pass (rumble / AC hum), then an STFT
@@ -5856,6 +6671,7 @@ final class GlobalHotkeyHook {
     private static volatile boolean running = false;
     private static volatile boolean shutdownHookAdded = false;
     private static volatile java.util.function.Consumer<WindowContext> triggerCb;
+    private static volatile java.util.function.Consumer<WindowContext> liveTriggerCb;
     private static volatile Runnable statusCb;
     private static final Object LOCK = new Object();
 
@@ -5962,7 +6778,14 @@ final class GlobalHotkeyHook {
     }
 
     static void start(java.util.function.Consumer<WindowContext> onTriggered, Runnable onStatusChanged) {
+        start(onTriggered, null, onStatusChanged);
+    }
+
+    static void start(java.util.function.Consumer<WindowContext> onTriggered,
+                      java.util.function.Consumer<WindowContext> onLiveTriggered,
+                      Runnable onStatusChanged) {
         triggerCb = onTriggered;
+        liveTriggerCb = onLiveTriggered;
         statusCb = onStatusChanged;
         if (!shutdownHookAdded) {
             shutdownHookAdded = true;
@@ -6048,6 +6871,14 @@ final class GlobalHotkeyHook {
                     System.out.println("[proton] global quick-summon unavailable (hotkey claimed by another app)");
                     notifyStatus();
                     break;
+                } else if (trim.startsWith("HOTKEY_LIVE|")) {
+                    String[] parts = trim.split("\\|", 3);
+                    String proc = parts.length > 1 ? parts[1].trim() : "";
+                    String title = parts.length > 2 ? parts[2].trim() : "";
+                    WindowContext wc = new WindowContext(proc, title, System.currentTimeMillis());
+                    fgCache = wc;
+                    java.util.function.Consumer<WindowContext> lcb = liveTriggerCb;
+                    if (lcb != null) lcb.accept(wc);
                 } else if (trim.startsWith("HOTKEY|")) {
                     String[] parts = trim.split("\\|", 3);
                     String proc = parts.length > 1 ? parts[1].trim() : "";
@@ -6149,18 +6980,20 @@ final class GlobalHotkeyHook {
             + "      if (ok) { Console.Out.WriteLine(\"FALLBACK|\" + fLbl); Console.Out.Flush(); }\n"
             + "      else { Console.Out.WriteLine(\"FAILED|Unavailable\"); Console.Out.Flush(); return; }\n"
             + "    }\n"
+            + "    bool okLive = RegisterHotKey(IntPtr.Zero, 2, 0x0001u | 0x0004u | 0x4000u, 0x20u);\n"
             + "    IntPtr timer = SetTimer(IntPtr.Zero, new IntPtr(1), 1500, IntPtr.Zero);\n"
             + "    try {\n"
             + "      MSG msg;\n"
             + "      while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) {\n"
             + "        if (msg.message == 0x0312) {\n"
+            + "          int hkId = msg.wParam.ToInt32();\n"
             + "          IntPtr fg = GetForegroundWindow();\n"
             + "          StringBuilder sb = new StringBuilder(512);\n"
             + "          if (fg != IntPtr.Zero) GetWindowText(fg, sb, 512);\n"
             + "          uint pid = 0; if (fg != IntPtr.Zero) GetWindowThreadProcessId(fg, out pid);\n"
             + "          string proc = \"\"; try { if (pid > 0) proc = Process.GetProcessById((int)pid).ProcessName; } catch {}\n"
             + "          string title = sb.ToString().Replace('\\r', ' ').Replace('\\n', ' ');\n"
-            + "          Console.Out.WriteLine(\"HOTKEY|\" + proc.Replace('\\r', ' ').Replace('\\n', ' ') + \"|\" + title);\n"
+            + "          Console.Out.WriteLine((hkId == 2 ? \"HOTKEY_LIVE|\" : \"HOTKEY|\") + proc.Replace('\\r', ' ').Replace('\\n', ' ') + \"|\" + title);\n"
             + "          Console.Out.Flush();\n"
             + "        } else if (msg.message == 0x0113) {\n"
             + "          try { Process.GetProcessById(parentPid); } catch { break; }\n"
@@ -6168,6 +7001,7 @@ final class GlobalHotkeyHook {
             + "      }\n"
             + "    } finally {\n"
             + "      if (timer != IntPtr.Zero) KillTimer(IntPtr.Zero, new IntPtr(1));\n"
+            + "      if (okLive) UnregisterHotKey(IntPtr.Zero, 2);\n"
             + "      UnregisterHotKey(IntPtr.Zero, 1);\n"
             + "    }\n"
             + "  }\n"
@@ -6424,7 +7258,7 @@ final class WarmWinTts {
 @SuppressWarnings("serial")
 class SettingsPanel extends JComponent {
     private static final int PANEL_W = 396;
-    private static final int CONTENT_H = 1156;
+    private static final int CONTENT_H = 1480;
 
     private final Runnable onClose;
     private final java.util.function.Consumer<Boolean> onWake;
@@ -6439,13 +7273,18 @@ class SettingsPanel extends JComponent {
     private float targetRingAnim;
     private float trayAnim;
     private float startupAnim;
+    private float adaptiveMemAnim;
+    private float cdpAnim;
+    private float screenDefaultAnim;
     private javax.swing.Timer toggleTimer;
     private int scrollY = 0;
 
     private boolean hoverClose = false, hoverChange = false, hoverRefreshLocal = false, hoverUpdate = false;
     private boolean hoverWake = false, hoverAuto = false, hoverSummon = false, hoverTargetRing = false;
     private boolean hoverTray = false, hoverStartup = false, hoverQuit = false;
+    private boolean hoverAdaptiveMem = false, hoverManageMem = false, hoverCdp = false, hoverRollback = false, hoverScreenDef = false;
     private int hoverSeg = -1;
+    private int hoverSnapSeg = -1;
 
     private final Rectangle toggleR = new Rectangle();
     private final Rectangle wakeRowR = new Rectangle();
@@ -6453,6 +7292,15 @@ class SettingsPanel extends JComponent {
     private final Rectangle summonRowR = new Rectangle();
     private final Rectangle targetRingR = new Rectangle();
     private final Rectangle targetRingRowR = new Rectangle();
+    private final Rectangle adaptiveMemR = new Rectangle();
+    private final Rectangle adaptiveMemRowR = new Rectangle();
+    private final Rectangle manageMemR = new Rectangle();
+    private final Rectangle cdpR = new Rectangle();
+    private final Rectangle cdpRowR = new Rectangle();
+    private final Rectangle screenDefaultR = new Rectangle();
+    private final Rectangle screenDefaultRowR = new Rectangle();
+    private final Rectangle[] snapSegR = {new Rectangle(), new Rectangle(), new Rectangle()};
+    private final Rectangle rollbackR = new Rectangle();
     private final Rectangle closeR = new Rectangle();
     private final Rectangle keysR = new Rectangle();
     private final Rectangle localRefreshR = new Rectangle();
@@ -6473,12 +7321,14 @@ class SettingsPanel extends JComponent {
     final JComboBox<String> localModelCombo;
     final JTextField localUrlField;
     final JComboBox<String> visionModelCombo;
+    final JComboBox<String> liveModelCombo;
     final JComboBox<String> maxStepsCombo;
     private boolean syncingTheme = false;
     private boolean syncingLocalAi = false;
     private boolean syncingSummon = false;
     private boolean syncingMission = false;
     private boolean syncingVision = false;
+    private boolean syncingLive = false;
     private static final String NO_MODELS_LABEL = "No models detected";
 
     SettingsPanel(boolean wakeOn, java.util.function.Consumer<Boolean> onWake, Runnable onClose,
@@ -6497,6 +7347,9 @@ class SettingsPanel extends JComponent {
         this.targetRingAnim = TargetRingOverlay.enabled ? 1f : 0f;
         this.trayAnim = ProtonTray.minimizeToTray ? 1f : 0f;
         this.startupAnim = ProtonTray.startWithWindows ? 1f : 0f;
+        this.adaptiveMemAnim = MemoryVault.enabled ? 1f : 0f;
+        this.cdpAnim = CdpBrowserKit.enabled ? 1f : 0f;
+        this.screenDefaultAnim = ProtonLiveEngine.screenShareDefault ? 1f : 0f;
         setOpaque(false);
         setLayout(null);
         setPreferredSize(new Dimension(PANEL_W, CONTENT_H));
@@ -6582,6 +7435,18 @@ class SettingsPanel extends JComponent {
         });
         add(visionModelCombo);
 
+        liveModelCombo = createStringCombo(ProtonLiveEngine.LIVE_MODEL_LABELS);
+        liveModelCombo.setSelectedIndex(ProtonLiveEngine.liveModelIndex());
+        liveModelCombo.addActionListener(e -> {
+            if (syncingLive) return;
+            int idx = liveModelCombo.getSelectedIndex();
+            if (idx >= 0 && idx < ProtonLiveEngine.LIVE_MODELS.length) {
+                ProtonLiveEngine.setLiveModel(ProtonLiveEngine.LIVE_MODELS[idx]);
+                repaint();
+            }
+        });
+        add(liveModelCombo);
+
         maxStepsCombo = createStringCombo(MissionRunner.STEP_CAP_LABELS);
         maxStepsCombo.setSelectedIndex(MissionRunner.stepCapIndex());
         maxStepsCombo.addActionListener(e -> {
@@ -6602,26 +7467,38 @@ class SettingsPanel extends JComponent {
             float tr = TargetRingOverlay.enabled ? 1f : 0f;
             float ty = ProtonTray.minimizeToTray ? 1f : 0f;
             float ws = ProtonTray.startWithWindows ? 1f : 0f;
+            float am = MemoryVault.enabled ? 1f : 0f;
+            float cp = CdpBrowserKit.enabled ? 1f : 0f;
+            float sd = ProtonLiveEngine.screenShareDefault ? 1f : 0f;
             wakeAnim += (wt - wakeAnim) * 0.28f;
             autoAnim += (at - autoAnim) * 0.28f;
             summonAnim += (st - summonAnim) * 0.28f;
             targetRingAnim += (tr - targetRingAnim) * 0.28f;
             trayAnim += (ty - trayAnim) * 0.28f;
             startupAnim += (ws - startupAnim) * 0.28f;
+            adaptiveMemAnim += (am - adaptiveMemAnim) * 0.28f;
+            cdpAnim += (cp - cdpAnim) * 0.28f;
+            screenDefaultAnim += (sd - screenDefaultAnim) * 0.28f;
             boolean doneW = Math.abs(wt - wakeAnim) < 0.01f;
             boolean doneA = Math.abs(at - autoAnim) < 0.01f;
             boolean doneS = Math.abs(st - summonAnim) < 0.01f;
             boolean doneT = Math.abs(tr - targetRingAnim) < 0.01f;
             boolean doneTy = Math.abs(ty - trayAnim) < 0.01f;
             boolean doneWs = Math.abs(ws - startupAnim) < 0.01f;
+            boolean doneAm = Math.abs(am - adaptiveMemAnim) < 0.01f;
+            boolean doneCp = Math.abs(cp - cdpAnim) < 0.01f;
+            boolean doneSd = Math.abs(sd - screenDefaultAnim) < 0.01f;
             if (doneW) wakeAnim = wt;
             if (doneA) autoAnim = at;
             if (doneS) summonAnim = st;
             if (doneT) targetRingAnim = tr;
             if (doneTy) trayAnim = ty;
             if (doneWs) startupAnim = ws;
+            if (doneAm) adaptiveMemAnim = am;
+            if (doneCp) cdpAnim = cp;
+            if (doneSd) screenDefaultAnim = sd;
             repaint();
-            if (doneW && doneA && doneS && doneT && doneTy && doneWs) toggleTimer.stop();
+            if (doneW && doneA && doneS && doneT && doneTy && doneWs && doneAm && doneCp && doneSd) toggleTimer.stop();
         });
         toggleTimer.setCoalesce(true);
 
@@ -6637,6 +7514,40 @@ class SettingsPanel extends JComponent {
                 if (keysR.contains(p)) { SettingsPanel.this.onChangeKeys.run(); return; }
                 if (localRefreshR.contains(p)) { LocalAiKit.detectAsync(null); repaint(); return; }
                 if (updateR.contains(p)) { UpdateKit.pressUpdate(); repaint(); return; }
+                if (rollbackR.contains(p)) {
+                    if (BootGuard.hasBackup()) BootGuard.rollbackNowAsync();
+                    return;
+                }
+                if (manageMemR.contains(p)) {
+                    Window owner = SwingUtilities.getWindowAncestor(SettingsPanel.this);
+                    new MemoryManagerDialog(owner, SettingsPanel.this::repaint).setVisible(true);
+                    return;
+                }
+                if (adaptiveMemR.contains(p) || adaptiveMemRowR.contains(p)) {
+                    MemoryVault.setEnabled(!MemoryVault.enabled);
+                    toggleTimer.start();
+                    repaint();
+                    return;
+                }
+                if (cdpR.contains(p) || cdpRowR.contains(p)) {
+                    CdpBrowserKit.setEnabled(!CdpBrowserKit.enabled);
+                    toggleTimer.start();
+                    repaint();
+                    return;
+                }
+                if (screenDefaultR.contains(p) || screenDefaultRowR.contains(p)) {
+                    ProtonLiveEngine.setScreenShareDefault(!ProtonLiveEngine.screenShareDefault);
+                    toggleTimer.start();
+                    repaint();
+                    return;
+                }
+                for (int i = 0; i < snapSegR.length; i++) {
+                    if (snapSegR[i].contains(p)) {
+                        SnapTriggerKit.setSensitivity(SnapTriggerKit.SENS_KEYS[i]);
+                        repaint();
+                        return;
+                    }
+                }
                 if (targetRingR.contains(p) || targetRingRowR.contains(p)) {
                     TargetRingOverlay.setEnabled(!TargetRingOverlay.enabled);
                     toggleTimer.start();
@@ -6691,10 +7602,14 @@ class SettingsPanel extends JComponent {
             }
             public void mouseExited(MouseEvent e) {
                 if (hoverClose || hoverChange || hoverRefreshLocal || hoverUpdate || hoverWake
-                        || hoverAuto || hoverSummon || hoverTargetRing || hoverTray || hoverStartup || hoverQuit || hoverSeg != -1) {
+                        || hoverAuto || hoverSummon || hoverTargetRing || hoverTray || hoverStartup
+                        || hoverAdaptiveMem || hoverManageMem || hoverCdp || hoverRollback || hoverScreenDef || hoverQuit
+                        || hoverSeg != -1 || hoverSnapSeg != -1) {
                     hoverClose = hoverChange = hoverRefreshLocal = hoverUpdate = hoverWake = hoverAuto
-                            = hoverSummon = hoverTargetRing = hoverTray = hoverStartup = hoverQuit = false;
+                            = hoverSummon = hoverTargetRing = hoverTray = hoverStartup
+                            = hoverAdaptiveMem = hoverManageMem = hoverCdp = hoverRollback = hoverScreenDef = hoverQuit = false;
                     hoverSeg = -1;
+                    hoverSnapSeg = -1;
                     repaint();
                 }
             }
@@ -6707,29 +7622,45 @@ class SettingsPanel extends JComponent {
                 boolean hch = p.y >= 58 && keysR.contains(p);
                 boolean hrl = p.y >= 58 && localRefreshR.contains(p);
                 boolean hu = p.y >= 58 && updateR.contains(p);
+                boolean hrb = p.y >= 58 && rollbackR.contains(p);
                 boolean hw = p.y >= 58 && (toggleR.contains(p) || wakeRowR.contains(p));
                 boolean hsm = p.y >= 58 && (summonToggleR.contains(p) || summonRowR.contains(p));
                 boolean htr = p.y >= 58 && (targetRingR.contains(p) || targetRingRowR.contains(p));
+                boolean hmm = p.y >= 58 && manageMemR.contains(p);
+                boolean ham = p.y >= 58 && !hmm && (adaptiveMemR.contains(p) || adaptiveMemRowR.contains(p));
+                boolean hcdp = p.y >= 58 && (cdpR.contains(p) || cdpRowR.contains(p));
+                boolean hsd = p.y >= 58 && (screenDefaultR.contains(p) || screenDefaultRowR.contains(p));
                 boolean ha = p.y >= 58 && (autoR.contains(p) || autoRowR.contains(p));
                 boolean hty = p.y >= 58 && (trayR.contains(p) || trayRowR.contains(p));
                 boolean hst = p.y >= 58 && (startupR.contains(p) || startupRowR.contains(p));
                 boolean hqt = p.y >= 58 && quitR.contains(p);
-                int hs = -1;
+                int hs = -1, hss = -1;
                 if (p.y >= 58) {
                     for (int i = 0; i < segR.length; i++) {
                         if (segR[i].contains(p)) { hs = i; break; }
                     }
+                    for (int i = 0; i < snapSegR.length; i++) {
+                        if (snapSegR[i].contains(p)) { hss = i; break; }
+                    }
                 }
                 if (hc != hoverClose || hch != hoverChange || hrl != hoverRefreshLocal || hu != hoverUpdate
-                        || hw != hoverWake || hsm != hoverSummon || htr != hoverTargetRing || ha != hoverAuto
-                        || hty != hoverTray || hst != hoverStartup || hqt != hoverQuit || hs != hoverSeg) {
+                        || hrb != hoverRollback || hw != hoverWake || hsm != hoverSummon || htr != hoverTargetRing
+                        || hmm != hoverManageMem || ham != hoverAdaptiveMem || hcdp != hoverCdp || hsd != hoverScreenDef
+                        || ha != hoverAuto || hty != hoverTray || hst != hoverStartup || hqt != hoverQuit
+                        || hs != hoverSeg || hss != hoverSnapSeg) {
                     hoverClose = hc; hoverChange = hch; hoverRefreshLocal = hrl; hoverUpdate = hu;
-                    hoverWake = hw; hoverSummon = hsm; hoverTargetRing = htr; hoverAuto = ha;
-                    hoverTray = hty; hoverStartup = hst; hoverQuit = hqt; hoverSeg = hs;
+                    hoverRollback = hrb; hoverWake = hw; hoverSummon = hsm; hoverTargetRing = htr;
+                    hoverManageMem = hmm; hoverAdaptiveMem = ham; hoverCdp = hcdp; hoverScreenDef = hsd;
+                    hoverAuto = ha; hoverTray = hty; hoverStartup = hst; hoverQuit = hqt; hoverSeg = hs; hoverSnapSeg = hss;
                     repaint();
                 }
                 String tip = null;
-                if (p.y >= 58 && updateCardR.contains(p)) {
+                if (p.y >= 58 && rollbackR.contains(p)) {
+                    String bv = BootGuard.backupVersion();
+                    tip = BootGuard.hasBackup()
+                            ? ("Revert live build to " + (bv.isEmpty() ? "last verified backup" : bv))
+                            : "No backup snapshot stored yet (created automatically on update)";
+                } else if (p.y >= 58 && updateCardR.contains(p)) {
                     String errDet = UpdateKit.errorDetail;
                     if (errDet != null && !errDet.isEmpty()) tip = errDet;
                 }
@@ -6982,7 +7913,10 @@ class SettingsPanel extends JComponent {
         int cVisY = cLocalY + 204 + 8;
         int vcbW = 196;
         syncFloatingComp(visionModelCombo, cardX + cardW - 14 - vcbW, cVisY + 28, vcbW, 28, h);
-        int c4y = cVisY + 104 + 8;
+        int cMemY = cVisY + 104 + 8;
+        int cLiveY = cMemY + 148 + 8;
+        syncFloatingComp(liveModelCombo, cardX + cardW - 14 - vcbW, cLiveY + 26, vcbW, 28, h);
+        int c4y = cLiveY + 160 + 8;
         syncFloatingComp(maxStepsCombo, cardX + cardW - 14 - 124, c4y + 156, 124, 26, h);
     }
 
@@ -7427,8 +8361,110 @@ class SettingsPanel extends JComponent {
         targetRingR.setBounds(trX, trY, 44, 24);
         drawPillToggle(g2, trX, trY, targetRingAnim, hoverTargetRing);
 
+        // ---- Card 3d: MEMORY & BROWSER ----
+        int cMemY = cVisY + cVisH + 8, cMemH = 148;
+        drawSubCard(g2, cardX, cMemY, cardW, cMemH);
+        g2.setFont(Fnt.get(Font.BOLD, 9.5f));
+        g2.setColor(Theme.TEXT3);
+        g2.drawString("MEMORY & BROWSER", cardX + 16, cMemY + 18);
+
+        adaptiveMemRowR.setBounds(cardX + 8, cMemY + 22, cardW - 16, 40);
+        g2.setFont(Fnt.get(Font.BOLD, 12f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Adaptive Memory", cardX + 16, cMemY + 39);
+        g2.setFont(Fnt.get(Font.PLAIN, 10f));
+        g2.setColor(Theme.TEXT2);
+        g2.drawString("Learns preferences & project workflows across restarts", cardX + 16, cMemY + 55);
+        int amX = cardX + cardW - 16 - 44, amY = cMemY + 28;
+        adaptiveMemR.setBounds(amX, amY, 44, 24);
+        drawPillToggle(g2, amX, amY, adaptiveMemAnim, hoverAdaptiveMem);
+
+        int mmw = 152, mmh = 24, mmx = cardX + 16, mmy = cMemY + 64;
+        manageMemR.setBounds(mmx, mmy, mmw, mmh);
+        RoundRectangle2D mmPill = new RoundRectangle2D.Float(mmx + 0.5f, mmy + 0.5f, mmw - 1f, mmh - 1f, mmh, mmh);
+        g2.setColor(hoverManageMem ? Theme.BORDER : Theme.SURFACE);
+        g2.fill(mmPill);
+        g2.setColor(hoverManageMem ? Theme.ACCENT : Theme.BORDER);
+        g2.setStroke(new BasicStroke(1f));
+        g2.draw(mmPill);
+        g2.setFont(Fnt.get(Font.BOLD, 10.5f));
+        g2.setColor(hoverManageMem ? Theme.TEXT : Theme.BTN_SEC_TEXT);
+        String mmLbl = "Manage Memory (" + MemoryVault.count() + ")";
+        FontMetrics mmFm = g2.getFontMetrics();
+        g2.drawString(mmLbl, mmx + (mmw - mmFm.stringWidth(mmLbl)) / 2,
+                mmy + (mmh + mmFm.getAscent() - mmFm.getDescent()) / 2);
+
+        g2.setColor(Theme.BORDER);
+        g2.drawLine(cardX + 16, cMemY + 96, cardX + cardW - 16, cMemY + 96);
+
+        cdpRowR.setBounds(cardX + 8, cMemY + 99, cardW - 16, 46);
+        g2.setFont(Fnt.get(Font.BOLD, 12f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Browser DOM Autopilot (CDP)", cardX + 16, cMemY + 118);
+        g2.setFont(Fnt.get(Font.PLAIN, 10f));
+        g2.setColor(Theme.TEXT2);
+        g2.drawString("Fast DOM control on Brave/Chrome (port 9222)", cardX + 16, cMemY + 135);
+        int cdX = cardX + cardW - 16 - 44, cdY = cMemY + 110;
+        cdpR.setBounds(cdX, cdY, 44, 24);
+        drawPillToggle(g2, cdX, cdY, cdpAnim, hoverCdp);
+
+        // ---- Card 3e: PROTON LIVE (SKYDIVE MODE) ----
+        int cLiveY = cMemY + cMemH + 8, cLiveH = 160;
+        drawSubCard(g2, cardX, cLiveY, cardW, cLiveH);
+        g2.setFont(Fnt.get(Font.BOLD, 9.5f));
+        g2.setColor(Theme.TEXT3);
+        g2.drawString("PROTON LIVE (SKYDIVE MODE)", cardX + 16, cLiveY + 18);
+
+        g2.setFont(Fnt.get(Font.BOLD, 11.5f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Live Voice Model", cardX + 16, cLiveY + 44);
+
+        g2.setColor(Theme.BORDER);
+        g2.drawLine(cardX + 16, cLiveY + 60, cardX + cardW - 16, cLiveY + 60);
+
+        screenDefaultRowR.setBounds(cardX + 8, cLiveY + 63, cardW - 16, 36);
+        g2.setFont(Fnt.get(Font.BOLD, 12f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Live Screen Share by Default", cardX + 16, cLiveY + 85);
+        int sdX = cardX + cardW - 16 - 44, sdY = cLiveY + 69;
+        screenDefaultR.setBounds(sdX, sdY, 44, 24);
+        drawPillToggle(g2, sdX, sdY, screenDefaultAnim, hoverScreenDef);
+
+        g2.setColor(Theme.BORDER);
+        g2.drawLine(cardX + 16, cLiveY + 100, cardX + cardW - 16, cLiveY + 100);
+
+        g2.setFont(Fnt.get(Font.BOLD, 11.5f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Finger-Snap Sensitivity", cardX + 16, cLiveY + 116);
+        int sbx = cardX + 16, sby = cLiveY + 123, sbw = cardW - 32, sbh = 28, ssw = sbw / 3;
+        g2.setColor(Theme.SURFACE);
+        g2.fill(new RoundRectangle2D.Float(sbx, sby, sbw, sbh, 8, 8));
+        g2.setColor(Theme.BORDER);
+        g2.draw(new RoundRectangle2D.Float(sbx, sby, sbw, sbh, 8, 8));
+        int activeSnapIdx = SnapTriggerKit.sensitivityIndex();
+        for (int i = 0; i < 3; i++) {
+            snapSegR[i].setBounds(sbx + i * ssw, sby, i == 2 ? sbw - 2 * ssw : ssw, sbh);
+            Rectangle r = snapSegR[i];
+            if (i == activeSnapIdx) {
+                RoundRectangle2D pill = new RoundRectangle2D.Float(r.x + 3, r.y + 3, r.width - 6, r.height - 6, 6, 6);
+                g2.setPaint(new LinearGradientPaint(r.x, r.y, r.x + r.width, r.y + r.height,
+                        new float[]{0f, 1f}, new Color[]{Theme.CTA_START, Theme.CTA_END}));
+                g2.fill(pill);
+            } else if (i == hoverSnapSeg) {
+                RoundRectangle2D pill = new RoundRectangle2D.Float(r.x + 3, r.y + 3, r.width - 6, r.height - 6, 6, 6);
+                g2.setColor(Theme.ELEVATED);
+                g2.fill(pill);
+            }
+            g2.setFont(Fnt.get(Font.BOLD, 11f));
+            g2.setColor(i == activeSnapIdx ? Theme.CTA_TEXT : (i == hoverSnapSeg ? Theme.TEXT : Theme.TEXT2));
+            FontMetrics sfm2 = g2.getFontMetrics();
+            String sLbl = SnapTriggerKit.SENS_LABELS[i];
+            g2.drawString(sLbl, r.x + (r.width - sfm2.stringWidth(sLbl)) / 2,
+                    r.y + (r.height + sfm2.getAscent() - sfm2.getDescent()) / 2);
+        }
+
         // ---- Card 4: SYSTEM & UPDATES ----
-        int c4y = cVisY + cVisH + 8, c4h = 298;
+        int c4y = cLiveY + cLiveH + 8, c4h = 298;
         updateCardR.setBounds(cardX, c4y, cardW, 98);
         drawSubCard(g2, cardX, c4y, cardW, c4h);
         g2.setFont(Fnt.get(Font.BOLD, 10f));
@@ -7445,8 +8481,8 @@ class SettingsPanel extends JComponent {
         g2.setColor(Theme.TEXT);
         g2.drawString("Updates", cardX + 16, c4y + 41);
 
-        int ubw = 114, ubh = 28;
-        int ubx = cardX + cardW - 16 - ubw, uby = c4y + 30;
+        int ubw = 114, ubh = 26;
+        int ubx = cardX + cardW - 16 - ubw, uby = c4y + 28;
         updateR.setBounds(ubx, uby, ubw, ubh);
         boolean busy = UpdateKit.isBusy();
         RoundRectangle2D updateBtn = new RoundRectangle2D.Float(ubx, uby, ubw, ubh, ubh, ubh);
@@ -7474,6 +8510,22 @@ class SettingsPanel extends JComponent {
         FontMetrics uf = g2.getFontMetrics();
         g2.drawString(updateLabel, ubx + (ubw - uf.stringWidth(updateLabel)) / 2,
                 uby + (ubh + uf.getAscent() - uf.getDescent()) / 2);
+
+        boolean canRollback = BootGuard.hasBackup();
+        int rlw = 96, rlh = 22, rlx = cardX + cardW - 16 - rlw, rly = c4y + 62;
+        rollbackR.setBounds(rlx, rly, rlw, rlh);
+        RoundRectangle2D rbPill = new RoundRectangle2D.Float(rlx + 0.5f, rly + 0.5f, rlw - 1f, rlh - 1f, rlh, rlh);
+        g2.setColor(canRollback ? (hoverRollback ? Theme.BORDER : Theme.SURFACE) : Theme.BG);
+        g2.fill(rbPill);
+        g2.setColor(canRollback ? (hoverRollback ? new Color(0xF59E0B) : Theme.BORDER_HOVER) : Theme.BORDER);
+        g2.setStroke(new BasicStroke(1f));
+        g2.draw(rbPill);
+        g2.setFont(Fnt.get(Font.BOLD, 10f));
+        g2.setColor(canRollback ? (hoverRollback ? new Color(0xFCD34D) : Theme.BTN_SEC_TEXT) : Theme.TEXT3);
+        FontMetrics rbfm = g2.getFontMetrics();
+        String rbLbl = "Rollback";
+        g2.drawString(rbLbl, rlx + (rlw - rbfm.stringWidth(rbLbl)) / 2,
+                rly + (rlh + rbfm.getAscent() - rbfm.getDescent()) / 2);
 
         g2.setFont(Fnt.get(Font.PLAIN, 10.5f));
         g2.setColor(Theme.TEXT2);
@@ -7576,6 +8628,208 @@ class SettingsPanel extends JComponent {
         }
 
         g2.dispose();
+    }
+}
+
+@SuppressWarnings("serial")
+final class MemoryManagerDialog extends JDialog {
+    private final Runnable onChanged;
+    private final JPanel listBox;
+    private final JLabel countLbl;
+    private final JLabel noticeLbl;
+    private final JComboBox<String> catCombo;
+    private final JTextField inputField;
+
+    MemoryManagerDialog(Window owner, Runnable onChanged) {
+        super(owner, "Adaptive Long-Term Memory", ModalityType.APPLICATION_MODAL);
+        this.onChanged = onChanged;
+        setUndecorated(true);
+        setSize(500, 460);
+        setLocationRelativeTo(owner);
+        try { setBackground(new Color(0, 0, 0, 0)); } catch (Throwable ignored) {}
+
+        JPanel root = new JPanel(new BorderLayout(0, 10)) {
+            @Override protected void paintComponent(Graphics g) {
+                Graphics2D g2 = UiKit.aa(g);
+                int w = getWidth(), h = getHeight();
+                RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 16f, 16f);
+                g2.setColor(new Color(14, 17, 29, 248));
+                g2.fill(rr);
+                g2.setColor(Theme.BORDER_HOVER);
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(rr);
+                g2.dispose();
+            }
+        };
+        root.setOpaque(false);
+        root.setBorder(new EmptyBorder(16, 18, 16, 18));
+
+        JPanel hdr = new JPanel(new BorderLayout());
+        hdr.setOpaque(false);
+        JPanel titleRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        titleRow.setOpaque(false);
+        JLabel ttl = new JLabel("Adaptive Long-Term Memory");
+        ttl.setFont(Fnt.get(Font.BOLD, 14f));
+        ttl.setForeground(Theme.TEXT);
+        countLbl = new JLabel();
+        countLbl.setFont(Fnt.get(Font.BOLD, 10.5f));
+        countLbl.setForeground(Theme.ACCENT);
+        titleRow.add(ttl);
+        titleRow.add(countLbl);
+        hdr.add(titleRow, BorderLayout.WEST);
+
+        JButton closeBtn = makePillBtn("\u2715", Theme.ELEVATED, Theme.TEXT2, this::dispose);
+        hdr.add(closeBtn, BorderLayout.EAST);
+        root.add(hdr, BorderLayout.NORTH);
+
+        JPanel centerWrap = new JPanel(new BorderLayout(0, 8));
+        centerWrap.setOpaque(false);
+
+        JPanel addRow = new JPanel(new BorderLayout(6, 0));
+        addRow.setOpaque(false);
+        catCombo = new JComboBox<>(new String[]{"PREFERENCE", "FACT", "WORKFLOW"});
+        catCombo.setFont(Fnt.get(Font.BOLD, 10.5f));
+        catCombo.setBackground(Theme.ELEVATED);
+        catCombo.setForeground(Theme.TEXT);
+        catCombo.setPreferredSize(new Dimension(112, 30));
+
+        inputField = new JTextField();
+        inputField.setBackground(Theme.ELEVATED);
+        inputField.setForeground(Theme.TEXT);
+        inputField.setCaretColor(Theme.ACCENT);
+        inputField.setFont(Fnt.get(Font.PLAIN, 12f));
+        inputField.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(Theme.BORDER, 1),
+                new EmptyBorder(4, 8, 4, 8)));
+
+        JButton addBtn = makePillBtn("+ Add", Theme.CTA_START, Theme.CTA_TEXT, this::addEntryFromBar);
+        inputField.addActionListener(e -> addEntryFromBar());
+        addRow.add(catCombo, BorderLayout.WEST);
+        addRow.add(inputField, BorderLayout.CENTER);
+        addRow.add(addBtn, BorderLayout.EAST);
+
+        JPanel topControls = new JPanel(new BorderLayout(0, 4));
+        topControls.setOpaque(false);
+        topControls.add(addRow, BorderLayout.NORTH);
+        noticeLbl = new JLabel(" ");
+        noticeLbl.setFont(Fnt.get(Font.PLAIN, 10.5f));
+        noticeLbl.setForeground(new Color(0xFBBF24));
+        topControls.add(noticeLbl, BorderLayout.SOUTH);
+        centerWrap.add(topControls, BorderLayout.NORTH);
+
+        listBox = new JPanel();
+        listBox.setOpaque(false);
+        listBox.setLayout(new BoxLayout(listBox, BoxLayout.Y_AXIS));
+        JScrollPane sc = new JScrollPane(listBox,
+                ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+                ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+        sc.setOpaque(false);
+        sc.getViewport().setOpaque(false);
+        sc.setBorder(BorderFactory.createLineBorder(Theme.BORDER, 1));
+        sc.getVerticalScrollBar().setUI(new ProtonIDE.DarkScrollBarUI(Theme.SURFACE));
+        sc.getVerticalScrollBar().setUnitIncrement(14);
+        centerWrap.add(sc, BorderLayout.CENTER);
+        root.add(centerWrap, BorderLayout.CENTER);
+
+        JPanel foot = new JPanel(new BorderLayout());
+        foot.setOpaque(false);
+        JButton clearBtn = makePillBtn("Clear All", new Color(0x3F, 0x16, 0x1E), new Color(0xFCA5A5), () -> {
+            if (MemoryVault.count() == 0) return;
+            MemoryVault.clearAll();
+            rebuildRows();
+        });
+        JButton doneBtn = makePillBtn("Done", Theme.ELEVATED, Theme.TEXT, this::dispose);
+        foot.add(clearBtn, BorderLayout.WEST);
+        foot.add(doneBtn, BorderLayout.EAST);
+        root.add(foot, BorderLayout.SOUTH);
+
+        setContentPane(root);
+        rebuildRows();
+    }
+
+    private void addEntryFromBar() {
+        String txt = inputField.getText() == null ? "" : inputField.getText().trim();
+        if (txt.isEmpty()) return;
+        if (MemoryVault.containsSecret(txt)) {
+            noticeLbl.setText("Blocked: passwords, API keys, OTPs, and secrets cannot be saved.");
+            return;
+        }
+        String cat = String.valueOf(catCombo.getSelectedItem());
+        MemoryVault.add(cat, txt, false);
+        inputField.setText("");
+        noticeLbl.setText("Saved to memory.");
+        rebuildRows();
+    }
+
+    private void rebuildRows() {
+        listBox.removeAll();
+        List<MemoryVault.MemoryEntry> items = MemoryVault.listAll();
+        countLbl.setText("(" + items.size() + " saved)");
+        if (items.isEmpty()) {
+            JLabel empty = new JLabel("No saved memories yet. Add one above or say \"remember that...\".");
+            empty.setFont(Fnt.get(Font.PLAIN, 11.5f));
+            empty.setForeground(Theme.TEXT3);
+            empty.setBorder(new EmptyBorder(24, 16, 24, 16));
+            listBox.add(empty);
+        } else {
+            for (final MemoryVault.MemoryEntry e : items) {
+                JPanel row = new JPanel(new BorderLayout(8, 0));
+                row.setOpaque(true);
+                row.setBackground(Theme.SURFACE);
+                row.setBorder(BorderFactory.createCompoundBorder(
+                        BorderFactory.createMatteBorder(0, 0, 1, 0, Theme.BORDER),
+                        new EmptyBorder(8, 10, 8, 10)));
+                row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 56));
+
+                String badge = MemoryVault.shortBadge(e.category);
+                Color bCol = "PREF".equals(badge) ? Theme.ACCENT
+                        : ("WORKFLOW".equals(badge) ? Theme.OK : Theme.ACCENT_INDIGO);
+                JLabel catLbl = new JLabel(badge);
+                catLbl.setFont(Fnt.get(Font.BOLD, 9.5f));
+                catLbl.setForeground(bCol);
+                catLbl.setPreferredSize(new Dimension(62, 20));
+
+                JLabel txtLbl = new JLabel("<html>" + DocBuilderKit.xmlEscape(e.content) + "</html>");
+                txtLbl.setFont(Fnt.get(Font.PLAIN, 11.5f));
+                txtLbl.setForeground(Theme.TEXT);
+
+                JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
+                actions.setOpaque(false);
+                JButton pinBtn = makePillBtn(e.pinned ? "Pinned" : "Pin",
+                        e.pinned ? Theme.alpha(Theme.ACCENT, 0.22) : Theme.ELEVATED,
+                        e.pinned ? Theme.ACCENT : Theme.TEXT3, () -> {
+                            MemoryVault.togglePin(e.id);
+                            rebuildRows();
+                        });
+                JButton delBtn = makePillBtn("\u00D7", Theme.ELEVATED, new Color(0xFCA5A5), () -> {
+                    MemoryVault.deleteById(e.id);
+                    rebuildRows();
+                });
+                actions.add(pinBtn);
+                actions.add(delBtn);
+
+                row.add(catLbl, BorderLayout.WEST);
+                row.add(txtLbl, BorderLayout.CENTER);
+                row.add(actions, BorderLayout.EAST);
+                listBox.add(row);
+            }
+        }
+        listBox.revalidate();
+        listBox.repaint();
+        if (onChanged != null) onChanged.run();
+    }
+
+    private static JButton makePillBtn(String text, Color bg, Color fg, Runnable onClick) {
+        JButton b = new JButton(text);
+        b.setFocusPainted(false);
+        b.setBorderPainted(false);
+        b.setBackground(bg);
+        b.setForeground(fg);
+        b.setFont(Fnt.get(Font.BOLD, 10.5f));
+        b.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        b.setBorder(new EmptyBorder(5, 10, 5, 10));
+        b.addActionListener(e -> onClick.run());
+        return b;
     }
 }
 
@@ -7759,8 +9013,10 @@ class MicCapture extends Thread {
 }
 
 /* =============================================================== */
+
 /*  UI PANELS                                                      */
 /* =============================================================== */
+
 
 @SuppressWarnings("serial")
 class AmbientPanel extends JPanel {
@@ -8400,27 +9656,40 @@ class RailPanel extends JPanel {
 class TopBar extends JPanel {
     private final S s;
     private final Runnable onLocalClick;
+    private final Runnable onLiveClick;
     private final Rectangle localPillR = new Rectangle();
+    private final Rectangle livePillR = new Rectangle();
     private boolean hoverLocalPill = false;
+    private boolean hoverLivePill = false;
 
     TopBar(S s) {
-        this(s, null);
+        this(s, null, null);
     }
 
     TopBar(S s, Runnable onLocalClick) {
+        this(s, onLocalClick, null);
+    }
+
+    TopBar(S s, Runnable onLocalClick, Runnable onLiveClick) {
         this.s = s;
         this.onLocalClick = onLocalClick;
+        this.onLiveClick = onLiveClick;
         setOpaque(false);
         setPreferredSize(new Dimension(100, 38));
         addMouseListener(new MouseAdapter() {
             @Override public void mousePressed(MouseEvent e) {
+                if (TopBar.this.onLiveClick != null && livePillR.width > 0 && livePillR.contains(e.getPoint())) {
+                    TopBar.this.onLiveClick.run();
+                    return;
+                }
                 if (TopBar.this.onLocalClick != null && localPillR.width > 0 && localPillR.contains(e.getPoint())) {
                     TopBar.this.onLocalClick.run();
                 }
             }
             @Override public void mouseExited(MouseEvent e) {
-                if (hoverLocalPill) {
+                if (hoverLocalPill || hoverLivePill) {
                     hoverLocalPill = false;
+                    hoverLivePill = false;
                     setCursor(Cursor.getDefaultCursor());
                     repaint();
                 }
@@ -8428,10 +9697,12 @@ class TopBar extends JPanel {
         });
         addMouseMotionListener(new MouseMotionAdapter() {
             @Override public void mouseMoved(MouseEvent e) {
-                boolean h = TopBar.this.onLocalClick != null && localPillR.width > 0 && localPillR.contains(e.getPoint());
-                if (h != hoverLocalPill) {
-                    hoverLocalPill = h;
-                    setCursor(Cursor.getPredefinedCursor(h ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
+                boolean hl = TopBar.this.onLocalClick != null && localPillR.width > 0 && localPillR.contains(e.getPoint());
+                boolean hlv = TopBar.this.onLiveClick != null && livePillR.width > 0 && livePillR.contains(e.getPoint());
+                if (hl != hoverLocalPill || hlv != hoverLivePill) {
+                    hoverLocalPill = hl;
+                    hoverLivePill = hlv;
+                    setCursor(Cursor.getPredefinedCursor((hl || hlv) ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
                     repaint();
                 }
             }
@@ -8501,6 +9772,26 @@ class TopBar extends JPanel {
             g2.drawString("LOCAL", px + 15, py + (ph + lfm.getAscent() - lfm.getDescent()) / 2);
         } else {
             localPillR.setBounds(0, 0, 0, 0);
+        }
+
+        if (onLiveClick != null) {
+            boolean liveOn = ProtonLiveEngine.isActive();
+            int lw = liveOn ? 76 : 62, lh = 22, lx = getWidth() - 28 - lw, ly = cy - lh / 2;
+            livePillR.setBounds(lx, ly, lw, lh);
+            RoundRectangle2D lrr = new RoundRectangle2D.Float(lx + 0.5f, ly + 0.5f, lw - 1f, lh - 1f, lh, lh);
+            Color baseCol = liveOn ? Theme.CYAN_BRIGHT : Theme.ACCENT;
+            g2.setColor(liveOn ? Theme.alpha(baseCol, 0.24) : (hoverLivePill ? Theme.ELEVATED : Theme.alpha(Theme.SURFACE, 0.92)));
+            g2.fill(lrr);
+            g2.setColor(liveOn ? Theme.alpha(baseCol, 0.80) : (hoverLivePill ? Theme.BORDER_FOCUS : Theme.alpha(Theme.ACCENT, 0.42)));
+            g2.setStroke(new BasicStroke(1f));
+            g2.draw(lrr);
+            g2.setColor(liveOn ? Theme.OK : Theme.ACCENT);
+            g2.fill(new Ellipse2D.Double(lx + 8, cy - 3.0, 6, 6));
+            g2.setFont(Fnt.get(Font.BOLD, 10.5f));
+            g2.setColor(liveOn || hoverLivePill ? Theme.TEXT : Theme.BTN_SEC_TEXT);
+            FontMetrics lvFm = g2.getFontMetrics();
+            String lTxt = liveOn ? "LIVE ON" : "Live";
+            g2.drawString(lTxt, lx + 18, ly + (lh + lvFm.getAscent() - lvFm.getDescent()) / 2);
         }
         g2.dispose();
     }
@@ -10632,8 +11923,10 @@ class OrbPanel extends JPanel {
 }
 
 /* =============================================================== */
+
 /*  SIRI-STYLE WAKE ACTIVATION OVERLAY                             */
 /* =============================================================== */
+
 
 /**
  * A transparent, focus-less JWindow that appears above the taskbar when the
@@ -11630,19 +12923,35 @@ final class QuickSummonBar extends JDialog {
 
     private void pickAttachFiles() {
         capturingScreen = true;
-        try {
-            List<File> picked = UiKit.openFileOrFolderPicker(QuickSummonBar.this);
-            if (picked != null && !picked.isEmpty()) attachFiles(picked);
-        } finally {
-            openedAtMs = System.currentTimeMillis();
-            capturingScreen = false;
-            SwingUtilities.invokeLater(() -> {
-                if (isVisible()) {
-                    toFront();
-                    inputField.requestFocusInWindow();
-                }
-            });
-        }
+        Rectangle btnR = ctxStrip != null ? new Rectangle(ctxStrip.attachBtnR) : new Rectangle(24, 24, 64, 18);
+        NativeFilePicker.showAttachMenu(
+                QuickSummonBar.this,
+                ctxStrip != null ? ctxStrip : QuickSummonBar.this,
+                btnR.x,
+                btnR.y + btnR.height + 4,
+                false,
+                () -> capturingScreen = true,
+                () -> {
+                    openedAtMs = System.currentTimeMillis();
+                    capturingScreen = false;
+                    if (isVisible()) {
+                        toFront();
+                        inputField.requestFocusInWindow();
+                    }
+                },
+                picked -> {
+                    if (picked != null && picked.exists()) {
+                        attachFiles(Collections.singletonList(picked));
+                    }
+                },
+                () -> {
+                    openedAtMs = System.currentTimeMillis();
+                    capturingScreen = false;
+                    if (isVisible()) {
+                        toFront();
+                        inputField.requestFocusInWindow();
+                    }
+                });
     }
 
     private void clearAttachments() {
@@ -12089,8 +13398,10 @@ final class QuickSummonBar extends JDialog {
 }
 
 /* =============================================================== */
+
 /*  CLOSED-LOOP SHELL ENGINE + REUSABLE AGENTIC TERMINAL PANEL     */
 /* =============================================================== */
+
 
 final class TerminalRunner {
 
@@ -12979,10 +14290,12 @@ class AgentTerminalPanel extends JPanel {
 }
 
 /* =============================================================== */
+
 /*  PROTON IDE -- Standalone obsidian liquid-glass mini-IDE.       */
 /*  Features syntax highlighting, custom dark scrollbars, live     */
 /*  +/- gutter diffs, compile/run/stdin console & async debugging. */
 /* =============================================================== */
+
 
 @SuppressWarnings("serial")
 class ProtonIDE extends JFrame {
@@ -16679,8 +17992,10 @@ class ProtonIDE extends JFrame {
 }
 
 /* =============================================================== */
+
 /*  ACTION PILL OVERLAY (Floating Top-Center Non-Focusable HUD)    */
 /* =============================================================== */
+
 
 @SuppressWarnings("serial")
 class ActionPillOverlay extends JWindow {
@@ -17681,6 +18996,1458 @@ final class ClipboardKit {
                     .setContents(new StringSelection(s == null ? "" : s), null);
         } catch (Throwable ignored) {}
     }
+
+    static void copyImage(BufferedImage img) {
+        if (img == null) return;
+        try {
+            Transferable t = new Transferable() {
+                @Override public DataFlavor[] getTransferDataFlavors() {
+                    return new DataFlavor[]{DataFlavor.imageFlavor};
+                }
+                @Override public boolean isDataFlavorSupported(DataFlavor f) {
+                    return DataFlavor.imageFlavor.equals(f);
+                }
+                @Override public Object getTransferData(DataFlavor f) throws java.awt.datatransfer.UnsupportedFlavorException {
+                    if (!DataFlavor.imageFlavor.equals(f)) throw new java.awt.datatransfer.UnsupportedFlavorException(f);
+                    return img;
+                }
+            };
+            Toolkit.getDefaultToolkit().getSystemClipboard().setContents(t, null);
+        } catch (Throwable ignored) {}
+    }
+
+    static void copyFile(File file) {
+        if (file == null || !file.exists()) return;
+        try {
+            final List<File> files = Collections.singletonList(file);
+            Transferable t = new Transferable() {
+                @Override public DataFlavor[] getTransferDataFlavors() {
+                    return new DataFlavor[]{DataFlavor.javaFileListFlavor};
+                }
+                @Override public boolean isDataFlavorSupported(DataFlavor f) {
+                    return DataFlavor.javaFileListFlavor.equals(f);
+                }
+                @Override public Object getTransferData(DataFlavor f) throws java.awt.datatransfer.UnsupportedFlavorException {
+                    if (!DataFlavor.javaFileListFlavor.equals(f)) throw new java.awt.datatransfer.UnsupportedFlavorException(f);
+                    return files;
+                }
+            };
+            Toolkit.getDefaultToolkit().getSystemClipboard().setContents(t, null);
+        } catch (Throwable ignored) {}
+    }
+}
+
+/* =============================================================== */
+/*  3-SECOND CLIP RECORDER & CAPTURE KIT (Pure java.desktop)       */
+/* =============================================================== */
+
+final class ClipRecorderKit {
+    static volatile File dirOverride = null;
+    static volatile java.util.function.Consumer<String> statusListener = null;
+
+    private ClipRecorderKit() {}
+
+    static File capturesDir() {
+        File dir = dirOverride != null ? dirOverride
+                : new File(new File(System.getProperty("user.home", "."), ".proton"), "captures");
+        if (!dir.isDirectory()) dir.mkdirs();
+        return dir;
+    }
+
+    private static String timestamp() {
+        return new java.text.SimpleDateFormat("yyyyMMdd_HHmmss_SSS").format(new Date());
+    }
+
+    static Rectangle resolveCaptureBounds(boolean activeWindowOnly) {
+        Rectangle vb = Brain.virtualBounds();
+        if (!activeWindowOnly) return vb;
+        try {
+            UiaBridge.UiaSnapshot snap = UiaBridge.scanActiveWindow();
+            if (snap != null && snap.winBounds != null) {
+                Rectangle inter = snap.winBounds.intersection(vb);
+                if (inter.width >= 200 && inter.height >= 150) return inter;
+            }
+        } catch (Throwable ignored) {}
+        return vb;
+    }
+
+    /** Captures PNG of active window or full screen, saves to ~/.proton/captures/, copies image to clipboard. */
+    static Path captureRegion(boolean activeWindowOnly) throws Exception {
+        Rectangle r = resolveCaptureBounds(activeWindowOnly);
+        BufferedImage img = TurboVision.captureScreenRegion(r);
+        File out = new File(capturesDir(), "snip_" + timestamp() + ".png");
+        ImageIO.write(img, "png", out);
+        ClipboardKit.copyImage(img);
+        return out.toPath();
+    }
+
+    /** Records a smooth 12-FPS animated looping GIF clip (1..8s, default 3s) and copies the File to clipboard. */
+    static Path recordClip(int seconds, boolean activeWindowOnly) throws Exception {
+        return recordClip(seconds, activeWindowOnly, null);
+    }
+
+    static Path recordClip(int seconds, boolean activeWindowOnly,
+                           java.util.function.Consumer<String> countdownCb) throws Exception {
+        int dur = seconds <= 0 ? 3 : Math.max(1, Math.min(8, seconds));
+        Rectangle r = resolveCaptureBounds(activeWindowOnly);
+        int fps = 12;
+        int totalFrames = dur * fps;
+        long frameStepMs = 1000L / fps; // ~83ms
+        List<BufferedImage> frames = new ArrayList<>(totalFrames);
+
+        long t0 = System.currentTimeMillis();
+        for (int i = 0; i < totalFrames; i++) {
+            long targetTime = t0 + i * frameStepMs;
+            double rem = Math.max(0.1, (dur * 1000.0 - (System.currentTimeMillis() - t0)) / 1000.0);
+            String badge = String.format(Locale.US, "REC %.1fs", rem);
+            if (countdownCb != null) countdownCb.accept(badge);
+            if (statusListener != null) statusListener.accept(badge);
+
+            BufferedImage raw = TurboVision.captureScreenRegion(r);
+            frames.add(TurboVision.scaleDownMaxWidth(raw, 800));
+
+            long sleep = targetTime + frameStepMs - System.currentTimeMillis();
+            if (sleep > 4) {
+                try { Thread.sleep(sleep); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        if (countdownCb != null) countdownCb.accept("Saving clip\u2026");
+        if (statusListener != null) statusListener.accept("Saving clip\u2026");
+
+        File out = new File(capturesDir(), "clip_" + timestamp() + ".gif");
+        writeLoopingGif(frames, 8, out);
+        ClipboardKit.copyFile(out);
+        if (countdownCb != null) countdownCb.accept("");
+        if (statusListener != null) statusListener.accept("");
+        return out.toPath();
+    }
+
+    /** Encodes frames into a looping GIF89a using pure javax.imageio (zero external tools). */
+    static void writeLoopingGif(List<BufferedImage> frames, int delayCs, File out) throws IOException {
+        if (frames == null || frames.isEmpty()) throw new IOException("No clip frames captured");
+        Iterator<ImageWriter> it = ImageIO.getImageWritersByFormatName("gif");
+        if (!it.hasNext()) throw new IOException("GIF ImageWriter unavailable");
+        ImageWriter writer = it.next();
+        try (javax.imageio.stream.ImageOutputStream ios = ImageIO.createImageOutputStream(out)) {
+            writer.setOutput(ios);
+            writer.prepareWriteSequence(null);
+            javax.imageio.ImageWriteParam param = writer.getDefaultWriteParam();
+            String delayStr = String.valueOf(Math.max(2, delayCs));
+            for (int i = 0; i < frames.size(); i++) {
+                BufferedImage img = TurboVision.toRgb(frames.get(i));
+                javax.imageio.ImageTypeSpecifier spec =
+                        javax.imageio.ImageTypeSpecifier.createFromBufferedImageType(BufferedImage.TYPE_INT_RGB);
+                javax.imageio.metadata.IIOMetadata meta = writer.getDefaultImageMetadata(spec, param);
+                String fmt = meta.getNativeMetadataFormatName();
+                javax.imageio.metadata.IIOMetadataNode root =
+                        (javax.imageio.metadata.IIOMetadataNode) meta.getAsTree(fmt);
+
+                javax.imageio.metadata.IIOMetadataNode gce = findOrAddChild(root, "GraphicControlExtension");
+                gce.setAttribute("disposalMethod", "none");
+                gce.setAttribute("userInputFlag", "FALSE");
+                gce.setAttribute("transparentColorFlag", "FALSE");
+                gce.setAttribute("delayTime", delayStr);
+                gce.setAttribute("transparentColorIndex", "0");
+
+                if (i == 0) {
+                    javax.imageio.metadata.IIOMetadataNode appExts = findOrAddChild(root, "ApplicationExtensions");
+                    javax.imageio.metadata.IIOMetadataNode appExt =
+                            new javax.imageio.metadata.IIOMetadataNode("ApplicationExtension");
+                    appExt.setAttribute("applicationID", "NETSCAPE");
+                    appExt.setAttribute("authenticationCode", "2.0");
+                    appExt.setUserObject(new byte[]{1, 0, 0});
+                    appExts.appendChild(appExt);
+                }
+                meta.setFromTree(fmt, root);
+                writer.writeToSequence(new IIOImage(img, null, meta), param);
+            }
+            writer.endWriteSequence();
+        } finally {
+            writer.dispose();
+        }
+    }
+
+    private static javax.imageio.metadata.IIOMetadataNode findOrAddChild(
+            javax.imageio.metadata.IIOMetadataNode parent, String tag) {
+        int n = parent.getLength();
+        for (int i = 0; i < n; i++) {
+            if (tag.equals(parent.item(i).getNodeName())) {
+                return (javax.imageio.metadata.IIOMetadataNode) parent.item(i);
+            }
+        }
+        javax.imageio.metadata.IIOMetadataNode created = new javax.imageio.metadata.IIOMetadataNode(tag);
+        parent.appendChild(created);
+        return created;
+    }
+}
+
+/* =============================================================== */
+/*  ACOUSTIC FINGER-SNAP DSP TRIGGER (<50ms, pure javax.sound)     */
+/* =============================================================== */
+
+final class SnapTriggerKit {
+    static final String[] SENS_KEYS   = {"low", "medium", "high"};
+    static final String[] SENS_LABELS = {"Low", "Medium", "High"};
+
+    static final String ACT_SEND       = "HIT_SEND";
+    static final String ACT_PAUSE      = "PAUSE_RESUME";
+    static final String ACT_SCREENSHOT = "SCREENSHOT";
+    static final String ACT_MUTE       = "MUTE_TOGGLE";
+    static final String ACT_CUSTOM     = "CUSTOM";
+
+    static volatile String sensitivity = loadSensitivity();
+    static volatile boolean armed = false;
+    static volatile String armedAction = "";
+    static volatile String armedLabel = "";
+    static volatile String customTarget = "";
+    static volatile boolean liveStreamOwnsMic = false;
+
+    static volatile java.util.function.Consumer<String> onHudFlash = null;
+    static volatile Runnable onStateChanged = null;
+    static volatile Brain activeBrain = null;
+
+    // 10 ms DSP state @ 16 kHz (160 samples per subframe)
+    private static final int SAMPLE_RATE = 16000;
+    private static final int SUBFRAME_SAMPLES = 160;
+    private static final long COOLDOWN_MS = 650L;
+
+    private static double noiseFloor = 380.0;
+    private static boolean candPending = false;
+    private static long candAtMs = 0L;
+    private static int candPeak = 0;
+    private static int candPostFrames = 0;
+    private static long lastTriggerMs = 0L;
+    private static int prevSample = 0;
+
+    private static volatile Thread standaloneThread = null;
+    private static volatile boolean standaloneRun = false;
+    private static final Object LOCK = new Object();
+
+    private SnapTriggerKit() {}
+
+    private static String loadSensitivity() {
+        String s = Prefs.getString("snap.sensitivity", "medium");
+        for (String k : SENS_KEYS) if (k.equals(s)) return k;
+        return "medium";
+    }
+
+    static int sensitivityIndex() {
+        for (int i = 0; i < SENS_KEYS.length; i++) if (SENS_KEYS[i].equals(sensitivity)) return i;
+        return 1;
+    }
+
+    static void setSensitivity(String key) {
+        String next = "medium";
+        for (String k : SENS_KEYS) if (k.equals(key)) next = k;
+        sensitivity = next;
+        Prefs.setString("snap.sensitivity", next);
+    }
+
+    static void resetDspState() {
+        noiseFloor = 380.0;
+        candPending = false;
+        candAtMs = 0L;
+        candPeak = 0;
+        candPostFrames = 0;
+        prevSample = 0;
+    }
+
+    static synchronized void bind(String actionId, String label, String customCmdOrKey) {
+        armedAction = actionId == null || actionId.isEmpty() ? ACT_SEND : actionId;
+        armedLabel = (label == null || label.isEmpty()) ? defaultLabelFor(armedAction) : label;
+        customTarget = customCmdOrKey == null ? "" : customCmdOrKey;
+        armed = true;
+        resetDspState();
+        if (!liveStreamOwnsMic) startStandaloneListener();
+        if (onStateChanged != null) onStateChanged.run();
+        System.out.println("[proton] snap trigger armed: " + armedAction + " (" + armedLabel + ")");
+    }
+
+    static synchronized void disarm() {
+        armed = false;
+        armedAction = "";
+        armedLabel = "";
+        customTarget = "";
+        candPending = false;
+        stopStandaloneListener();
+        if (onStateChanged != null) onStateChanged.run();
+        System.out.println("[proton] snap trigger disarmed");
+    }
+
+    static String defaultLabelFor(String act) {
+        if (ACT_SEND.equals(act)) return "Send";
+        if (ACT_PAUSE.equals(act)) return "Pause";
+        if (ACT_SCREENSHOT.equals(act)) return "Screenshot";
+        if (ACT_MUTE.equals(act)) return "Mute";
+        return "Action";
+    }
+
+    /** Parses voice/text snap trigger rules, returning null if text is not a snap-binding request. */
+    static String tryBindFromCommand(String rawText) {
+        if (rawText == null || rawText.trim().isEmpty()) return null;
+        String lo = rawText.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
+        if (lo.matches(".*\\b(turn off|disable|stop|remove|clear|cancel)\\b.*\\bsnap\\b.*")) {
+            disarm();
+            return "Snap trigger turned off.";
+        }
+        if (!lo.matches(".*\\b(snap(?:s|ped|ping)?(?:\\s+my|\\s+your)?\\s+fingers?|i\\s+snap)\\b.*")) {
+            return null;
+        }
+        if (lo.matches(".*\\b(send|hit send|press send|submit|reply)\\b.*")) {
+            bind(ACT_SEND, "Send", "");
+            return "Snap trigger armed: every time you snap your fingers, I'll hit Send.";
+        }
+        if (lo.matches(".*\\b(screenshot|capture|snip|screen shot)\\b.*")) {
+            bind(ACT_SCREENSHOT, "Screenshot", "");
+            return "Snap trigger armed: snapping your fingers now takes a screenshot.";
+        }
+        if (lo.matches(".*\\b(pause|resume|stop speaking)\\b.*")) {
+            bind(ACT_PAUSE, "Pause", "");
+            return "Snap trigger armed: snapping your fingers pauses or resumes.";
+        }
+        if (lo.matches(".*\\b(mute|unmute|quiet)\\b.*")) {
+            bind(ACT_MUTE, "Mute", "");
+            return "Snap trigger armed: snapping your fingers toggles mute.";
+        }
+        String custom = rawText.replaceFirst("(?i)^.*?\\bsnap(?:\\s+my\\s+fingers?)?[,:\\s]+(?:then\\s+)?", "").trim();
+        if (custom.isEmpty()) custom = "press enter";
+        bind(ACT_CUSTOM, Brain.shortStr(custom), custom);
+        return "Snap trigger armed for: " + custom + ".";
+    }
+
+    /** Feeds 16 kHz mono 16-bit LE PCM samples in 10ms subframes; returns true if a snap fired on this buffer. */
+    static synchronized boolean feedPcm16k(byte[] pcm, int byteLen) {
+        return feedPcm16k(pcm, byteLen, System.currentTimeMillis());
+    }
+
+    static synchronized boolean feedPcm16k(byte[] pcm, int byteLen, long nowMs) {
+        if (!armed || pcm == null || byteLen < SUBFRAME_SAMPLES * 2) return false;
+
+        int minPeak = "high".equals(sensitivity) ? 3200 : ("low".equals(sensitivity) ? 6800 : 4500);
+        double floorMult = "high".equals(sensitivity) ? 5.0 : ("low".equals(sensitivity) ? 8.5 : 6.5);
+        double minCrest = "high".equals(sensitivity) ? 2.2 : ("low".equals(sensitivity) ? 2.9 : 2.5);
+        double minHf = "high".equals(sensitivity) ? 0.56 : ("low".equals(sensitivity) ? 0.72 : 0.65);
+        int minZc = "high".equals(sensitivity) ? 10 : ("low".equals(sensitivity) ? 18 : 14);
+
+        boolean firedAny = false;
+        int totalSamples = byteLen / 2;
+        for (int off = 0; off + SUBFRAME_SAMPLES <= totalSamples; off += SUBFRAME_SAMPLES) {
+            int peak = 0;
+            double sumSq = 0.0;
+            double diffSq = 0.0;
+            int zc = 0;
+            int lastSign = prevSample >= 0 ? 1 : -1;
+            for (int i = 0; i < SUBFRAME_SAMPLES; i++) {
+                int idx = (off + i) * 2;
+                int s = (short) ((pcm[idx] & 0xFF) | (pcm[idx + 1] << 8));
+                int a = Math.abs(s);
+                if (a > peak) peak = a;
+                sumSq += (double) s * (double) s;
+                int d = s - prevSample;
+                diffSq += (double) d * (double) d;
+                int sign = s >= 0 ? 1 : -1;
+                if (sign != lastSign && a > 300) zc++;
+                lastSign = sign;
+                prevSample = s;
+            }
+            double rms = Math.sqrt(sumSq / SUBFRAME_SAMPLES);
+            double diffRms = Math.sqrt(diffSq / SUBFRAME_SAMPLES);
+            double crest = rms > 1.0 ? peak / rms : 0.0;
+            double hfRatio = diffRms / (rms + 1.0);
+            long frameTime = nowMs + ((off / SUBFRAME_SAMPLES) * 10L);
+
+            if (candPending) {
+                candPostFrames++;
+                // Check crisp transient decay (< 55ms -> within 4-5 frames RMS falls well below peak)
+                if (candPostFrames >= 2 && rms <= candPeak * 0.42) {
+                    candPending = false;
+                    if (frameTime - lastTriggerMs >= COOLDOWN_MS) {
+                        lastTriggerMs = frameTime;
+                        firedAny = true;
+                        dispatchSnapTriggerAsync();
+                    }
+                } else if (candPostFrames >= 6 || (frameTime - candAtMs) > 65L) {
+                    // Sustained voice / noise burst -> reject false positive
+                    candPending = false;
+                }
+                continue;
+            }
+
+            if (frameTime - lastTriggerMs >= COOLDOWN_MS
+                    && peak > Math.max(minPeak, noiseFloor * floorMult)
+                    && crest >= minCrest
+                    && hfRatio >= minHf
+                    && zc >= minZc) {
+                candPending = true;
+                candAtMs = frameTime;
+                candPeak = peak;
+                candPostFrames = 0;
+            } else if (peak < noiseFloor * 3.0) {
+                noiseFloor = Math.max(220.0, noiseFloor * 0.94 + rms * 0.06);
+            }
+        }
+        return firedAny;
+    }
+
+    private static void dispatchSnapTriggerAsync() {
+        final String act = armedAction;
+        final String lbl = armedLabel;
+        final String custom = customTarget;
+        final String flash = "\u26A1 Snap Triggered -> " + (lbl.isEmpty() ? act : lbl);
+        System.out.println("[proton] " + flash);
+        if (onHudFlash != null) {
+            try { onHudFlash.accept(flash); } catch (Throwable ignored) {}
+        }
+        Thread th = new Thread(() -> executeSnapAction(act, custom, flash), "proton-snap-exec");
+        th.setDaemon(true);
+        th.start();
+    }
+
+    static void executeSnapAction(String act, String custom, String flash) {
+        try { playSubtleTick(); } catch (Throwable ignored) {}
+        try {
+            MemoryToast.show("Snap Trigger", flash, 0);
+        } catch (Throwable ignored) {}
+        try {
+            Brain b = activeBrain;
+            if (ACT_SCREENSHOT.equals(act)) {
+                ClipRecorderKit.captureRegion(true);
+            } else if (ACT_PAUSE.equals(act)) {
+                ProtonLiveEngine.bargeInFlush();
+            } else if (ACT_MUTE.equals(act)) {
+                if (ProtonLiveEngine.isActive()) ProtonLiveEngine.toggleMicMute();
+                else if (b != null) b.actVolume("mute");
+            } else if (ACT_SEND.equals(act)) {
+                triggerSendAction();
+            } else if (ACT_CUSTOM.equals(act) && custom != null && !custom.isEmpty() && b != null) {
+                if (custom.toLowerCase(Locale.ROOT).matches("^(?:ctrl|alt|shift)\\+.+")) {
+                    b.actHotkey(custom);
+                } else {
+                    b.process(custom);
+                }
+            }
+        } catch (Throwable ex) {
+            System.out.println("[proton] snap action error: " + Brain.shortStr(String.valueOf(ex.getMessage())));
+        }
+    }
+
+    private static void triggerSendAction() throws Exception {
+        if (CdpBrowserKit.hasAttachedSession()) {
+            try {
+                CdpBrowserKit.DomSnapshot dom = CdpBrowserKit.snapshot();
+                for (Map.Entry<Integer, String> e : dom.labelsById.entrySet()) {
+                    String lbl = e.getValue() == null ? "" : e.getValue().toLowerCase(Locale.ROOT);
+                    if (lbl.equals("send") || lbl.startsWith("send ") || lbl.contains("send message") || lbl.equals("reply")) {
+                        if (CdpBrowserKit.click(e.getKey())) return;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        try {
+            UiaBridge.UiaSnapshot snap = UiaBridge.scanActiveWindow();
+            if (snap != null) {
+                for (UiaBridge.UiaElement el : snap.elements) {
+                    String n = el.name == null ? "" : el.name.toLowerCase(Locale.ROOT).trim();
+                    if (n.equals("send") || n.startsWith("send message") || n.equals("reply")) {
+                        HumanCursor.moveAndClick(new Robot(), el.bounds.x + el.bounds.width / 2,
+                                el.bounds.y + el.bounds.height / 2, HumanCursor.ClickType.LEFT,
+                                () -> false, TargetRingOverlay.LockSource.UIA_OCR);
+                        return;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        // Universal fallback: Ctrl+Enter
+        Robot r = new Robot();
+        r.keyPress(KeyEvent.VK_CONTROL);
+        r.keyPress(KeyEvent.VK_ENTER);
+        r.keyRelease(KeyEvent.VK_ENTER);
+        r.keyRelease(KeyEvent.VK_CONTROL);
+    }
+
+    private static void playSubtleTick() {
+        try { Toolkit.getDefaultToolkit().beep(); } catch (Throwable ignored) {}
+    }
+
+    static synchronized void pauseStandaloneForLive() {
+        standaloneRun = false;
+    }
+
+    static synchronized void resumeStandaloneIfArmed() {
+        if (armed && !liveStreamOwnsMic) startStandaloneListener();
+    }
+
+    static synchronized void startStandaloneListener() {
+        if (standaloneRun || liveStreamOwnsMic || !armed) return;
+        standaloneRun = true;
+        Thread th = new Thread(() -> {
+            TargetDataLine line = null;
+            try {
+                AudioFormat fmt = new AudioFormat(SAMPLE_RATE, 16, 1, true, false);
+                line = AudioSystem.getTargetDataLine(fmt);
+                line.open(fmt, 6400);
+                line.start();
+                byte[] buf = new byte[3200]; // 100ms
+                while (standaloneRun && armed && !liveStreamOwnsMic) {
+                    int n = line.read(buf, 0, buf.length);
+                    if (n > 0) feedPcm16k(buf, n);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                standaloneRun = false;
+                if (line != null) {
+                    try { line.stop(); } catch (Throwable ignored) {}
+                    try { line.close(); } catch (Throwable ignored) {}
+                }
+            }
+        }, "proton-snap-standalone");
+        th.setDaemon(true);
+        standaloneThread = th;
+        th.start();
+    }
+
+    static synchronized void stopStandaloneListener() {
+        standaloneRun = false;
+        Thread th = standaloneThread;
+        standaloneThread = null;
+        if (th != null && th != Thread.currentThread()) {
+            try { th.join(200); } catch (InterruptedException ignored) {}
+        }
+    }
+}
+
+/* =============================================================== */
+/*  PROTON LIVE ("SKYDIVE MODE") -- Single-WebSocket Live Engine   */
+/* =============================================================== */
+
+final class ProtonLiveEngine {
+    static final String[] LIVE_MODELS = {
+        "models/gemini-2.5-flash-native-audio-preview-12-2025",
+        "models/gemini-2.0-flash-live-001"
+    };
+    static final String[] LIVE_MODEL_LABELS = {
+        "Gemini 2.5 Flash Native Audio (Live)",
+        "Gemini 2.0 Flash Live (Fallback)"
+    };
+    static final int SCREEN_MAX_W = 768;
+    static final float SCREEN_JPEG_Q = 0.65f;
+    static final long SCREEN_INTERVAL_MS = 1200L;
+    static final double SCREEN_DIFF_THRESHOLD = 2.2;
+
+    static volatile String liveModel = loadLiveModel();
+    static volatile boolean screenShareDefault = Prefs.getBool("live.screenDefault", false);
+
+    private static volatile boolean active = false;
+    private static volatile boolean micMuted = false;
+    private static volatile boolean screenShareOn = false;
+    private static volatile boolean setupComplete = false;
+    private static volatile boolean localRestMode = false;
+    private static volatile boolean forceNextFrame = false;
+
+    private static volatile float micLevel = 0f;
+    private static volatile long speakingUntilMs = 0L;
+    private static volatile String statusText = "Standby";
+    private static volatile String clipBadge = "";
+    private static volatile long lastWsCloseCode = 0L;
+    private static volatile String lastWsCloseReason = "";
+
+    private static volatile MiniWebSocket ws = null;
+    private static volatile TargetDataLine micLine = null;
+    private static volatile SourceDataLine speakerLine = null;
+    private static volatile Brain activeBrain = null;
+    private static volatile Thread activeMissionThread = null;
+    private static volatile LiveModePill hudPill = null;
+    private static volatile Runnable onTopBarStateChanged = null;
+
+    private static final Object LIFECYCLE_LOCK = new Object();
+    private static final Object SPEAK_LOCK = new Object();
+
+    private ProtonLiveEngine() {}
+
+    private static String loadLiveModel() {
+        String m = Prefs.getString("live.model", LIVE_MODELS[0]);
+        for (String k : LIVE_MODELS) if (k.equals(m)) return k;
+        return LIVE_MODELS[0];
+    }
+
+    static int liveModelIndex() {
+        for (int i = 0; i < LIVE_MODELS.length; i++) if (LIVE_MODELS[i].equals(liveModel)) return i;
+        return 0;
+    }
+
+    static void setLiveModel(String m) {
+        String chosen = LIVE_MODELS[0];
+        for (String k : LIVE_MODELS) if (k.equals(m)) chosen = k;
+        liveModel = chosen;
+        Prefs.setString("live.model", chosen);
+    }
+
+    static void setScreenShareDefault(boolean on) {
+        screenShareDefault = on;
+        Prefs.setBool("live.screenDefault", on);
+    }
+
+    static void setTopBarHook(Runnable r) { onTopBarStateChanged = r; }
+
+    static boolean isActive() { return active; }
+    static boolean isMicMuted() { return micMuted; }
+    static boolean isScreenShareOn() { return screenShareOn; }
+    static boolean isModelSpeaking() { return System.currentTimeMillis() < speakingUntilMs; }
+    static float currentMicLevel() { return micLevel; }
+    static String currentStatus() { return statusText; }
+    static String currentClipBadge() { return clipBadge; }
+
+    static String buildLiveWsUrl(String apiKey) {
+        return "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.BidiGenerateContentService/BidiGenerateContent?key="
+                + Brain.enc(apiKey == null ? "" : apiKey.trim());
+    }
+
+    static boolean shouldSendScreenFrame(int[] prevHash, int[] curHash, boolean forceFlag) {
+        if (forceFlag || prevHash == null || curHash == null) return true;
+        return AppWaiter.hashDiffPercent(prevHash, curHash) > SCREEN_DIFF_THRESHOLD;
+    }
+
+    static String buildSetupJson(String model) {
+        String sys = "You are PROTON Live (Skydive Mode), a razor-sharp Jarvis-like desktop AI teammate on Windows. "
+                + "Keep spoken responses concise (1 natural sentence), execute tools immediately while narrating crisply, "
+                + "never fabricate results, and pause for confirmation before Login, OTP, CAPTCHA, Payment, or Checkout clicks.";
+        String decls = "["
+                + "{\"name\":\"cdp_browser_action\",\"description\":\"Fast DOM browser action on Brave/Chrome (navigate, snapshot, click, type, scroll, extract)\","
+                + "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{"
+                + "\"op\":{\"type\":\"STRING\",\"description\":\"navigate|snapshot|click|type|scroll|extract\"},"
+                + "\"url\":{\"type\":\"STRING\"},\"id\":{\"type\":\"INTEGER\"},\"text\":{\"type\":\"STRING\"},"
+                + "\"press_enter\":{\"type\":\"BOOLEAN\"},\"amount\":{\"type\":\"INTEGER\"}},\"required\":[\"op\"]}},"
+                + "{\"name\":\"desktop_action\",\"description\":\"Execute OS/UIA/Vision desktop action (openapp, openurl, click, type, hotkey, scroll, youtube, findclick)\","
+                + "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{"
+                + "\"action\":{\"type\":\"STRING\"},\"target\":{\"type\":\"STRING\"}},\"required\":[\"action\",\"target\"]}},"
+                + "{\"name\":\"start_mission\",\"description\":\"Launch autonomous multi-step MissionRunner goal\",\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"goal\":{\"type\":\"STRING\"}},\"required\":[\"goal\"]}},"
+                + "{\"name\":\"steer_mission\",\"description\":\"Cancel active mission and redirect mid-flight to new goal\",\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"new_goal\":{\"type\":\"STRING\"}},\"required\":[\"new_goal\"]}},"
+                + "{\"name\":\"stop_mission\",\"description\":\"Stop any running MissionRunner task immediately\",\"parameters\":{\"type\":\"OBJECT\",\"properties\":{}}},"
+                + "{\"name\":\"capture_screenshot\",\"description\":\"Capture active window or full screen PNG and copy to clipboard\",\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"active_window_only\":{\"type\":\"BOOLEAN\"}}}},"
+                + "{\"name\":\"record_clip\",\"description\":\"Record 1-8s (default 3s) screen clip GIF and copy file to clipboard\",\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"seconds\":{\"type\":\"INTEGER\"},\"active_window_only\":{\"type\":\"BOOLEAN\"}}}},"
+                + "{\"name\":\"bind_snap_trigger\",\"description\":\"Bind or disarm acoustic finger-snap trigger (HIT_SEND|PAUSE_RESUME|SCREENSHOT|MUTE_TOGGLE|CUSTOM|DISARM)\","
+                + "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"action\":{\"type\":\"STRING\"},\"custom_command\":{\"type\":\"STRING\"}},\"required\":[\"action\"]}}"
+                + "]";
+        return "{\"setup\":{"
+                + "\"model\":" + Brain.js(model == null || model.isEmpty() ? LIVE_MODELS[0] : model) + ","
+                + "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]},"
+                + "\"systemInstruction\":{\"parts\":[{\"text\":" + Brain.js(sys) + "}]},"
+                + "\"inputAudioTranscription\":{},"
+                + "\"outputAudioTranscription\":{},"
+                + "\"tools\":[{\"functionDeclarations\":" + decls + "}]"
+                + "}}";
+    }
+
+    static void toggle(Brain brain, Window owner) {
+        if (active) stop();
+        else start(brain, owner);
+    }
+
+    static void start(Brain brain, Window owner) {
+        synchronized (LIFECYCLE_LOCK) {
+            if (active) {
+                showHud();
+                return;
+            }
+            activeBrain = brain;
+            SnapTriggerKit.activeBrain = brain;
+            active = true;
+            micMuted = false;
+            screenShareOn = screenShareDefault;
+            setupComplete = false;
+            localRestMode = false;
+            forceNextFrame = false;
+            speakingUntilMs = 0L;
+            statusText = "Connecting PROTON Live\u2026";
+            clipBadge = "";
+        }
+        ClipRecorderKit.statusListener = badge -> {
+            clipBadge = badge == null ? "" : badge;
+            repaintHud();
+        };
+        SnapTriggerKit.onHudFlash = msg -> {
+            setStatus(msg);
+        };
+        SnapTriggerKit.pauseStandaloneForLive();
+        SnapTriggerKit.liveStreamOwnsMic = true;
+        showHud();
+        notifyTopBar();
+
+        Thread boot = new Thread(() -> runSession(brain), "proton-live-session");
+        boot.setDaemon(true);
+        boot.start();
+    }
+
+    static void stop() {
+        synchronized (LIFECYCLE_LOCK) {
+            if (!active) return;
+            active = false;
+            setupComplete = false;
+        }
+        try { stopMissionOnly(); } catch (Throwable ignored) {}
+        bargeInFlush();
+        MiniWebSocket curWs = ws;
+        ws = null;
+        if (curWs != null) {
+            try { curWs.close(); } catch (Throwable ignored) {}
+        }
+        TargetDataLine ml = micLine;
+        micLine = null;
+        if (ml != null) {
+            try { ml.stop(); } catch (Throwable ignored) {}
+            try { ml.close(); } catch (Throwable ignored) {}
+        }
+        SourceDataLine sl = speakerLine;
+        speakerLine = null;
+        if (sl != null) {
+            try { sl.stop(); } catch (Throwable ignored) {}
+            try { sl.close(); } catch (Throwable ignored) {}
+        }
+        SnapTriggerKit.liveStreamOwnsMic = false;
+        SnapTriggerKit.resumeStandaloneIfArmed();
+        ClipRecorderKit.statusListener = null;
+        clipBadge = "";
+        micLevel = 0f;
+        hideHud();
+        notifyTopBar();
+        System.out.println("[proton] live mode ended");
+    }
+
+    static void toggleMicMute() {
+        micMuted = !micMuted;
+        setStatus(micMuted ? "Mic muted" : "Listening\u2026");
+        repaintHud();
+    }
+
+    static void toggleScreenShare() {
+        screenShareOn = !screenShareOn;
+        forceNextFrame = screenShareOn;
+        setStatus(screenShareOn ? "Screen watch ON" : "Screen watch OFF");
+        repaintHud();
+    }
+
+    /** Immediately clears pending speaker PCM buffer (<50ms barge-in). */
+    static void bargeInFlush() {
+        speakingUntilMs = 0L;
+        SourceDataLine sl = speakerLine;
+        if (sl != null) {
+            try { sl.flush(); } catch (Throwable ignored) {}
+        }
+        repaintHud();
+    }
+
+    private static void setStatus(String s) {
+        statusText = s == null ? "" : s;
+        repaintHud();
+    }
+
+    private static void repaintHud() {
+        LiveModePill p = hudPill;
+        if (p != null) {
+            SwingUtilities.invokeLater(p::syncAndRepaint);
+        }
+    }
+
+    private static void notifyTopBar() {
+        Runnable r = onTopBarStateChanged;
+        if (r != null) SwingUtilities.invokeLater(r);
+    }
+
+    private static void showHud() {
+        SwingUtilities.invokeLater(() -> {
+            if (GraphicsEnvironment.isHeadless()) return;
+            if (hudPill == null) hudPill = new LiveModePill();
+            hudPill.openPill();
+        });
+    }
+
+    private static void hideHud() {
+        SwingUtilities.invokeLater(() -> {
+            if (hudPill != null) hudPill.closePill();
+        });
+    }
+
+    private static void runSession(Brain brain) {
+        openSpeakerLine();
+        boolean wsReady = false;
+        if (!main.googleKey.isEmpty() && !LocalAiKit.isLocalOnly()) {
+            wsReady = connectWithModelFallback(brain);
+        }
+        if (!active) return;
+
+        if (!wsReady) {
+            localRestMode = true;
+            setStatus("Live (Local Voice Mode)");
+            System.out.println("[proton] live fallback -> local/REST voice steering mode");
+            runLocalRestLoop(brain);
+            return;
+        }
+
+        setStatus("Listening\u2026");
+        Thread screenThread = new Thread(ProtonLiveEngine::screenStreamLoop, "proton-live-screen");
+        screenThread.setDaemon(true);
+        screenThread.start();
+
+        runMicStreamLoop();
+    }
+
+    private static boolean connectWithModelFallback(Brain brain) {
+        List<String> candidates = new ArrayList<>();
+        candidates.add(liveModel);
+        for (String m : LIVE_MODELS) {
+            if (!candidates.contains(m)) candidates.add(m);
+        }
+        String url = buildLiveWsUrl(main.googleKey);
+        for (String model : candidates) {
+            if (!active) return false;
+            setupComplete = false;
+            lastWsCloseCode = 0L;
+            lastWsCloseReason = "";
+            try {
+                setStatus("Connecting " + (model.contains("2.5") ? "Gemini 2.5 Live" : "Gemini 2.0 Live") + "\u2026");
+                MiniWebSocket sock = new MiniWebSocket(
+                        url,
+                        7000,
+                        msg -> handleServerJson(brain, msg),
+                        (code, reason) -> {
+                            lastWsCloseCode = code;
+                            lastWsCloseReason = reason;
+                            if (!setupComplete) {
+                                System.out.println("[proton] live setup closed (" + code + "): " + reason);
+                            } else if (active && !localRestMode) {
+                                setStatus("Reconnecting\u2026");
+                            }
+                        });
+                ws = sock;
+                sock.sendText(buildSetupJson(model));
+                long waitEnd = System.currentTimeMillis() + 6000L;
+                while (active && !setupComplete && sock.isOpen() && System.currentTimeMillis() < waitEnd) {
+                    Thread.sleep(60);
+                }
+                if (setupComplete && sock.isOpen()) {
+                    System.out.println("[proton] live connected (" + model + ")");
+                    return true;
+                }
+                try { sock.close(); } catch (Throwable ignored) {}
+                ws = null;
+            } catch (Throwable ex) {
+                System.out.println("[proton] live ws attempt failed (" + model + "): " + Brain.shortStr(String.valueOf(ex.getMessage())));
+            }
+        }
+        return false;
+    }
+
+    private static void openSpeakerLine() {
+        try {
+            AudioFormat fmt = new AudioFormat(24000f, 16, 1, true, false);
+            DataLine.Info info = new DataLine.Info(SourceDataLine.class, fmt);
+            if (!AudioSystem.isLineSupported(info)) return;
+            SourceDataLine line = (SourceDataLine) AudioSystem.getLine(info);
+            line.open(fmt, 24000 * 2); // ~1s buffer
+            line.start();
+            speakerLine = line;
+        } catch (Throwable ignored) {}
+    }
+
+    private static void runMicStreamLoop() {
+        try {
+            AudioFormat fmt = new AudioFormat(16000f, 16, 1, true, false);
+            DataLine.Info info = new DataLine.Info(TargetDataLine.class, fmt);
+            if (!AudioSystem.isLineSupported(info)) {
+                setStatus("Microphone unavailable");
+                return;
+            }
+            TargetDataLine line = (TargetDataLine) AudioSystem.getLine(info);
+            line.open(fmt, 16000);
+            line.start();
+            micLine = line;
+
+            byte[] buf = new byte[3200]; // 100ms @ 16kHz 16-bit mono
+            int loudFramesWhileSpeaking = 0;
+            while (active && !localRestMode) {
+                int n = line.read(buf, 0, buf.length);
+                if (n <= 0) continue;
+
+                // Raw PCM straight to finger-snap DSP before mute or noise suppression
+                SnapTriggerKit.feedPcm16k(buf, n);
+
+                double rms = computeRms16(buf, n);
+                micLevel = (float) Math.min(1.0, rms / 4200.0);
+
+                if (micMuted) {
+                    micLevel = 0f;
+                    loudFramesWhileSpeaking = 0;
+                    continue;
+                }
+
+                boolean speakingNow = isModelSpeaking();
+                if (speakingNow) {
+                    if (rms >= 2600.0) {
+                        loudFramesWhileSpeaking++;
+                        if (loudFramesWhileSpeaking >= 1) {
+                            bargeInFlush();
+                            setStatus("Listening\u2026");
+                            loudFramesWhileSpeaking = 0;
+                        }
+                    } else if (rms < 1350.0) {
+                        loudFramesWhileSpeaking = 0;
+                        continue; // Self-echo suppression gate
+                    }
+                } else {
+                    loudFramesWhileSpeaking = 0;
+                }
+
+                MiniWebSocket curWs = ws;
+                if (curWs != null && curWs.isOpen() && setupComplete) {
+                    String b64 = Base64.getEncoder().encodeToString(Arrays.copyOf(buf, n));
+                    String frame = "{\"realtimeInput\":{\"mediaChunks\":[{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\""
+                            + b64 + "\"}]}}";
+                    try { curWs.sendText(frame); } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ex) {
+            if (active) setStatus("Mic error: " + Brain.shortStr(String.valueOf(ex.getMessage())));
+        }
+    }
+
+    private static void screenStreamLoop() {
+        int[] prevHash = null;
+        while (active && !localRestMode) {
+            try {
+                Thread.sleep(SCREEN_INTERVAL_MS);
+                if (!active || !screenShareOn || !setupComplete) continue;
+                MiniWebSocket curWs = ws;
+                if (curWs == null || !curWs.isOpen()) continue;
+
+                Rectangle bounds = ClipRecorderKit.resolveCaptureBounds(false);
+                BufferedImage raw = TurboVision.captureScreenRegion(bounds);
+                BufferedImage scaled = TurboVision.scaleDownMaxWidth(raw, SCREEN_MAX_W);
+                int[] curHash = computeThumb64x36(scaled);
+                boolean forced = forceNextFrame;
+                if (!shouldSendScreenFrame(prevHash, curHash, forced)) continue;
+
+                double diff = prevHash == null ? 100.0 : AppWaiter.hashDiffPercent(prevHash, curHash);
+                forceNextFrame = false;
+                prevHash = curHash;
+
+                byte[] jpg = TurboVision.encodeJpeg(scaled, SCREEN_JPEG_Q);
+                String b64 = Base64.getEncoder().encodeToString(jpg);
+                String msg = "{\"realtimeInput\":{\"mediaChunks\":[{\"mimeType\":\"image/jpeg\",\"data\":\""
+                        + b64 + "\"}]}}";
+                curWs.sendText(msg);
+                System.out.println(String.format(Locale.US, "[proton] live screen frame sent (%dpx, diff=%.1f%%)",
+                        scaled.getWidth(), diff));
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void runLocalRestLoop(Brain brain) {
+        if (brain == null) {
+            while (active) {
+                try { Thread.sleep(250); } catch (InterruptedException e) { break; }
+            }
+            return;
+        }
+        while (active && localRestMode) {
+            try {
+                AudioFormat fmt = new AudioFormat(16000f, 16, 1, true, false);
+                DataLine.Info info = new DataLine.Info(TargetDataLine.class, fmt);
+                if (!AudioSystem.isLineSupported(info)) {
+                    Thread.sleep(400);
+                    continue;
+                }
+                TargetDataLine line = (TargetDataLine) AudioSystem.getLine(info);
+                line.open(fmt, 16000);
+                line.start();
+                micLine = line;
+
+                ByteArrayOutputStream utt = new ByteArrayOutputStream();
+                byte[] buf = new byte[3200];
+                boolean hearing = false;
+                long lastSpeech = 0L;
+                while (active && localRestMode) {
+                    int n = line.read(buf, 0, buf.length);
+                    if (n <= 0) continue;
+                    SnapTriggerKit.feedPcm16k(buf, n);
+                    double rms = computeRms16(buf, n);
+                    micLevel = micMuted ? 0f : (float) Math.min(1.0, rms / 4200.0);
+                    if (micMuted) { utt.reset(); hearing = false; continue; }
+
+                    if (rms >= 1500.0) {
+                        if (!hearing) {
+                            hearing = true;
+                            utt.reset();
+                            setStatus("Hearing you\u2026");
+                        }
+                        utt.write(buf, 0, n);
+                        lastSpeech = System.currentTimeMillis();
+                    } else if (hearing) {
+                        utt.write(buf, 0, n);
+                        if (System.currentTimeMillis() - lastSpeech > 850L) {
+                            byte[] rawPcm = utt.toByteArray();
+                            utt.reset();
+                            hearing = false;
+                            if (rawPcm.length > 6400 && brain.hasGoogle()) {
+                                byte[] wav = Brain.toWav(rawPcm, 16000);
+                                String text = brain.transcribe(wav);
+                                if (text != null && !text.trim().isEmpty()) {
+                                    setStatus("Thinking: " + Brain.shortStr(text));
+                                    String ans = brain.process(text);
+                                    setStatus(Brain.shortStr(ans));
+                                    if (ans != null && !ans.trim().isEmpty()) brain.speak(ans);
+                                }
+                            }
+                            setStatus("Live (Local Mode)");
+                        }
+                    }
+                }
+            } catch (InterruptedException ie) {
+                break;
+            } catch (Throwable ex) {
+                try { Thread.sleep(500); } catch (InterruptedException ie) { break; }
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void handleServerJson(Brain brain, String json) {
+        if (json == null || json.isEmpty() || !active) return;
+        try {
+            Object root = Brain.jparse(json);
+            if (!(root instanceof Map)) return;
+            Map<?, ?> m = (Map<?, ?>) root;
+            if (m.containsKey("setupComplete")) {
+                setupComplete = true;
+                setStatus("Listening\u2026");
+                return;
+            }
+            Object scObj = m.get("serverContent");
+            if (scObj instanceof Map) {
+                Map<?, ?> sc = (Map<?, ?>) scObj;
+                if (Boolean.TRUE.equals(sc.get("interrupted"))) {
+                    bargeInFlush();
+                    setStatus("Listening\u2026");
+                }
+                String outTxt = Brain.sv(Brain.dig(sc, "outputTranscription", "text"));
+                if (!outTxt.isEmpty()) setStatus(outTxt);
+                String inTxt = Brain.sv(Brain.dig(sc, "inputTranscription", "text"));
+                if (!inTxt.isEmpty()) setStatus("You: " + Brain.shortStr(inTxt));
+
+                Object partsObj = Brain.dig(sc, "modelTurn", "parts");
+                if (partsObj instanceof List) {
+                    for (Object po : (List<?>) partsObj) {
+                        if (!(po instanceof Map)) continue;
+                        Map<?, ?> pm = (Map<?, ?>) po;
+                        String txt = Brain.sv(pm.get("text"));
+                        if (!txt.isEmpty()) setStatus(txt);
+                        Object inline = pm.get("inlineData");
+                        if (inline instanceof Map) {
+                            String b64 = Brain.sv(((Map<?, ?>) inline).get("data"));
+                            if (!b64.isEmpty()) {
+                                byte[] pcm = Base64.getDecoder().decode(b64);
+                                playSpeakerPcm24k(pcm);
+                            }
+                        }
+                    }
+                }
+            }
+            Object tcObj = m.get("toolCall");
+            if (tcObj instanceof Map) {
+                Object fcs = ((Map<?, ?>) tcObj).get("functionCalls");
+                if (fcs instanceof List) {
+                    final List<?> calls = new ArrayList<>((List<?>) fcs);
+                    Thread worker = new Thread(() -> executeLiveToolCalls(brain, calls), "proton-live-tool");
+                    worker.setDaemon(true);
+                    worker.start();
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void playSpeakerPcm24k(byte[] pcm) {
+        SourceDataLine sl = speakerLine;
+        if (sl == null || pcm == null || pcm.length == 0 || !active) return;
+        synchronized (SPEAK_LOCK) {
+            long durMs = Math.max(40L, (pcm.length * 1000L) / (24000L * 2L));
+            speakingUntilMs = Math.max(System.currentTimeMillis(), speakingUntilMs) + durMs + 140L;
+            sl.write(pcm, 0, pcm.length);
+            repaintHud();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void executeLiveToolCalls(Brain brain, List<?> calls) {
+        List<String> respJsonItems = new ArrayList<>();
+        for (Object co : calls) {
+            if (!(co instanceof Map) || !active) continue;
+            Map<?, ?> cm = (Map<?, ?>) co;
+            String id = Brain.sv(cm.get("id"));
+            String name = Brain.sv(cm.get("name"));
+            Map<?, ?> args = (cm.get("args") instanceof Map) ? (Map<?, ?>) cm.get("args") : Collections.emptyMap();
+
+            String resMsg = executeSingleLiveTool(brain, name, args);
+            respJsonItems.add("{\"id\":" + Brain.js(id) + ",\"name\":" + Brain.js(name)
+                    + ",\"response\":{\"result\":" + Brain.js(resMsg) + "}}");
+        }
+        forceNextFrame = true;
+        MiniWebSocket curWs = ws;
+        if (curWs != null && curWs.isOpen() && !respJsonItems.isEmpty()) {
+            String msg = "{\"toolResponse\":{\"functionResponses\":[" + String.join(",", respJsonItems) + "]}}";
+            try { curWs.sendText(msg); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static String executeSingleLiveTool(Brain brain, String name, Map<?, ?> args) {
+        try {
+            String rawAll = name + " " + String.valueOf(args);
+            String sens = SensitiveGuard.detectSensitiveReason(rawAll);
+            if (sens != null) {
+                setStatus(sens);
+                return "PAUSED FOR SAFETY: " + sens + ". Ask the user to confirm or perform this sensitive step manually.";
+            }
+
+            if ("cdp_browser_action".equals(name)) {
+                String op = Brain.sv(args.get("op")).toLowerCase(Locale.ROOT);
+                setStatus("CDP: " + op);
+                if (!CdpBrowserKit.ensureConnected(brain)) return "CDP browser unavailable.";
+                if ("navigate".equals(op)) {
+                    String title = CdpBrowserKit.navigate(Brain.sv(args.get("url")));
+                    return "Navigated cleanly. Title: " + title;
+                } else if ("snapshot".equals(op)) {
+                    CdpBrowserKit.DomSnapshot dom = CdpBrowserKit.snapshot();
+                    return "URL: " + dom.url + " | Title: " + dom.title + "\n" + dom.compactMap;
+                } else if ("click".equals(op)) {
+                    int eid = args.get("id") instanceof Number ? ((Number) args.get("id")).intValue() : 0;
+                    CdpBrowserKit.DomSnapshot dom = CdpBrowserKit.snapshot();
+                    String lbl = dom.labelsById.getOrDefault(eid, "");
+                    String ls = SensitiveGuard.detectSensitiveReason(lbl);
+                    if (ls != null) return "PAUSED FOR SAFETY before clicking '" + lbl + "': " + ls;
+                    return CdpBrowserKit.click(eid) ? ("Clicked #" + eid + " (" + lbl + ")") : "Element not found";
+                } else if ("type".equals(op)) {
+                    int eid = args.get("id") instanceof Number ? ((Number) args.get("id")).intValue() : 0;
+                    boolean enter = !Boolean.FALSE.equals(args.get("press_enter"));
+                    return CdpBrowserKit.type(eid, Brain.sv(args.get("text")), enter) ? "Typed successfully" : "Input not found";
+                } else if ("scroll".equals(op)) {
+                    int amt = args.get("amount") instanceof Number ? ((Number) args.get("amount")).intValue() : 500;
+                    CdpBrowserKit.scroll(amt);
+                    return "Scrolled " + amt + "px";
+                } else if ("extract".equals(op)) {
+                    return CdpBrowserKit.extractText(2200);
+                }
+                return "Unknown CDP op: " + op;
+            }
+
+            if ("desktop_action".equals(name)) {
+                String act = Brain.sv(args.get("action"));
+                String tgt = Brain.sv(args.get("target"));
+                setStatus("Desktop: " + act + " " + Brain.shortStr(tgt));
+                return brain != null ? brain.runAction(act, tgt, tgt) : "Brain unavailable";
+            }
+
+            if ("start_mission".equals(name) || "steer_mission".equals(name)) {
+                String goal = "steer_mission".equals(name) ? Brain.sv(args.get("new_goal")) : Brain.sv(args.get("goal"));
+                if ("steer_mission".equals(name)) stopMissionOnly();
+                setStatus("Mission: " + Brain.shortStr(goal));
+                launchMissionAsync(brain, goal);
+                return "Mission started for: " + goal;
+            }
+
+            if ("stop_mission".equals(name)) {
+                stopMissionOnly();
+                setStatus("Mission stopped");
+                return "Stopped active mission.";
+            }
+
+            if ("capture_screenshot".equals(name)) {
+                boolean winOnly = !Boolean.FALSE.equals(args.get("active_window_only"));
+                setStatus("Capturing screenshot\u2026");
+                Path saved = ClipRecorderKit.captureRegion(winOnly);
+                return "Saved screenshot to " + saved + " and copied to clipboard.";
+            }
+
+            if ("record_clip".equals(name)) {
+                int sec = args.get("seconds") instanceof Number ? ((Number) args.get("seconds")).intValue() : 3;
+                boolean winOnly = !Boolean.FALSE.equals(args.get("active_window_only"));
+                Path saved = ClipRecorderKit.recordClip(sec, winOnly, badge -> {
+                    clipBadge = badge;
+                    if (!badge.isEmpty()) setStatus(badge);
+                });
+                return "Recorded clip to " + saved + " and copied file to clipboard (ready for Ctrl+V).";
+            }
+
+            if ("bind_snap_trigger".equals(name)) {
+                String act = Brain.sv(args.get("action")).toUpperCase(Locale.ROOT);
+                String custom = Brain.sv(args.get("custom_command"));
+                if ("DISARM".equals(act) || "OFF".equals(act)) {
+                    SnapTriggerKit.disarm();
+                    return "Finger-snap trigger disarmed.";
+                }
+                SnapTriggerKit.bind(act, SnapTriggerKit.defaultLabelFor(act), custom);
+                setStatus("\u26A1 Snap -> " + SnapTriggerKit.armedLabel + " armed");
+                return "Finger-snap trigger armed for " + act;
+            }
+            return "Unknown tool: " + name;
+        } catch (Throwable ex) {
+            return "Tool error: " + Brain.shortStr(String.valueOf(ex.getMessage()));
+        }
+    }
+
+    private static void launchMissionAsync(Brain brain, String goal) {
+        if (brain == null || goal == null || goal.trim().isEmpty()) return;
+        stopMissionOnly();
+        Thread t = new Thread(() -> {
+            try {
+                String res = MissionRunner.run(brain, goal);
+                setStatus(Brain.shortStr(res));
+            } catch (Throwable ignored) {}
+        }, "proton-live-mission");
+        t.setDaemon(true);
+        activeMissionThread = t;
+        t.start();
+    }
+
+    private static void stopMissionOnly() {
+        Thread mt = activeMissionThread;
+        activeMissionThread = null;
+        if (mt != null) {
+            try { mt.interrupt(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static int[] computeThumb64x36(BufferedImage img) {
+        int tw = 64, th = 36;
+        BufferedImage tiny = new BufferedImage(tw, th, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = tiny.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g.drawImage(img, 0, 0, tw, th, null);
+        g.dispose();
+        int[] out = new int[tw * th];
+        for (int y = 0; y < th; y++) {
+            for (int x = 0; x < tw; x++) {
+                int rgb = tiny.getRGB(x, y);
+                int r = (rgb >> 16) & 0xFF, gr = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+                out[y * tw + x] = (r * 3 + gr * 4 + b) >>> 3;
+            }
+        }
+        return out;
+    }
+
+    private static double computeRms16(byte[] pcm, int len) {
+        int samples = len / 2;
+        if (samples <= 0) return 0.0;
+        double sum = 0.0;
+        for (int i = 0; i < samples; i++) {
+            int idx = i * 2;
+            short s = (short) ((pcm[idx] & 0xFF) | (pcm[idx + 1] << 8));
+            sum += (double) s * (double) s;
+        }
+        return Math.sqrt(sum / samples);
+    }
+}
+
+/* =============================================================== */
+/*  FLOATING NON-FOCUS-STEALING LIVE HUD (LiveModePill)            */
+/* =============================================================== */
+
+@SuppressWarnings("serial")
+final class LiveModePill extends JWindow {
+    private static final int PILL_W = 516, PILL_H = 56;
+    private final Rectangle screenBtnR = new Rectangle();
+    private final Rectangle micBtnR    = new Rectangle();
+    private final Rectangle snapBtnR   = new Rectangle();
+    private final Rectangle endBtnR    = new Rectangle();
+    private int hoverIdx = -1; // 0=screen, 1=mic, 2=snap, 3=end
+    private Point dragOffset = null;
+    private final javax.swing.Timer animTimer;
+    private float smoothLvl = 0f;
+
+    LiveModePill() {
+        setAlwaysOnTop(true);
+        setFocusableWindowState(false);
+        try { setAutoRequestFocus(false); } catch (Throwable ignored) {}
+        setSize(PILL_W, PILL_H);
+        try { setBackground(new Color(0, 0, 0, 0)); } catch (Throwable ignored) {}
+
+        JPanel body = new JPanel() {
+            @Override protected void paintComponent(Graphics g) {
+                paintPill(UiKit.aa(g), getWidth(), getHeight());
+            }
+        };
+        body.setOpaque(false);
+        body.setPreferredSize(new Dimension(PILL_W, PILL_H));
+        setContentPane(body);
+
+        body.addMouseListener(new MouseAdapter() {
+            @Override public void mousePressed(MouseEvent e) {
+                Point pt = e.getPoint();
+                if (screenBtnR.contains(pt) || micBtnR.contains(pt) || snapBtnR.contains(pt) || endBtnR.contains(pt)) {
+                    dragOffset = null;
+                    return;
+                }
+                dragOffset = e.getLocationOnScreen();
+                Point wl = getLocation();
+                dragOffset.x -= wl.x;
+                dragOffset.y -= wl.y;
+            }
+            @Override public void mouseReleased(MouseEvent e) {
+                dragOffset = null;
+            }
+            @Override public void mouseClicked(MouseEvent e) {
+                Point pt = e.getPoint();
+                if (screenBtnR.contains(pt)) ProtonLiveEngine.toggleScreenShare();
+                else if (micBtnR.contains(pt)) ProtonLiveEngine.toggleMicMute();
+                else if (snapBtnR.contains(pt)) {
+                    if (SnapTriggerKit.armed) SnapTriggerKit.disarm();
+                    else SnapTriggerKit.bind(SnapTriggerKit.ACT_SEND, "Send", "");
+                } else if (endBtnR.contains(pt)) {
+                    ProtonLiveEngine.stop();
+                }
+                repaint();
+            }
+            @Override public void mouseExited(MouseEvent e) {
+                if (hoverIdx != -1) { hoverIdx = -1; setCursor(Cursor.getDefaultCursor()); repaint(); }
+            }
+        });
+        body.addMouseMotionListener(new MouseMotionAdapter() {
+            @Override public void mouseDragged(MouseEvent e) {
+                if (dragOffset != null) {
+                    Point sc = e.getLocationOnScreen();
+                    setLocation(sc.x - dragOffset.x, sc.y - dragOffset.y);
+                }
+            }
+            @Override public void mouseMoved(MouseEvent e) {
+                Point pt = e.getPoint();
+                int nh = screenBtnR.contains(pt) ? 0
+                        : (micBtnR.contains(pt) ? 1 : (snapBtnR.contains(pt) ? 2 : (endBtnR.contains(pt) ? 3 : -1)));
+                if (nh != hoverIdx) {
+                    hoverIdx = nh;
+                    setCursor(Cursor.getPredefinedCursor(nh >= 0 ? Cursor.HAND_CURSOR : Cursor.MOVE_CURSOR));
+                    repaint();
+                }
+            }
+        });
+
+        animTimer = new javax.swing.Timer(33, e -> {
+            float target = ProtonLiveEngine.isModelSpeaking()
+                    ? (float) (0.35 + 0.35 * Math.abs(Math.sin(System.currentTimeMillis() / 110.0)))
+                    : ProtonLiveEngine.currentMicLevel();
+            smoothLvl += (target - smoothLvl) * 0.35f;
+            repaint();
+        });
+        animTimer.setCoalesce(true);
+    }
+
+    void openPill() {
+        positionBottomCenter();
+        setVisible(true);
+        if (!animTimer.isRunning()) animTimer.start();
+        repaint();
+    }
+
+    void closePill() {
+        animTimer.stop();
+        setVisible(false);
+    }
+
+    void syncAndRepaint() { repaint(); }
+
+    private void positionBottomCenter() {
+        try {
+            GraphicsConfiguration gc = GraphicsEnvironment.getLocalGraphicsEnvironment()
+                    .getDefaultScreenDevice().getDefaultConfiguration();
+            Rectangle b = gc.getBounds();
+            Insets in = Toolkit.getDefaultToolkit().getScreenInsets(gc);
+            int x = b.x + in.left + (b.width - in.left - in.right - PILL_W) / 2;
+            int y = b.y + b.height - in.bottom - PILL_H - 22;
+            setLocation(Math.max(8, x), Math.max(8, y));
+        } catch (Throwable ignored) {}
+    }
+
+    private void paintPill(Graphics2D g2, int w, int h) {
+        RoundRectangle2D bg = new RoundRectangle2D.Float(1f, 1f, w - 2f, h - 2f, h - 2f, h - 2f);
+        g2.setColor(new Color(11, 14, 24, 244));
+        g2.fill(bg);
+        g2.setPaint(new GradientPaint(0, 0, Theme.alpha(Theme.ACCENT, 0.55), w, h, Theme.alpha(Theme.ACCENT_INDIGO, 0.45)));
+        g2.setStroke(new BasicStroke(1.25f));
+        g2.draw(bg);
+
+        // Animated 5-bar waveform orb on left
+        boolean speaking = ProtonLiveEngine.isModelSpeaking();
+        Color waveCol = speaking ? Theme.CYAN_BRIGHT : (ProtonLiveEngine.isMicMuted() ? Theme.TEXT3 : Theme.ACCENT);
+        int wx = 20, cy = h / 2;
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < 5; i++) {
+            double wave = 0.35 + 0.65 * Math.abs(Math.sin(now / 140.0 + i * 0.9));
+            int bh = Math.max(6, (int) Math.round(6 + 18 * Math.min(1f, smoothLvl + 0.12f) * wave));
+            g2.setColor(waveCol);
+            g2.fill(new RoundRectangle2D.Float(wx + i * 5f, cy - bh / 2f, 3f, bh, 3f, 3f));
+        }
+
+        // Right controls: Screen | Mic | Snap | X
+        int rx = w - 14;
+        endBtnR.setBounds(rx - 26, cy - 13, 26, 26);
+        drawControlChip(g2, endBtnR, "\u2715", false, hoverIdx == 3, new Color(0xEF, 0x44, 0x44));
+        rx -= 32;
+
+        snapBtnR.setBounds(rx - 52, cy - 13, 52, 26);
+        drawControlChip(g2, snapBtnR, "Snap", SnapTriggerKit.armed, hoverIdx == 2, new Color(0xF5, 0x9E, 0x0B));
+        rx -= 58;
+
+        micBtnR.setBounds(rx - 44, cy - 13, 44, 26);
+        drawControlChip(g2, micBtnR, ProtonLiveEngine.isMicMuted() ? "Muted" : "Mic",
+                !ProtonLiveEngine.isMicMuted(), hoverIdx == 1, Theme.OK);
+        rx -= 50;
+
+        screenBtnR.setBounds(rx - 58, cy - 13, 58, 26);
+        drawControlChip(g2, screenBtnR, "Screen", ProtonLiveEngine.isScreenShareOn(), hoverIdx == 0, Theme.ACCENT);
+
+        // Center live status / REC badge
+        int tx = wx + 34;
+        String rec = ProtonLiveEngine.currentClipBadge();
+        if (!rec.isEmpty()) {
+            g2.setColor(new Color(0xEF, 0x44, 0x44));
+            g2.fill(new Ellipse2D.Double(tx, cy - 4, 8, 8));
+            tx += 12;
+            g2.setFont(Fnt.get(Font.BOLD, 11.5f));
+            g2.setColor(new Color(0xFCA5A5));
+            g2.drawString(rec, tx, cy + 4);
+            tx += g2.getFontMetrics().stringWidth(rec) + 10;
+        }
+        int maxTextW = Math.max(40, screenBtnR.x - 10 - tx);
+        String msg = ProtonLiveEngine.currentStatus();
+        if (msg == null || msg.isEmpty()) msg = "LIVE";
+        g2.setFont(Fnt.get(Font.PLAIN, 12f));
+        g2.setColor(Theme.TEXT);
+        FontMetrics fm = g2.getFontMetrics();
+        if (fm.stringWidth(msg) > maxTextW) {
+            while (msg.length() > 1 && fm.stringWidth(msg + "\u2026") > maxTextW) {
+                msg = msg.substring(0, msg.length() - 1).trim();
+            }
+            msg += "\u2026";
+        }
+        g2.drawString(msg, tx, cy + (fm.getAscent() - fm.getDescent()) / 2);
+        g2.dispose();
+    }
+
+    private static void drawControlChip(Graphics2D g2, Rectangle r, String lbl, boolean on, boolean hover, Color col) {
+        RoundRectangle2D rr = new RoundRectangle2D.Float(r.x + 0.5f, r.y + 0.5f, r.width - 1f, r.height - 1f, r.height, r.height);
+        g2.setColor(on ? Theme.alpha(col, 0.22) : (hover ? Theme.ELEVATED : Theme.SURFACE));
+        g2.fill(rr);
+        g2.setColor(on ? Theme.alpha(col, 0.72) : (hover ? Theme.BORDER_HOVER : Theme.BORDER));
+        g2.setStroke(new BasicStroke(1f));
+        g2.draw(rr);
+        g2.setFont(Fnt.get(Font.BOLD, 10.2f));
+        g2.setColor(on ? Theme.TEXT : (hover ? Theme.TEXT : Theme.TEXT2));
+        FontMetrics fm = g2.getFontMetrics();
+        g2.drawString(lbl, r.x + (r.width - fm.stringWidth(lbl)) / 2,
+                r.y + (r.height + fm.getAscent() - fm.getDescent()) / 2);
+    }
 }
 
 @SuppressWarnings("serial")
@@ -18005,6 +20772,7 @@ class DockPanel extends JPanel {
     private final S s;
     final ComposerPanel composer;
     private final JPanel idleChipsBar = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 0));
+    private final JButton attachChipBtn;
     private final JButton clipChipBtn;
     private final JButton skillsChipBtn;
     private final JButton termChipBtn;
@@ -18020,7 +20788,8 @@ class DockPanel extends JPanel {
 
         idleChipsBar.setOpaque(false);
         idleChipsBar.add(makeIdleChip("IDE", Icons::codeBrackets, "Open PROTON IDE", () -> { if (onIdeChip != null) onIdeChip.run(); }));
-        idleChipsBar.add(makeIdleChip("Attach", Icons::clip, "Attach docs, folders, images, or code", () -> { if (onAttachChip != null) onAttachChip.run(); }));
+        attachChipBtn = makeIdleChip("Attach", Icons::clip, "Attach docs, folders, images, or code", () -> { if (onAttachChip != null) onAttachChip.run(); });
+        idleChipsBar.add(attachChipBtn);
         idleChipsBar.add(makeIdleChip("Snip", Icons::scissors, "Capture screen region (Ctrl+Shift+S)", () -> { if (onSnipChip != null) onSnipChip.run(); }));
         clipChipBtn = makeIdleChip("Clipboard", Icons::clipboardAction, "Clipboard Quick Actions (Ctrl+Shift+C)", () -> { if (onClipChip != null) onClipChip.run(); });
         skillsChipBtn = makeIdleChip("Skills", Icons::skillBadge, "Manage saved skills", () -> { if (onSkillsChip != null) onSkillsChip.run(); });
@@ -18090,6 +20859,7 @@ class DockPanel extends JPanel {
         this.onTermChip = onTerm;
     }
 
+    JButton getAttachChip() { return attachChipBtn; }
     JButton getClipChip() { return clipChipBtn; }
     JButton getSkillsChip() { return skillsChipBtn; }
     JButton getTermChip() { return termChipBtn; }
@@ -18249,7 +21019,7 @@ class ComposerPanel extends JPanel {
 
         attach.setOnClick(() -> {
             Window w = SwingUtilities.getWindowAncestor(ComposerPanel.this);
-            if (w instanceof ProtonFrame) ((ProtonFrame) w).openAttachDialog();
+            if (w instanceof ProtonFrame) ((ProtonFrame) w).openAttachDialog(attach);
             else input.requestFocusInWindow();
         });
         snip.setOnClick(() -> {
@@ -18728,8 +21498,10 @@ class ComposerPanel extends JPanel {
 }
 
 /* =============================================================== */
+
 /*  UI AUTOMATION -- exact on-screen element positions (Windows)   */
 /* =============================================================== */
+
 
 /**
  * Reads the real accessibility tree of the foreground window (PowerPoint, Word, Chrome, Settings,
@@ -18737,8 +21509,10 @@ class ComposerPanel extends JPanel {
  * Java Swing apps (BlueJ) expose almost nothing; those fall back to vision automatically.
  */
 /* =============================================================== */
+
 /*  DPI-SAFE COORDINATE CONVERSION (ScreenCoords v1.3.6)           */
 /* =============================================================== */
+
 
 final class ScreenCoords {
     static Rectangle primaryLogicalBounds() {
@@ -18863,8 +21637,10 @@ final class ScreenCoords {
 }
 
 /* =============================================================== */
+
 /*  CLICK-THROUGH VISION TARGET RING (TargetRingOverlay v1.4.25)   */
 /* =============================================================== */
+
 
 final class TargetRingOverlay {
     enum LockSource { UIA_OCR, MAGNETIC_SNAP, NATIVE_VISION }
@@ -18984,8 +21760,10 @@ final class TargetRingOverlay {
 }
 
 /* =============================================================== */
+
 /*  HUMAN-LIKE SMOOTH CURSOR ENGINE (HumanCursor v1.3.6)           */
 /* =============================================================== */
+
 
 final class HumanCursor {
     enum ClickType { MOVE_ONLY, LEFT, DOUBLE, RIGHT, MIDDLE }
@@ -19171,8 +21949,10 @@ final class HumanCursor {
 }
 
 /* =============================================================== */
+
 /*  PERSISTENT WINDOWS UI AUTOMATION DAEMON (UiaBridge v1.3.6)    */
 /* =============================================================== */
+
 
 final class UiaBridge {
     static final Set<String> ACTIONABLE_TYPES = new HashSet<>(Arrays.asList(
@@ -19750,8 +22530,10 @@ final class UiaBridge {
 }
 
 /* =============================================================== */
+
 /*  UNIFIED SCREEN MAP & MAGNETIC SNAPPER (v1.4.25)                */
 /* =============================================================== */
+
 
 final class UiaOcrBridge {
     static int countWindowElements(UiaBridge.UiaSnapshot snap) {
@@ -20158,8 +22940,10 @@ final class UiaScanner {
 }
 
 /* =============================================================== */
+
 /*  USER FACTS -- what Proton remembers about YOU (~/.proton/user.json) */
 /* =============================================================== */
+
 
 final class UserFacts {
     static final int MAX = 40;
@@ -20245,8 +23029,341 @@ final class UserFacts {
 }
 
 /* =============================================================== */
+/*  ADAPTIVE LONG-TERM MEMORY (~/.proton/memory.json)              */
+/* =============================================================== */
+
+final class MemoryVault {
+    static final int MAX_NON_PINNED = 100;
+    static final int MAX_INJECT_ITEMS = 10;
+    static final int MAX_INJECT_CHARS = 1080;
+    static final String CAT_PREF = "PREFERENCE";
+    static final String CAT_FACT = "FACT";
+    static final String CAT_WORK = "WORKFLOW";
+
+    static volatile boolean enabled = Prefs.getBool("memory.adaptive", true);
+    static volatile File dirOverride = null;
+    private static List<MemoryEntry> cache = null;
+    private static long seq = 0L;
+
+    static final class MemoryEntry {
+        String id;
+        String category;
+        String content;
+        long createdAt;
+        long lastUsedAt;
+        boolean pinned;
+
+        MemoryEntry(String id, String category, String content, long createdAt, long lastUsedAt, boolean pinned) {
+            this.id = id;
+            this.category = normalizeCat(category);
+            this.content = content == null ? "" : content.trim();
+            this.createdAt = createdAt;
+            this.lastUsedAt = lastUsedAt;
+            this.pinned = pinned;
+        }
+    }
+
+    private MemoryVault() {}
+
+    static void setEnabled(boolean on) {
+        enabled = on;
+        Prefs.setBool("memory.adaptive", on);
+    }
+
+    static File memoryFile() {
+        File dir = dirOverride != null ? dirOverride : ProtonMemory.DIR;
+        return new File(dir, "memory.json");
+    }
+
+    static String normalizeCat(String raw) {
+        String s = raw == null ? "" : raw.trim().toUpperCase(Locale.ROOT);
+        if (s.startsWith("PREF")) return CAT_PREF;
+        if (s.startsWith("WORK")) return CAT_WORK;
+        return CAT_FACT;
+    }
+
+    static String shortBadge(String cat) {
+        String c = normalizeCat(cat);
+        if (CAT_PREF.equals(c)) return "PREF";
+        if (CAT_WORK.equals(c)) return "WORKFLOW";
+        return "FACT";
+    }
+
+    private static final java.util.regex.Pattern SECRET_RX = java.util.regex.Pattern.compile(
+        "(?i)(?:"
+        + "\\b(?:AIza[0-9A-Za-z_\\-]{16,}|sk-(?:proj-|or-v1-)?[0-9A-Za-z_\\-]{16,}|ghp_[0-9A-Za-z]{16,}|github_pat_[0-9A-Za-z_]{16,}|xox[baprs]-[0-9A-Za-z\\-]{10,})\\b"
+        + "|\\beyJ[0-9A-Za-z_\\-]{10,}\\.[0-9A-Za-z_\\-]{10,}\\.[0-9A-Za-z_\\-]{8,}\\b"
+        + "|\\bbearer\\s+[0-9A-Za-z._\\-]{12,}\\b"
+        + "|\\b(?:password|passcode|passphrase|pin\\s*code|cvv|cvc|otp|one[-\\s]?time\\s*(?:password|code)|api[-\\s_]?key|access[-\\s_]?token|secret[-\\s_]?key|private[-\\s_]?key|bank\\s*account|routing\\s*number|credit\\s*card\\s*number|debit\\s*card\\s*number)\\b(?:\\s*(?:is|are|=|:)\\s*\\S+|.*)"
+        + "|\\b(?:\\d{4}[-\\s]){3}\\d{4}\\b"
+        + ")");
+
+    static boolean containsSecret(String text) {
+        if (text == null || text.trim().isEmpty()) return false;
+        return SECRET_RX.matcher(text).find();
+    }
+
+    static String inferCategory(String text) {
+        String lo = text == null ? "" : text.toLowerCase(Locale.ROOT);
+        if (lo.matches(".*\\b(workspace|project|repo|repository|folder|directory|workflow|routine|always run|when i|build command|script|deploy|editor|ide|terminal|path is)\\b.*")
+                || lo.matches(".*[a-z]:\\\\.*")) {
+            return CAT_WORK;
+        }
+        if (lo.matches(".*\\b(prefer|favorite|favourite|default|like to|use |theme|browser|dark mode|concise|brief|short|style|language|voice|tone|call me)\\b.*")) {
+            return CAT_PREF;
+        }
+        return CAT_FACT;
+    }
+
+    private static String normKey(String s) {
+        return (s == null ? "" : s).toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9]+", " ").replaceAll("\\s+", " ").trim();
+    }
+
+    private static Set<String> tokenSet(String s) {
+        Set<String> set = new HashSet<>();
+        for (String w : normKey(s).split(" ")) {
+            if (w.length() >= 3) set.add(w);
+        }
+        return set;
+    }
+
+    private static double overlapRatio(String a, String b) {
+        Set<String> sa = tokenSet(a), sb = tokenSet(b);
+        if (sa.isEmpty() || sb.isEmpty()) return 0.0;
+        int inter = 0;
+        for (String w : sa) if (sb.contains(w)) inter++;
+        int union = sa.size() + sb.size() - inter;
+        return union == 0 ? 0.0 : (double) inter / (double) union;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static synchronized List<MemoryEntry> loadLocked() {
+        if (cache != null) return cache;
+        List<MemoryEntry> list = new ArrayList<>();
+        File f = memoryFile();
+        if (f.isFile()) {
+            try {
+                Map<String, Object> root = ProtonMemory.readMap(f);
+                Object arr = root == null ? null : root.get("entries");
+                if (arr instanceof List) {
+                    long now = System.currentTimeMillis();
+                    for (Object o : (List<?>) arr) {
+                        if (!(o instanceof Map)) continue;
+                        Map<?, ?> m = (Map<?, ?>) o;
+                        String content = m.get("content") == null ? "" : m.get("content").toString().trim();
+                        if (content.isEmpty() || containsSecret(content)) continue;
+                        String id = m.get("id") == null ? nextId(now) : m.get("id").toString();
+                        String cat = m.get("category") == null ? inferCategory(content) : m.get("category").toString();
+                        long ca = m.get("createdAt") instanceof Number ? ((Number) m.get("createdAt")).longValue() : now;
+                        long lu = m.get("lastUsedAt") instanceof Number ? ((Number) m.get("lastUsedAt")).longValue() : ca;
+                        boolean pin = Boolean.TRUE.equals(m.get("pinned"));
+                        list.add(new MemoryEntry(id, cat, content, ca, lu, pin));
+                    }
+                }
+            } catch (Throwable ignored) {}
+        } else if (dirOverride == null) {
+            try {
+                long now = System.currentTimeMillis();
+                for (String fact : UserFacts.facts()) {
+                    if (fact != null && !fact.trim().isEmpty() && !containsSecret(fact)) {
+                        list.add(new MemoryEntry(nextId(now), inferCategory(fact), fact.trim(), now, now, false));
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        cache = list;
+        return cache;
+    }
+
+    private static synchronized void saveLocked() {
+        try {
+            List<MemoryEntry> list = loadLocked();
+            File f = memoryFile();
+            if (f.getParentFile() != null && !f.getParentFile().isDirectory()) {
+                f.getParentFile().mkdirs();
+            }
+            Map<String, Object> root = new LinkedHashMap<>();
+            root.put("version", 1);
+            List<Map<String, Object>> arr = new ArrayList<>();
+            for (MemoryEntry e : list) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("id", e.id);
+                m.put("category", e.category);
+                m.put("content", e.content);
+                m.put("createdAt", e.createdAt);
+                m.put("lastUsedAt", e.lastUsedAt);
+                m.put("pinned", e.pinned);
+                arr.add(m);
+            }
+            root.put("entries", arr);
+            ProtonMemory.save(f, root);
+        } catch (Throwable ignored) {}
+    }
+
+    private static synchronized String nextId(long ts) {
+        return "mem_" + ts + "_" + (++seq);
+    }
+
+    static synchronized void reloadForTest() {
+        cache = null;
+    }
+
+    static synchronized int count() {
+        return loadLocked().size();
+    }
+
+    static synchronized List<MemoryEntry> listAll() {
+        List<MemoryEntry> list = loadLocked();
+        List<MemoryEntry> copy = new ArrayList<>(list.size());
+        for (MemoryEntry e : list) {
+            copy.add(new MemoryEntry(e.id, e.category, e.content, e.createdAt, e.lastUsedAt, e.pinned));
+        }
+        copy.sort((a, b) -> {
+            if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+            return Long.compare(b.lastUsedAt, a.lastUsedAt);
+        });
+        return copy;
+    }
+
+    /** Adds or refreshes an entry; blocks secrets, deduplicates, and caps non-pinned items at 100. */
+    static synchronized MemoryEntry add(String category, String content, boolean pinned) {
+        if (content == null) return null;
+        String clean = content.trim().replaceAll("\\s+", " ");
+        if (clean.length() < 3 || clean.length() > 320 || containsSecret(clean)) return null;
+        String cat = (category == null || category.trim().isEmpty()) ? inferCategory(clean) : normalizeCat(category);
+        List<MemoryEntry> list = loadLocked();
+        long now = System.currentTimeMillis();
+        String nk = normKey(clean);
+        for (MemoryEntry e : list) {
+            if (normKey(e.content).equals(nk)
+                    || (e.category.equals(cat) && overlapRatio(e.content, clean) >= 0.80)) {
+                e.content = clean;
+                e.lastUsedAt = now;
+                if (pinned) e.pinned = true;
+                saveLocked();
+                return e;
+            }
+        }
+        MemoryEntry entry = new MemoryEntry(nextId(now), cat, clean, now, now, pinned);
+        list.add(entry);
+        pruneNonPinnedLocked(list);
+        saveLocked();
+        return entry;
+    }
+
+    private static void pruneNonPinnedLocked(List<MemoryEntry> list) {
+        int nonPinned = 0;
+        for (MemoryEntry e : list) if (!e.pinned) nonPinned++;
+        while (nonPinned > MAX_NON_PINNED) {
+            int oldestIdx = -1;
+            long oldestTs = Long.MAX_VALUE;
+            for (int i = 0; i < list.size(); i++) {
+                MemoryEntry e = list.get(i);
+                if (!e.pinned && e.lastUsedAt < oldestTs) {
+                    oldestTs = e.lastUsedAt;
+                    oldestIdx = i;
+                }
+            }
+            if (oldestIdx < 0) break;
+            list.remove(oldestIdx);
+            nonPinned--;
+        }
+    }
+
+    static synchronized boolean addQuiet(String category, String content) {
+        if (!enabled) return false;
+        return add(category, content, false) != null;
+    }
+
+    static synchronized boolean deleteById(String id) {
+        if (id == null || id.isEmpty()) return false;
+        List<MemoryEntry> list = loadLocked();
+        boolean removed = list.removeIf(e -> id.equals(e.id));
+        if (removed) saveLocked();
+        return removed;
+    }
+
+    static synchronized boolean togglePin(String id) {
+        if (id == null || id.isEmpty()) return false;
+        for (MemoryEntry e : loadLocked()) {
+            if (id.equals(e.id)) {
+                e.pinned = !e.pinned;
+                e.lastUsedAt = System.currentTimeMillis();
+                saveLocked();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static synchronized int forget(String phrase) {
+        if (phrase == null || phrase.trim().isEmpty()) return 0;
+        List<MemoryEntry> list = loadLocked();
+        int before = list.size();
+        String w = phrase.trim().toLowerCase(Locale.ROOT);
+        if (w.matches("everything|all|it all|everything about me|all of it|all memories|memory")) {
+            list.clear();
+        } else {
+            list.removeIf(e -> e.content.toLowerCase(Locale.ROOT).contains(w));
+        }
+        if (list.size() != before) saveLocked();
+        return before - list.size();
+    }
+
+    static synchronized void clearAll() {
+        List<MemoryEntry> list = loadLocked();
+        list.clear();
+        saveLocked();
+    }
+
+    /** Returns up to 10 ranked memory bullets (<= ~300 tokens) for prompt injection. */
+    static synchronized String promptBlock(String query) {
+        if (!enabled) return "";
+        List<MemoryEntry> list = loadLocked();
+        if (list.isEmpty()) return "";
+        long now = System.currentTimeMillis();
+        Set<String> qToks = tokenSet(query);
+
+        List<MemoryEntry> ranked = new ArrayList<>(list);
+        ranked.sort((a, b) -> {
+            double sa = scoreEntry(a, qToks, now);
+            double sb = scoreEntry(b, qToks, now);
+            return Double.compare(sb, sa);
+        });
+
+        StringBuilder sb = new StringBuilder("- ADAPTIVE LONG-TERM MEMORY:\n");
+        int count = 0;
+        for (MemoryEntry e : ranked) {
+            if (count >= MAX_INJECT_ITEMS) break;
+            String text = e.content.length() > 120 ? e.content.substring(0, 117) + "..." : e.content;
+            String line = "  * [" + shortBadge(e.category) + "] " + text + "\n";
+            if (sb.length() + line.length() > MAX_INJECT_CHARS) break;
+            sb.append(line);
+            count++;
+        }
+        return count == 0 ? "" : sb.toString();
+    }
+
+    private static double scoreEntry(MemoryEntry e, Set<String> qToks, long now) {
+        double s = e.pinned ? 1000.0 : 0.0;
+        if (!qToks.isEmpty()) {
+            Set<String> eToks = tokenSet(e.content);
+            int hit = 0;
+            for (String t : qToks) if (eToks.contains(t)) hit++;
+            s += hit * 60.0;
+        }
+        double ageDays = Math.max(0.0, (now - e.lastUsedAt) / 86_400_000.0);
+        s += Math.max(0.0, 10.0 - Math.min(10.0, ageDays * 0.5));
+        return s;
+    }
+}
+
+/* =============================================================== */
+
 /*  APPROVAL WINDOW -- red / black "ATTENTION" gate for risky skills */
 /* =============================================================== */
+
 
 final class ApprovalDialog {
     private static final Map<String, ApprovalDialog> OPEN = new HashMap<>();
@@ -20517,8 +23634,10 @@ final class ApprovalDialog {
 }
 
 /* =============================================================== */
+
 /*  SKILLS -- abilities Proton writes for itself (~/.proton/skills) */
 /* =============================================================== */
+
 
 final class SkillStore {
     static File dir() { return new File(ProtonMemory.DIR, "skills"); }
@@ -21286,8 +24405,10 @@ final class TriggerMonitor {
 }
 
 /* =============================================================== */
+
 /*  ZERO-CREDIT LOCAL OS ENGINE (SystemKit + FileOrganizer)        */
 /* =============================================================== */
+
 
 final class SystemKit {
     private static final Set<String> PROTECTED_PROCS = new HashSet<>(Arrays.asList(
@@ -22098,8 +25219,10 @@ final class FileOrganizer {
 }
 
 /* =============================================================== */
+
 /*  ZERO-DEPENDENCY DOCUMENT & CODEBASE READER (DocReaderKit)      */
 /* =============================================================== */
+
 
 final class DocReaderKit {
     static final int FOLDER_CHAR_CAP = 14_000;
@@ -22900,8 +26023,10 @@ final class DocReaderKit {
 }
 
 /* =============================================================== */
+
 /*  AUTONOMOUS OFFICE & PDF GENERATOR (DocBuilderKit, java.base)   */
 /* =============================================================== */
+
 
 final class DocBuilderKit {
     static final class SlideSpec {
@@ -22924,10 +26049,23 @@ final class DocBuilderKit {
 
     static String sanitizeBaseName(String raw, String fallback) {
         String s = raw == null ? "" : raw.trim().replaceAll("[\\\\/:*?\"<>|\\r\\n]+", "_");
-        s = s.replaceAll("\\.(docx|xlsx|pptx|pdf)$", "").replaceAll("_+", "_").trim();
+        s = s.replaceAll("(?i)\\.(docx?|xlsx?|pptx?|pdf)$", "").replaceAll("_+", "_").trim();
         if (s.isEmpty()) s = fallback;
         if (s.length() > 64) s = s.substring(0, 64).trim();
         return s;
+    }
+
+    static Path enforceExtension(Path requestedOrNull, String fallbackBase, String ext) throws IOException {
+        String cleanExt = ext.startsWith(".") ? ext.substring(1).toLowerCase(Locale.ROOT) : ext.toLowerCase(Locale.ROOT);
+        if (requestedOrNull == null) return resolveUniqueOutputPath(null, fallbackBase, cleanExt);
+        if (Files.exists(requestedOrNull) && Files.isDirectory(requestedOrNull)) {
+            return resolveUniqueOutputPath(requestedOrNull, fallbackBase, cleanExt);
+        }
+        String fname = requestedOrNull.getFileName() == null ? "" : requestedOrNull.getFileName().toString();
+        if (fname.toLowerCase(Locale.ROOT).endsWith("." + cleanExt)) return requestedOrNull;
+        String base = sanitizeBaseName(fname, fallbackBase);
+        Path parent = requestedOrNull.getParent() != null ? requestedOrNull.getParent() : defaultOutputDir();
+        return parent.resolve(base + "." + cleanExt);
     }
 
     static Path resolveUniqueOutputPath(Path requestedOrNull, String defaultBase, String ext) throws IOException {
@@ -22981,7 +26119,7 @@ final class DocBuilderKit {
     /* ---------------- 1. WORD (.docx) GENERATOR ---------------- */
 
     static Path buildDocx(Path out, String title, String markdownContent) throws IOException {
-        Path dest = out != null ? out : resolveUniqueOutputPath(null, title, "docx");
+        Path dest = enforceExtension(out, title, "docx");
         if (dest.getParent() != null) Files.createDirectories(dest.getParent());
 
         String contentTypes = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
@@ -23199,7 +26337,7 @@ final class DocBuilderKit {
     }
 
     static Path buildXlsx(Path out, String sheetName, List<List<String>> rows) throws IOException {
-        Path dest = out != null ? out : resolveUniqueOutputPath(null, sheetName, "xlsx");
+        Path dest = enforceExtension(out, sheetName, "xlsx");
         if (dest.getParent() != null) Files.createDirectories(dest.getParent());
 
         String cleanSheet = sanitizeBaseName(sheetName, "Sheet1").replaceAll("[\\[\\]\\*/\\\\?:]+", " ").trim();
@@ -23313,28 +26451,30 @@ final class DocBuilderKit {
     /* ---------------- 3. POWERPOINT (.pptx) GENERATOR ---------------- */
 
     static Path buildPptx(Path out, String deckTitle, List<SlideSpec> slides) throws IOException {
-        Path dest = out != null ? out : resolveUniqueOutputPath(null, deckTitle, "pptx");
+        String safeTitle = (deckTitle == null || deckTitle.trim().isEmpty()) ? "Presentation" : deckTitle.trim();
+        Path dest = enforceExtension(out, safeTitle, "pptx");
         if (dest.getParent() != null) Files.createDirectories(dest.getParent());
 
         List<SlideSpec> deck = new ArrayList<>();
         if (slides != null && !slides.isEmpty()) {
             deck.addAll(slides);
         } else {
-            deck.add(new SlideSpec(deckTitle == null || deckTitle.isEmpty() ? "Presentation" : deckTitle,
-                    Collections.singletonList("Generated by PROTON AI")));
+            deck.add(new SlideSpec(safeTitle, Collections.singletonList("Generated by PROTON AI")));
         }
 
+        String isoNow = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString();
         StringBuilder ctSlides = new StringBuilder();
         StringBuilder presRels = new StringBuilder();
         StringBuilder sldIds = new StringBuilder();
         for (int i = 0; i < deck.size(); i++) {
             int n = i + 1;
+            int rNum = 6 + i; // rId1..rId5 reserved for slideMaster, theme, presProps, viewProps, tableStyles
             ctSlides.append("  <Override PartName=\"/ppt/slides/slide").append(n)
                     .append(".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>\n");
-            presRels.append("  <Relationship Id=\"rId").append(i + 3)
+            presRels.append("  <Relationship Id=\"rId").append(rNum)
                     .append("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide")
                     .append(n).append(".xml\"/>\n");
-            sldIds.append("<p:sldId id=\"").append(256 + i).append("\" r:id=\"rId").append(i + 3).append("\"/>");
+            sldIds.append("<p:sldId id=\"").append(256 + i).append("\" r:id=\"rId").append(rNum).append("\"/>");
         }
 
         String contentTypes = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
@@ -23342,21 +26482,54 @@ final class DocBuilderKit {
                 + "  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n"
                 + "  <Default Extension=\"xml\" ContentType=\"application/xml\"/>\n"
                 + "  <Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\n"
+                + "  <Override PartName=\"/ppt/presProps.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presProps+xml\"/>\n"
+                + "  <Override PartName=\"/ppt/viewProps.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.viewProps+xml\"/>\n"
+                + "  <Override PartName=\"/ppt/tableStyles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.tableStyles+xml\"/>\n"
                 + "  <Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>\n"
                 + "  <Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>\n"
                 + "  <Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>\n"
                 + ctSlides
+                + "  <Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>\n"
+                + "  <Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>\n"
                 + "</Types>";
 
         String rootRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
                 + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
                 + "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"ppt/presentation.xml\"/>\n"
+                + "  <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/>\n"
+                + "  <Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties\" Target=\"docProps/app.xml\"/>\n"
                 + "</Relationships>";
+
+        String coreXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" "
+                + "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
+                + "xmlns:dcterms=\"http://purl.org/dc/terms/\" "
+                + "xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" "
+                + "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n"
+                + "  <dc:title>" + xmlEscape(safeTitle) + "</dc:title>\n"
+                + "  <dc:creator>PROTON AI</dc:creator>\n"
+                + "  <cp:lastModifiedBy>PROTON AI</cp:lastModifiedBy>\n"
+                + "  <dcterms:created xsi:type=\"dcterms:W3CDTF\">" + isoNow + "</dcterms:created>\n"
+                + "  <dcterms:modified xsi:type=\"dcterms:W3CDTF\">" + isoNow + "</dcterms:modified>\n"
+                + "</cp:coreProperties>";
+
+        String appXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" "
+                + "xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">\n"
+                + "  <Application>PROTON AI</Application>\n"
+                + "  <PresentationFormat>Widescreen</PresentationFormat>\n"
+                + "  <Slides>" + deck.size() + "</Slides>\n"
+                + "  <Notes>0</Notes>\n"
+                + "  <HiddenSlides>0</HiddenSlides>\n"
+                + "</Properties>";
 
         String presRelsXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
                 + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
                 + "  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/>\n"
                 + "  <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"theme/theme1.xml\"/>\n"
+                + "  <Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/presProps\" Target=\"presProps.xml\"/>\n"
+                + "  <Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/viewProps\" Target=\"viewProps.xml\"/>\n"
+                + "  <Relationship Id=\"rId5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/tableStyles\" Target=\"tableStyles.xml\"/>\n"
                 + presRels
                 + "</Relationships>";
 
@@ -23369,6 +26542,25 @@ final class DocBuilderKit {
                 + "  <p:sldSz cx=\"12192000\" cy=\"6858000\" type=\"screen16x9\"/>\n"
                 + "  <p:notesSz cx=\"6858000\" cy=\"9144000\"/>\n"
                 + "</p:presentation>";
+
+        String presPropsXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<p:presentationPr xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+                + "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+                + "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>";
+
+        String viewPropsXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<p:viewPr xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+                + "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+                + "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">\n"
+                + "  <p:normalViewPr><p:restoredLeft sz=\"15620\"/><p:restoredTop sz=\"94660\"/></p:normalViewPr>\n"
+                + "  <p:slideViewPr><p:cSldViewPr><p:cViewPr varScale=\"1\">"
+                + "<p:scale><a:sx n=\"100\" d=\"100\"/><a:sy n=\"100\" d=\"100\"/></p:scale><p:origin x=\"0\" y=\"0\"/>"
+                + "</p:cViewPr><p:guideLst/></p:cSldViewPr></p:slideViewPr>\n"
+                + "</p:viewPr>";
+
+        String tableStylesXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                + "<a:tblStyleLst xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+                + "def=\"{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}\"/>";
 
         String masterRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
                 + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n"
@@ -23385,6 +26577,11 @@ final class DocBuilderKit {
                 + "</p:spTree></p:cSld>\n"
                 + "  <p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>\n"
                 + "  <p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/></p:sldLayoutIdLst>\n"
+                + "  <p:txStyles>\n"
+                + "    <p:titleStyle><a:lvl1pPr algn=\"l\"><a:defRPr lang=\"en-US\" sz=\"4400\"/></a:lvl1pPr></p:titleStyle>\n"
+                + "    <p:bodyStyle><a:lvl1pPr marL=\"342900\" indent=\"-342900\" algn=\"l\"><a:defRPr lang=\"en-US\" sz=\"2800\"/></a:lvl1pPr></p:bodyStyle>\n"
+                + "    <p:otherStyle><a:defPPr><a:defRPr lang=\"en-US\"/></a:defPPr></p:otherStyle>\n"
+                + "  </p:txStyles>\n"
                 + "</p:sldMaster>";
 
         String layoutRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
@@ -23399,6 +26596,7 @@ final class DocBuilderKit {
                 + "  <p:cSld name=\"Blank\"><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>"
                 + "<p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>"
                 + "</p:spTree></p:cSld>\n"
+                + "  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>\n"
                 + "</p:sldLayout>";
 
         String themeXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
@@ -23412,7 +26610,7 @@ final class DocBuilderKit {
                 + "      <a:accent5><a:srgbClr val=\"A855F7\"/></a:accent5><a:accent6><a:srgbClr val=\"EC4899\"/></a:accent6>\n"
                 + "      <a:hlink><a:srgbClr val=\"38BDF8\"/></a:hlink><a:folHlink><a:srgbClr val=\"818CF8\"/></a:folHlink>\n"
                 + "    </a:clrScheme>\n"
-                + "    <a:fontScheme name=\"Office\"><a:majorFont><a:latin typeface=\"Calibri\"/></a:majorFont><a:minorFont><a:latin typeface=\"Calibri\"/></a:minorFont></a:fontScheme>\n"
+                + "    <a:fontScheme name=\"Office\"><a:majorFont><a:latin typeface=\"Calibri\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:majorFont><a:minorFont><a:latin typeface=\"Calibri\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:minorFont></a:fontScheme>\n"
                 + "    <a:fmtScheme name=\"Office\"><a:fillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme>\n"
                 + "  </a:themeElements>\n"
                 + "</a:theme>";
@@ -23425,8 +26623,13 @@ final class DocBuilderKit {
         try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(dest)))) {
             putZipEntry(zos, "[Content_Types].xml", contentTypes);
             putZipEntry(zos, "_rels/.rels", rootRels);
+            putZipEntry(zos, "docProps/core.xml", coreXml);
+            putZipEntry(zos, "docProps/app.xml", appXml);
             putZipEntry(zos, "ppt/_rels/presentation.xml.rels", presRelsXml);
             putZipEntry(zos, "ppt/presentation.xml", presentationXml);
+            putZipEntry(zos, "ppt/presProps.xml", presPropsXml);
+            putZipEntry(zos, "ppt/viewProps.xml", viewPropsXml);
+            putZipEntry(zos, "ppt/tableStyles.xml", tableStylesXml);
             putZipEntry(zos, "ppt/slideMasters/_rels/slideMaster1.xml.rels", masterRels);
             putZipEntry(zos, "ppt/slideMasters/slideMaster1.xml", masterXml);
             putZipEntry(zos, "ppt/slideLayouts/_rels/slideLayout1.xml.rels", layoutRels);
@@ -23482,6 +26685,7 @@ final class DocBuilderKit {
                 + "<a:t>" + xmlEscape(main.APP_NAME + " \u00B7 Slide " + idx + " of " + total) + "</a:t></a:r></a:p></p:txBody></p:sp>\n"
                 + "    </p:spTree>\n"
                 + "  </p:cSld>\n"
+                + "  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>\n"
                 + "</p:sld>";
     }
 
@@ -23525,7 +26729,7 @@ final class DocBuilderKit {
     }
 
     static Path buildPdf(Path out, String title, String content) throws IOException {
-        Path dest = out != null ? out : resolveUniqueOutputPath(null, title, "pdf");
+        Path dest = enforceExtension(out, title, "pdf");
         if (dest.getParent() != null) Files.createDirectories(dest.getParent());
 
         List<String> pageStreams = new ArrayList<>();
@@ -23724,8 +26928,10 @@ final class DiagnosticsData {
 }
 
 /* =============================================================== */
+
 /*  APP MEMORY -- ~/.proton/<app>.json + click screenshots         */
 /* =============================================================== */
+
 
 /**
  * Remembers every GUI Proton has learned, the way a person does: the first time an app is
@@ -24223,8 +27429,10 @@ final class ProtonMemory {
 }
 
 /* =============================================================== */
+
 /*  MEMORY TOAST -- "memory updated" pop-up, stays a few seconds   */
 /* =============================================================== */
+
 
 final class MemoryToast {
     static final int HOLD_MS = 3400, FADE_MS = 380;
@@ -24618,12 +27826,16 @@ final class ProactiveToast {
 }
 
 /* =============================================================== */
+
 /*  BRAIN -- chat + STT + TTS + actions + vision + memory          */
 /* =============================================================== */
 
+
 /* =============================================================== */
+
 /*  TURBO VISION PIPELINE (Crop + SoM + 1024px JPEG 0.68f)        */
 /* =============================================================== */
+
 
 final class TurboVision {
     static final int   MAX_VISION_WIDTH = 1280;
@@ -24921,8 +28133,10 @@ final class TurboVision {
 }
 
 /* =============================================================== */
+
 /*  VISION MODEL ROUTER & AUTO-FALLBACK (v1.4.25)                  */
 /* =============================================================== */
+
 
 final class VisionModelRouter {
     static final String MODEL_HYDROGEN   = "gemini-4-hydrogen";
@@ -25119,8 +28333,10 @@ final class VisionModelRouter {
 }
 
 /* =============================================================== */
+
 /*  2-PASS SNIPER ZOOM (384x384 Native Crop for Non-CUA VLMs)      */
 /* =============================================================== */
+
 
 final class SniperZoom {
     static final int ZOOM_SIZE = 384;
@@ -25191,8 +28407,10 @@ final class SniperZoom {
 }
 
 /* =============================================================== */
+
 /*  NATIVE GEMINI COMPUTER USE ENGINE (ENVIRONMENT_DESKTOP v1.4.25)*/
 /* =============================================================== */
+
 
 final class GeminiComputerUseEngine {
     static final int MAX_CUA_TURNS = 12;
@@ -25866,8 +29084,10 @@ final class GeminiComputerUseEngine {
 }
 
 /* =============================================================== */
+
 /*  PATIENT SMART-WAIT & SENSITIVE GUARD (v1.4.1)                  */
 /* =============================================================== */
+
 
 final class AppWaiter {
     enum Phase { WAITING_TRANSITION, STILL_LOADING, SETTLED }
@@ -26016,8 +29236,10 @@ final class SensitiveGuard {
 }
 
 /* =============================================================== */
+
 /*  HYBRID SCREEN AGENT (UIA-First, Vision-Fallback, Batching)    */
 /* =============================================================== */
+
 
 final class ScreenAgent {
     static final int MAX_TURNS = 8;
@@ -26823,8 +30045,10 @@ final class ScreenAgent {
 }
 
 /* =============================================================== */
+
 /*  PRECISION GROUNDING PIPELINE (PrecisionGrounder v1.3.6)        */
 /* =============================================================== */
+
 
 final class PrecisionGrounder {
     static final class ClickOutcome {
@@ -27331,8 +30555,10 @@ final class PrecisionGrounder {
 }
 
 /* =============================================================== */
+
 /*  CONTINUOUS MISSION PLANNER & EXECUTOR (MissionRunner v1.4.25)  */
 /* =============================================================== */
+
 
 final class MissionState {
     enum MilestoneStatus { PENDING, ACTIVE, DONE, SKIPPED }
@@ -27481,6 +30707,663 @@ final class MissionState {
     }
 }
 
+/* =============================================================== */
+/*  ZERO-DEPENDENCY RFC 6455 WEBSOCKET CLIENT (java.base ONLY)      */
+/* =============================================================== */
+
+final class MiniWebSocket implements Closeable {
+    private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    private final Socket socket;
+    private final BufferedInputStream in;
+    private final BufferedOutputStream out;
+    private final Object writeLock = new Object();
+    private final SecureRandom rng = new SecureRandom();
+    private final java.util.concurrent.atomic.AtomicInteger nextRpcId = new java.util.concurrent.atomic.AtomicInteger(1);
+    private final java.util.concurrent.ConcurrentHashMap<Integer, CompletableFuture<String>> pending =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.function.Consumer<String> onEvent;
+    private final java.util.function.BiConsumer<Integer, String> onClose;
+    private volatile boolean open = true;
+    private volatile boolean closing = false;
+    private volatile boolean closeNotified = false;
+    private final Thread readerThread;
+
+    MiniWebSocket(String wsUrl, int connectTimeoutMs, java.util.function.Consumer<String> onEvent) throws IOException {
+        this(wsUrl, connectTimeoutMs, onEvent, null);
+    }
+
+    MiniWebSocket(String wsUrl, int connectTimeoutMs, java.util.function.Consumer<String> onEvent,
+                  java.util.function.BiConsumer<Integer, String> onClose) throws IOException {
+        this.onEvent = onEvent;
+        this.onClose = onClose;
+        URI uri = URI.create(wsUrl);
+        String scheme = uri.getScheme() == null ? "ws" : uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!"ws".equals(scheme) && !"wss".equals(scheme)) {
+            throw new IOException("Unsupported WebSocket scheme: " + scheme);
+        }
+        boolean tls = "wss".equals(scheme);
+        String host = uri.getHost();
+        if (host == null || host.isEmpty()) host = "127.0.0.1";
+        int port = uri.getPort() > 0 ? uri.getPort() : (tls ? 443 : 80);
+        String path = (uri.getRawPath() == null || uri.getRawPath().isEmpty()) ? "/" : uri.getRawPath();
+        if (uri.getRawQuery() != null && !uri.getRawQuery().isEmpty()) {
+            path += "?" + uri.getRawQuery();
+        }
+
+        Socket plain = new Socket();
+        plain.connect(new InetSocketAddress(host, port), Math.max(1500, connectTimeoutMs));
+        plain.setTcpNoDelay(true);
+        Socket sock;
+        if (tls) {
+            SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
+                    .createSocket(plain, host, port, true);
+            ssl.setTcpNoDelay(true);
+            ssl.startHandshake();
+            sock = ssl;
+        } else {
+            sock = plain;
+        }
+        this.socket = sock;
+        this.in = new BufferedInputStream(sock.getInputStream(), 32768);
+        this.out = new BufferedOutputStream(sock.getOutputStream(), 32768);
+
+        byte[] nonce = new byte[16];
+        rng.nextBytes(nonce);
+        String wsKey = Base64.getEncoder().encodeToString(nonce);
+        String hostHdr = ((tls && port == 443) || (!tls && port == 80)) ? host : (host + ":" + port);
+        String req = "GET " + path + " HTTP/1.1\r\n"
+                + "Host: " + hostHdr + "\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: " + wsKey + "\r\n"
+                + "Sec-WebSocket-Version: 13\r\n\r\n";
+        out.write(req.getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+
+        String hdrBlock = readHttpResponseHeader(in);
+        String[] hdrLines = hdrBlock.split("\r\n");
+        if (hdrLines.length == 0 || !hdrLines[0].contains("101")) {
+            closeQuiet(1002, hdrLines.length > 0 ? hdrLines[0] : "EOF");
+            throw new IOException("WebSocket handshake rejected: " + (hdrLines.length > 0 ? hdrLines[0] : "EOF"));
+        }
+        String expectedAccept = computeAcceptKey(wsKey);
+        String actualAccept = null;
+        for (int i = 1; i < hdrLines.length; i++) {
+            int col = hdrLines[i].indexOf(':');
+            if (col > 0) {
+                String k = hdrLines[i].substring(0, col).trim();
+                if ("sec-websocket-accept".equalsIgnoreCase(k)) {
+                    actualAccept = hdrLines[i].substring(col + 1).trim();
+                }
+            }
+        }
+        if (actualAccept == null || !actualAccept.equals(expectedAccept)) {
+            closeQuiet(1002, "Invalid Sec-WebSocket-Accept");
+            throw new IOException("Invalid Sec-WebSocket-Accept from endpoint");
+        }
+
+        this.readerThread = new Thread(this::readLoop, "proton-ws-rx");
+        this.readerThread.setDaemon(true);
+        this.readerThread.start();
+    }
+
+    static String computeAcceptKey(String wsKey) throws IOException {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-1");
+            byte[] dig = md.digest((wsKey + WS_GUID).getBytes(StandardCharsets.US_ASCII));
+            return Base64.getEncoder().encodeToString(dig);
+        } catch (Exception e) {
+            throw new IOException("SHA-1 unavailable", e);
+        }
+    }
+
+    private static String readHttpResponseHeader(InputStream in) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream(512);
+        int state = 0;
+        while (buf.size() < 16384) {
+            int b = in.read();
+            if (b < 0) throw new EOFException("Unexpected EOF during WebSocket handshake");
+            buf.write(b);
+            if ((state == 0 && b == '\r') || (state == 2 && b == '\r')) state++;
+            else if ((state == 1 && b == '\n') || (state == 3 && b == '\n')) state++;
+            else state = (b == '\r') ? 1 : 0;
+            if (state == 4) break;
+        }
+        return new String(buf.toByteArray(), StandardCharsets.ISO_8859_1);
+    }
+
+    boolean isOpen() {
+        return open && !socket.isClosed();
+    }
+
+    void sendText(String text) throws IOException {
+        writeFrame(0x1, text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    String sendCdp(String method, String paramsJson, long timeoutMs) throws Exception {
+        if (!isOpen()) throw new IOException("CDP WebSocket closed");
+        int id = nextRpcId.getAndIncrement();
+        CompletableFuture<String> fut = new CompletableFuture<>();
+        pending.put(id, fut);
+        String p = (paramsJson == null || paramsJson.trim().isEmpty()) ? "{}" : paramsJson.trim();
+        String payload = "{\"id\":" + id + ",\"method\":" + Brain.js(method) + ",\"params\":" + p + "}";
+        try {
+            sendText(payload);
+            return fut.get(Math.max(500L, timeoutMs), TimeUnit.MILLISECONDS);
+        } finally {
+            pending.remove(id);
+        }
+    }
+
+    private void writeFrame(int opcode, byte[] payload) throws IOException {
+        synchronized (writeLock) {
+            if (!open) throw new IOException("WebSocket closed");
+            int len = payload == null ? 0 : payload.length;
+            out.write(0x80 | (opcode & 0x0F));
+            if (len < 126) {
+                out.write(0x80 | len);
+            } else if (len <= 0xFFFF) {
+                out.write(0x80 | 126);
+                out.write((len >>> 8) & 0xFF);
+                out.write(len & 0xFF);
+            } else {
+                out.write(0x80 | 127);
+                long l64 = len;
+                for (int s = 56; s >= 0; s -= 8) out.write((int) ((l64 >>> s) & 0xFF));
+            }
+            byte[] mask = new byte[4];
+            rng.nextBytes(mask);
+            out.write(mask);
+            if (len > 0) {
+                byte[] masked = new byte[len];
+                for (int i = 0; i < len; i++) masked[i] = (byte) (payload[i] ^ mask[i & 3]);
+                out.write(masked);
+            }
+            out.flush();
+        }
+    }
+
+    private static byte[] readExact(InputStream in, int len) throws IOException {
+        byte[] buf = new byte[len];
+        int off = 0;
+        while (off < len) {
+            int n = in.read(buf, off, len - off);
+            if (n < 0) throw new EOFException("WebSocket EOF");
+            off += n;
+        }
+        return buf;
+    }
+
+    private void readLoop() {
+        ByteArrayOutputStream fragBuf = new ByteArrayOutputStream();
+        int fragOpcode = -1;
+        int closeCode = 1006;
+        String closeReason = "";
+        try {
+            while (open) {
+                int b0 = in.read();
+                if (b0 < 0) { closeReason = "EOF"; break; }
+                int b1 = in.read();
+                if (b1 < 0) { closeReason = "EOF"; break; }
+                boolean fin = (b0 & 0x80) != 0;
+                int opcode = b0 & 0x0F;
+                boolean masked = (b1 & 0x80) != 0;
+                long len = b1 & 0x7F;
+                if (len == 126) {
+                    byte[] ext = readExact(in, 2);
+                    len = ((ext[0] & 0xFF) << 8) | (ext[1] & 0xFF);
+                } else if (len == 127) {
+                    byte[] ext = readExact(in, 8);
+                    len = 0;
+                    for (int i = 0; i < 8; i++) len = (len << 8) | (ext[i] & 0xFFL);
+                }
+                if (len < 0 || len > 32L * 1024L * 1024L) {
+                    throw new IOException("WebSocket frame too large: " + len);
+                }
+                byte[] mask = masked ? readExact(in, 4) : null;
+                byte[] payload = len == 0 ? new byte[0] : readExact(in, (int) len);
+                if (mask != null) {
+                    for (int i = 0; i < payload.length; i++) payload[i] = (byte) (payload[i] ^ mask[i & 3]);
+                }
+
+                if (opcode == 0x8) { // CLOSE
+                    closeCode = 1000;
+                    closeReason = "";
+                    if (payload.length >= 2) {
+                        closeCode = ((payload[0] & 0xFF) << 8) | (payload[1] & 0xFF);
+                        if (payload.length > 2) {
+                            closeReason = new String(payload, 2, payload.length - 2, StandardCharsets.UTF_8);
+                        }
+                    }
+                    if (!closing) {
+                        try { writeFrame(0x8, new byte[0]); } catch (Throwable ignored) {}
+                    }
+                    break;
+                } else if (opcode == 0x9) { // PING -> PONG
+                    try { writeFrame(0xA, payload); } catch (Throwable ignored) {}
+                    continue;
+                } else if (opcode == 0xA) { // PONG
+                    continue;
+                }
+
+                if (opcode == 0x1 || opcode == 0x2) {
+                    if (fin && fragOpcode == -1) {
+                        dispatchText(new String(payload, StandardCharsets.UTF_8));
+                    } else {
+                        fragOpcode = opcode;
+                        fragBuf.reset();
+                        fragBuf.write(payload);
+                    }
+                } else if (opcode == 0x0 && fragOpcode != -1) {
+                    fragBuf.write(payload);
+                    if (fin) {
+                        String msg = new String(fragBuf.toByteArray(), StandardCharsets.UTF_8);
+                        fragBuf.reset();
+                        fragOpcode = -1;
+                        dispatchText(msg);
+                    }
+                }
+            }
+        } catch (Throwable ex) {
+            if (closeReason.isEmpty()) closeReason = String.valueOf(ex.getMessage());
+        } finally {
+            closeQuiet(closeCode, closeReason);
+        }
+    }
+
+    private void dispatchText(String json) {
+        if (json == null || json.isEmpty()) return;
+        if (!pending.isEmpty()) {
+            Integer rpcId = extractTopLevelId(json);
+            if (rpcId != null) {
+                CompletableFuture<String> fut = pending.remove(rpcId);
+                if (fut != null) {
+                    fut.complete(json);
+                    return;
+                }
+            }
+        }
+        if (onEvent != null) {
+            try { onEvent.accept(json); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static Integer extractTopLevelId(String json) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^\\s*\\{[^\\{\\}]*?\"id\"\\s*:\\s*(\\d+)")
+                .matcher(json);
+        if (m.find()) {
+            try { return Integer.parseInt(m.group(1)); } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private void closeQuiet(int code, String reason) {
+        open = false;
+        IOException ex = new IOException("WebSocket closed (" + code + "): " + reason);
+        for (Integer k : new ArrayList<>(pending.keySet())) {
+            CompletableFuture<String> f = pending.remove(k);
+            if (f != null) f.completeExceptionally(ex);
+        }
+        try { socket.close(); } catch (Throwable ignored) {}
+        if (!closeNotified && onClose != null) {
+            closeNotified = true;
+            try { onClose.accept(code, reason == null ? "" : reason); } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
+    public void close() {
+        closing = true;
+        if (open) {
+            try { writeFrame(0x8, new byte[0]); } catch (Throwable ignored) {}
+        }
+        closeQuiet(1000, "closed");
+    }
+}
+
+/* =============================================================== */
+/*  CHROME / BRAVE CDP DOM AUTOPILOT (MiniWebSocket + NetKit)      */
+/* =============================================================== */
+
+final class CdpBrowserKit {
+    static volatile boolean enabled = Prefs.getBool("browser.cdp", true);
+    static volatile int cdpPort = 9222;
+    private static volatile MiniWebSocket ws = null;
+    private static final Object LOCK = new Object();
+
+    static final class DomSnapshot {
+        final String url;
+        final String title;
+        final String compactMap;
+        final int count;
+        final long elapsedMs;
+        final Map<Integer, String> labelsById;
+
+        DomSnapshot(String url, String title, String compactMap, int count, long elapsedMs, Map<Integer, String> labelsById) {
+            this.url = url == null ? "" : url;
+            this.title = title == null ? "" : title;
+            this.compactMap = compactMap == null ? "" : compactMap;
+            this.count = count;
+            this.elapsedMs = elapsedMs;
+            this.labelsById = labelsById == null ? Collections.emptyMap() : labelsById;
+        }
+    }
+
+    private CdpBrowserKit() {}
+
+    static void setEnabled(boolean on) {
+        enabled = on;
+        Prefs.setBool("browser.cdp", on);
+        if (!on) disconnect();
+    }
+
+    static synchronized void disconnect() {
+        if (ws != null) {
+            try { ws.close(); } catch (Throwable ignored) {}
+            ws = null;
+        }
+    }
+
+    static boolean hasAttachedSession() {
+        MiniWebSocket cur = ws;
+        return cur != null && cur.isOpen();
+    }
+
+    static boolean isBrowserActive(UiaBridge.UiaSnapshot snap) {
+        if (snap == null || snap.proc == null) return false;
+        String p = snap.proc.toLowerCase(Locale.ROOT);
+        return p.contains("brave") || p.contains("chrome") || p.contains("msedge");
+    }
+
+    static File profileDir() {
+        return new File(new File(System.getProperty("user.home", "."), ".proton"), "browser_profile");
+    }
+
+    static String findBrowserExe() {
+        String local = System.getenv("LOCALAPPDATA");
+        String pf = System.getenv("ProgramFiles");
+        String pf86 = System.getenv("ProgramFiles(x86)");
+        List<String> cands = new ArrayList<>();
+        if (pf != null) cands.add(pf + "\\BraveSoftware\\Brave-Browser\\Application\\brave.exe");
+        if (pf86 != null) cands.add(pf86 + "\\BraveSoftware\\Brave-Browser\\Application\\brave.exe");
+        if (local != null) cands.add(local + "\\BraveSoftware\\Brave-Browser\\Application\\brave.exe");
+        if (pf != null) cands.add(pf + "\\Google\\Chrome\\Application\\chrome.exe");
+        if (pf86 != null) cands.add(pf86 + "\\Google\\Chrome\\Application\\chrome.exe");
+        if (local != null) cands.add(local + "\\Google\\Chrome\\Application\\chrome.exe");
+        if (pf86 != null) cands.add(pf86 + "\\Microsoft\\Edge\\Application\\msedge.exe");
+        if (pf != null) cands.add(pf + "\\Microsoft\\Edge\\Application\\msedge.exe");
+        for (String p : cands) {
+            if (p != null && new File(p).isFile()) return p;
+        }
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    static String discoverPageWsUrl() {
+        try {
+            NetKit.HttpRes res = NetKit.get("http://127.0.0.1:" + cdpPort + "/json/list",
+                    Collections.emptyMap(), 900, 1200, false, false, null);
+            if (res.statusCode < 200 || res.statusCode >= 300 || res.body == null) return null;
+            Object parsed = Brain.jparse(res.body);
+            if (parsed instanceof List) {
+                String fallbackWs = null;
+                for (Object item : (List<?>) parsed) {
+                    if (!(item instanceof Map)) continue;
+                    Map<?, ?> m = (Map<?, ?>) item;
+                    String type = Brain.sv(m.get("type"));
+                    String wsUrl = Brain.sv(m.get("webSocketDebuggerUrl"));
+                    String url = Brain.sv(m.get("url"));
+                    if ("page".equalsIgnoreCase(type) && !wsUrl.isEmpty()) {
+                        if (url.startsWith("http://") || url.startsWith("https://")) return wsUrl;
+                        if (fallbackWs == null) fallbackWs = wsUrl;
+                    }
+                }
+                if (fallbackWs != null) return fallbackWs;
+            }
+            // Endpoint alive but no page target yet -> open a fresh tab cleanly
+            NetKit.HttpRes created = NetKit.get("http://127.0.0.1:" + cdpPort + "/json/new?about:blank",
+                    Collections.emptyMap(), 900, 1200, false, false, null);
+            if (created.statusCode >= 200 && created.statusCode < 300 && created.body != null) {
+                Object obj = Brain.jparse(created.body);
+                if (obj instanceof Map) {
+                    String u = Brain.sv(((Map<?, ?>) obj).get("webSocketDebuggerUrl"));
+                    if (!u.isEmpty()) return u;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    static boolean ensureConnected(Brain brain) {
+        if (!enabled) return false;
+        synchronized (LOCK) {
+            if (ws != null && ws.isOpen()) {
+                try {
+                    String pong = evalJson("1+1", 1200);
+                    if (pong != null) return true;
+                } catch (Throwable ignored) {}
+                disconnect();
+            }
+            String wsUrl = discoverPageWsUrl();
+            if (wsUrl == null && Brain.isWin()) {
+                String exe = findBrowserExe();
+                if (exe != null) {
+                    try {
+                        File prof = profileDir();
+                        if (!prof.isDirectory()) prof.mkdirs();
+                        new ProcessBuilder(
+                                exe,
+                                "--remote-debugging-port=" + cdpPort,
+                                "--user-data-dir=" + prof.getAbsolutePath(),
+                                "--no-first-run",
+                                "--no-default-browser-check",
+                                "about:blank"
+                        ).start();
+                        long deadline = System.currentTimeMillis() + 8500L;
+                        while (System.currentTimeMillis() < deadline) {
+                            Thread.sleep(200);
+                            wsUrl = discoverPageWsUrl();
+                            if (wsUrl != null) break;
+                        }
+                    } catch (Throwable ex) {
+                        if (brain != null) brain.log("cdp browser launch failed: " + Brain.shortStr(String.valueOf(ex.getMessage())));
+                    }
+                }
+            }
+            if (wsUrl == null) return false;
+            try {
+                ws = new MiniWebSocket(wsUrl, 4000, null);
+                ws.sendCdp("Page.enable", "{}", 2500);
+                ws.sendCdp("Runtime.enable", "{}", 2500);
+                if (brain != null) brain.log("cdp connected (port " + cdpPort + ")");
+                else System.out.println("[proton] cdp connected (port " + cdpPort + ")");
+                return true;
+            } catch (Throwable ex) {
+                if (brain != null) brain.log("cdp connect failed: " + Brain.shortStr(String.valueOf(ex.getMessage())));
+                disconnect();
+                return false;
+            }
+        }
+    }
+
+    static Object evalValue(String jsExpr, long timeoutMs) throws Exception {
+        MiniWebSocket cur = ws;
+        if (cur == null || !cur.isOpen()) throw new IOException("CDP not connected");
+        String params = "{\"expression\":" + Brain.js(jsExpr) + ",\"returnByValue\":true,\"awaitPromise\":false}";
+        String resp = cur.sendCdp("Runtime.evaluate", params, timeoutMs);
+        Object root = Brain.jparse(resp);
+        if (Brain.dig(root, "error") != null) {
+            throw new IOException("CDP error: " + Brain.dig(root, "error", "message"));
+        }
+        return Brain.dig(root, "result", "result", "value");
+    }
+
+    static String evalJson(String jsExpr, long timeoutMs) throws Exception {
+        Object val = evalValue(jsExpr, timeoutMs);
+        return val == null ? null : val.toString();
+    }
+
+    static String navigate(String url) throws Exception {
+        MiniWebSocket cur = ws;
+        if (cur == null || !cur.isOpen()) throw new IOException("CDP not connected");
+        String target = url == null ? "" : url.trim();
+        if (!target.startsWith("http://") && !target.startsWith("https://")) {
+            target = "https://" + target;
+        }
+        cur.sendCdp("Page.navigate", "{\"url\":" + Brain.js(target) + "}", 8000);
+        long deadline = System.currentTimeMillis() + 12000L;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                String rs = evalJson("document.readyState", 1200);
+                if ("complete".equalsIgnoreCase(rs)) break;
+            } catch (Throwable ignored) {}
+            Thread.sleep(160);
+        }
+        Thread.sleep(320);
+        String title = "";
+        try { title = String.valueOf(evalValue("document.title", 1000)); } catch (Throwable ignored) {}
+        return title;
+    }
+
+    static DomSnapshot snapshot() throws Exception {
+        long t0 = System.nanoTime();
+        String js = "(() => {\n"
+                + "  const sel = 'a[href],button,input,textarea,select,[role=button],[role=link],[role=tab],[role=menuitem],[contenteditable=true]';\n"
+                + "  const nodes = Array.from(document.querySelectorAll(sel));\n"
+                + "  const lines = [];\n"
+                + "  const labels = {};\n"
+                + "  let id = 0;\n"
+                + "  for (const el of nodes) {\n"
+                + "    if (id >= 80) break;\n"
+                + "    const cs = getComputedStyle(el);\n"
+                + "    if (!cs || cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity || '1') === 0) continue;\n"
+                + "    const r = el.getBoundingClientRect();\n"
+                + "    if (r.width < 6 || r.height < 6 || r.bottom < -250 || r.top > window.innerHeight + 500) continue;\n"
+                + "    id++;\n"
+                + "    el.setAttribute('data-proton-id', String(id));\n"
+                + "    const tag = (el.tagName || '').toLowerCase();\n"
+                + "    const tp = (el.getAttribute('type') || '').toLowerCase();\n"
+                + "    let lbl = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('name') || '';\n"
+                + "    if (!lbl && tag === 'input' && tp !== 'password') lbl = el.value || tp || 'input';\n"
+                + "    lbl = String(lbl || '').replace(/\\s+/g, ' ').trim().slice(0, 64);\n"
+                + "    if (!lbl) lbl = tp ? (tag + ':' + tp) : tag;\n"
+                + "    labels[String(id)] = lbl;\n"
+                + "    lines.push('[' + id + '] ' + tag + (tp ? '(' + tp + ')' : '') + ' \"' + lbl.replace(/\"/g, \"'\") + '\"');\n"
+                + "  }\n"
+                + "  return JSON.stringify({url: location.href || '', title: document.title || '', map: lines.join(' | '), count: id, labels: labels});\n"
+                + "})()";
+        String raw = evalJson(js, 3500);
+        long ms = Math.max(1L, (System.nanoTime() - t0) / 1_000_000L);
+        Object parsed = Brain.jparse(raw);
+        if (!(parsed instanceof Map)) throw new IOException("Empty CDP DOM snapshot");
+        Map<?, ?> m = (Map<?, ?>) parsed;
+        Map<Integer, String> lblMap = new LinkedHashMap<>();
+        Object lo = m.get("labels");
+        if (lo instanceof Map) {
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) lo).entrySet()) {
+                try { lblMap.put(Integer.parseInt(String.valueOf(e.getKey())), String.valueOf(e.getValue())); }
+                catch (Throwable ignored) {}
+            }
+        }
+        int cnt = m.get("count") instanceof Number ? ((Number) m.get("count")).intValue() : lblMap.size();
+        return new DomSnapshot(Brain.sv(m.get("url")), Brain.sv(m.get("title")),
+                Brain.sv(m.get("map")), cnt, ms, lblMap);
+    }
+
+    static boolean click(int id) throws Exception {
+        MiniWebSocket cur = ws;
+        if (cur == null || !cur.isOpen()) throw new IOException("CDP not connected");
+        String js = "(() => {\n"
+                + "  const el = document.querySelector('[data-proton-id=\"' + " + id + " + '\"]');\n"
+                + "  if (!el) return JSON.stringify({ok:false});\n"
+                + "  el.scrollIntoView({block:'center', inline:'nearest'});\n"
+                + "  const r = el.getBoundingClientRect();\n"
+                + "  return JSON.stringify({ok:true, x: r.left + r.width/2, y: r.top + r.height/2, w: r.width, h: r.height});\n"
+                + "})()";
+        String infoRaw = evalJson(js, 2500);
+        Object info = Brain.jparse(infoRaw);
+        if (!(info instanceof Map) || !Boolean.TRUE.equals(((Map<?, ?>) info).get("ok"))) return false;
+        double x = ((Map<?, ?>) info).get("x") instanceof Number ? ((Number) ((Map<?, ?>) info).get("x")).doubleValue() : -1;
+        double y = ((Map<?, ?>) info).get("y") instanceof Number ? ((Number) ((Map<?, ?>) info).get("y")).doubleValue() : -1;
+        Thread.sleep(90);
+        if (x >= 0 && y >= 0) {
+            cur.sendCdp("Input.dispatchMouseEvent",
+                    "{\"type\":\"mouseMoved\",\"x\":" + Math.round(x) + ",\"y\":" + Math.round(y) + "}", 1500);
+            cur.sendCdp("Input.dispatchMouseEvent",
+                    "{\"type\":\"mousePressed\",\"x\":" + Math.round(x) + ",\"y\":" + Math.round(y) + ",\"button\":\"left\",\"clickCount\":1}", 1500);
+            cur.sendCdp("Input.dispatchMouseEvent",
+                    "{\"type\":\"mouseReleased\",\"x\":" + Math.round(x) + ",\"y\":" + Math.round(y) + ",\"button\":\"left\",\"clickCount\":1}", 1500);
+        } else {
+            evalJson("(() => { const el=document.querySelector('[data-proton-id=\"" + id + "\"]'); if(el){el.click();return '1';} return '0'; })()", 2000);
+        }
+        Thread.sleep(380);
+        long deadline = System.currentTimeMillis() + 5000L;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                if ("complete".equalsIgnoreCase(evalJson("document.readyState", 800))) break;
+            } catch (Throwable ignored) {}
+            Thread.sleep(150);
+        }
+        return true;
+    }
+
+    static boolean type(int id, String text, boolean pressEnter) throws Exception {
+        MiniWebSocket cur = ws;
+        if (cur == null || !cur.isOpen()) throw new IOException("CDP not connected");
+        String js = "((val) => {\n"
+                + "  const el = document.querySelector('[data-proton-id=\"' + " + id + " + '\"]');\n"
+                + "  if (!el) return 'MISSING';\n"
+                + "  el.scrollIntoView({block:'center', inline:'nearest'});\n"
+                + "  el.focus();\n"
+                + "  const tag = (el.tagName || '').toLowerCase();\n"
+                + "  if (tag === 'input' || tag === 'textarea') {\n"
+                + "    const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;\n"
+                + "    const desc = Object.getOwnPropertyDescriptor(proto, 'value');\n"
+                + "    if (desc && desc.set) desc.set.call(el, val); else el.value = val;\n"
+                + "    el.dispatchEvent(new Event('input', {bubbles:true}));\n"
+                + "    el.dispatchEvent(new Event('change', {bubbles:true}));\n"
+                + "  } else {\n"
+                + "    el.textContent = val;\n"
+                + "    el.dispatchEvent(new Event('input', {bubbles:true}));\n"
+                + "  }\n"
+                + "  return 'OK';\n"
+                + "})(" + Brain.js(text == null ? "" : text) + ")";
+        String res = evalJson(js, 2500);
+        if (!"OK".equals(res)) return false;
+        if (pressEnter) {
+            Thread.sleep(80);
+            cur.sendCdp("Input.dispatchKeyEvent",
+                    "{\"type\":\"rawKeyDown\",\"windowsVirtualKeyCode\":13,\"key\":\"Enter\",\"code\":\"Enter\"}", 1500);
+            cur.sendCdp("Input.dispatchKeyEvent",
+                    "{\"type\":\"keyUp\",\"windowsVirtualKeyCode\":13,\"key\":\"Enter\",\"code\":\"Enter\"}", 1500);
+            Thread.sleep(450);
+            long deadline = System.currentTimeMillis() + 6000L;
+            while (System.currentTimeMillis() < deadline) {
+                try {
+                    if ("complete".equalsIgnoreCase(evalJson("document.readyState", 800))) break;
+                } catch (Throwable ignored) {}
+                Thread.sleep(150);
+            }
+        } else {
+            Thread.sleep(150);
+        }
+        return true;
+    }
+
+    static void scroll(int deltaY) throws Exception {
+        evalJson("window.scrollBy({top:" + deltaY + ",behavior:'smooth'}); 'OK'", 1500);
+        Thread.sleep(320);
+    }
+
+    static String extractText(int maxChars) throws Exception {
+        int lim = Math.max(200, Math.min(8000, maxChars));
+        String js = "(() => (document.body ? (document.body.innerText || '') : '').replace(/\\n{3,}/g,'\\n\\n').trim().slice(0," + lim + "))()";
+        String out = evalJson(js, 2500);
+        return out == null ? "" : out;
+    }
+}
+
 final class MissionPlanner {
     static MissionState createPlan(Brain brain, String goal) {
         MissionState state = new MissionState(goal, MissionRunner.maxSteps);
@@ -27492,7 +31375,9 @@ final class MissionPlanner {
                 + "Also set \"needsWebLookup\" to a concise web search query or direct URL ONLY if pre-fetching external information (e.g., promo codes, official site URL, spec reference) avoids slow browser clicking; otherwise empty string.\n"
                 + "Reply ONLY with valid JSON:\n"
                 + "{\"needsWebLookup\":\"\",\"milestones\":[{\"id\":\"M1\",\"title\":\"<short 2-5 word milestone>\",\"doneCondition\":\"<clear verifiable completion state>\"}],\"scratchpad\":{}}";
-        String msgsJson = "{\"role\":\"system\",\"content\":" + Brain.js(sys) + "},{\"role\":\"user\",\"content\":" + Brain.js("Goal: " + goal) + "}";
+        String memCtx = MemoryVault.promptBlock(goal);
+        String msgsJson = "{\"role\":\"system\",\"content\":" + Brain.js(sys) + "},{\"role\":\"user\",\"content\":"
+                + Brain.js((memCtx.isEmpty() ? "" : (memCtx + "\n")) + "Goal: " + goal) + "}";
         String raw = "";
         try {
             if (brain != null && brain.hasAnyAi()) {
@@ -27583,7 +31468,9 @@ final class MissionPlanner {
                 + "Revise ONLY the remaining unfinished milestones to recover cleanly without losing scratchpad progress. "
                 + "Reply ONLY valid JSON: {\"milestones\":[{\"id\":\"M" + (keptDone.size() + 1)
                 + "\",\"title\":\"<2-5 words>\",\"doneCondition\":\"<check>\"}],\"scratchpad\":{}}";
+        String memCtx = MemoryVault.promptBlock(state.goal);
         String user = "Goal: " + state.goal + "\n"
+                + (memCtx.isEmpty() ? "" : (memCtx + "\n"))
                 + "Checklist so far:\n" + state.formatChecklistCompact() + "\n"
                 + "Scratchpad: " + state.formatScratchpadJson() + "\n"
                 + "Current Screen Summary: " + (screenSummary == null ? "unknown" : screenSummary);
@@ -27681,6 +31568,45 @@ final class MissionRunner {
         }
     }
 
+    static boolean isWebMission(String goal, UiaBridge.UiaSnapshot snap) {
+        if (CdpBrowserKit.hasAttachedSession() || CdpBrowserKit.isBrowserActive(snap)) return true;
+        if (goal == null) return false;
+        String lo = goal.toLowerCase(Locale.ROOT);
+        if (lo.matches(".*https?://.*")) return true;
+        return lo.matches(".*\\b(amazon|flipkart|ebay|wikipedia|google|github|youtube|reddit|website|webpage|web page|browser|chrome|brave|edge|promo code|coupon|shopping|cart|checkout|price of|compare prices)\\b.*");
+    }
+
+    static String buildCdpExecutorPrompt(MissionState state, CdpBrowserKit.DomSnapshot dom,
+                                         String lastExtracted, List<ScreenAgent.TurnSummary> recentHistory,
+                                         String recoveryNudge) {
+        StringBuilder p = new StringBuilder();
+        p.append("You are PROTON MissionRunner (CDP DOM Autopilot). Complete the ACTIVE milestone directly using DOM elements.\n");
+        p.append("GOAL: ").append(state.goal).append('\n');
+        p.append("MISSION CHECKLIST:\n").append(state.formatChecklistCompact()).append('\n');
+        p.append("SCRATCHPAD: ").append(state.formatScratchpadJson()).append('\n');
+        p.append("PAGE URL: ").append(dom.url).append(" | TITLE: ").append(dom.title).append('\n');
+        p.append("DOM ELEMENTS ([id] tag \"label\"):\n").append(dom.compactMap).append('\n');
+        if (lastExtracted != null && !lastExtracted.isEmpty()) {
+            String clip = lastExtracted.length() > 1400 ? lastExtracted.substring(0, 1400) + "..." : lastExtracted;
+            p.append("EXTRACTED PAGE TEXT:\n").append(clip).append('\n');
+        }
+        if (recentHistory != null && !recentHistory.isEmpty()) {
+            p.append("RECENT TURNS:\n");
+            int start = Math.max(0, recentHistory.size() - 3);
+            p.append(ScreenAgent.buildHistoryBlock(state.goal, recentHistory.subList(start, recentHistory.size())));
+        }
+        if (recoveryNudge != null && !recoveryNudge.isEmpty()) {
+            p.append("RECOVERY NOTICE: ").append(recoveryNudge).append('\n');
+        }
+        p.append("SAFETY CHECKPOINTS: If you encounter Login/Sign-in/Password/2FA/OTP, CAPTCHA/'Verify you are human', Payment/Card/UPI/Netbanking, or Checkout/Place Order/Pay Now/Buy Now buttons, IMMEDIATELY emit status=\"PAUSE_FOR_USER\" with pause_reason and actions:[].\n");
+        p.append("RULES:\n");
+        p.append("1. Output ONLY valid JSON:\n");
+        p.append("{\"status\":\"CONTINUE|MILESTONE_DONE|REPLAN|PAUSE_FOR_USER|MISSION_COMPLETE\",\"thought\":\"<1 short sentence>\",\"scratchpad_updates\":{},\"pause_reason\":\"\",\"summary\":\"\",\"fallback_vision\":false,\"actions\":[{\"action\":\"cdp_navigate|cdp_click|cdp_type|cdp_extract|cdp_scroll|wait\",\"id\":0,\"url\":\"\",\"text\":\"\",\"press_enter\":true,\"amount\":500,\"ms\":0,\"key\":\"page_text\"}]}\n");
+        p.append("2. Use cdp_extract to read headings/prices/totals into scratchpad before completing research/comparison milestones.\n");
+        p.append("3. Set fallback_vision:true ONLY if the target is inside a canvas/cross-origin iframe or outside the browser.\n");
+        return p.toString();
+    }
+
     static String buildExecutorPrompt(MissionState state, UiaBridge.UiaSnapshot snap,
                                       List<ScreenAgent.TurnSummary> recentHistory,
                                       String somLegend, boolean useVision, String recoveryNudge) {
@@ -27764,6 +31690,8 @@ final class MissionRunner {
         cuaSession.forceFullScreen = GeminiComputerUseEngine.needsDesktopFullScreen(goal);
         int stuckTurns = 0;
         boolean forceVisionNextTurn = ScreenAgent.isExplicitVisualIntent(goal);
+        boolean cdpPreference = CdpBrowserKit.enabled && isWebMission(goal, null);
+        String lastCdpExtracted = "";
         String lastScreenPauseSig = "";
         String finalSummary = "";
 
@@ -27833,6 +31761,153 @@ final class MissionRunner {
                 }
 
                 int uiaCount = snap == null ? 0 : snap.elements.size();
+                boolean tryCdpThisTurn = CdpBrowserKit.enabled && !forceVisionNextTurn
+                        && (cdpPreference || isWebMission(goal, snap) || CdpBrowserKit.isBrowserActive(snap));
+                boolean handledByCdp = false;
+                if (tryCdpThisTurn && CdpBrowserKit.ensureConnected(brain)) {
+                    try {
+                        CdpBrowserKit.DomSnapshot dom = CdpBrowserKit.snapshot();
+                        String cdpSens = SensitiveGuard.detectSensitiveScreen(dom.title, null);
+                        if (cdpSens == null) cdpSens = SensitiveGuard.detectSensitiveScreen(dom.url, null);
+                        String cdpSig = dom.url + "|" + (cdpSens == null ? "" : cdpSens);
+                        if (cdpSens != null && !cdpSig.equals(lastScreenPauseSig)) {
+                            lastScreenPauseSig = cdpSig;
+                            pauseWithPrompt(brain, hooks, cdpSens);
+                            dom = CdpBrowserKit.snapshot();
+                        }
+                        String cdpPrompt = buildCdpExecutorPrompt(state, dom, lastCdpExtracted, history,
+                                stuckTurns >= 2 ? "No page change after last action. Try cdp_scroll, cdp_extract, or fallback_vision:true." : "");
+                        String msgsJson = "{\"role\":\"user\",\"content\":" + Brain.js(cdpPrompt) + "}";
+                        long tLlm0 = System.nanoTime();
+                        String cdpRaw = brain.completeTargets(brain.fastTargets(), "mission-exec-cdp", msgsJson, 550, 0.12, true);
+                        long cdpLlmMs = Math.max(1L, (System.nanoTime() - tLlm0) / 1_000_000L);
+                        String cdpJson = Brain.extractJson(cdpRaw);
+                        if (cdpJson != null) {
+                            Object parsedCdp = Brain.jparse(cdpJson);
+                            if (parsedCdp instanceof Map) {
+                                Map<?, ?> cr = (Map<?, ?>) parsedCdp;
+                                if (Boolean.TRUE.equals(cr.get("fallback_vision"))) {
+                                    forceVisionNextTurn = true;
+                                    brain.log("mission CDP requested vision fallback");
+                                } else {
+                                    handledByCdp = true;
+                                    String st = Brain.sv(cr.get("status")).toUpperCase(Locale.ROOT);
+                                    if (st.isEmpty()) st = "CONTINUE";
+                                    String cThought = Brain.sv(cr.get("thought"));
+                                    String cPause = Brain.sv(cr.get("pause_reason"));
+                                    String cSum = Brain.sv(cr.get("summary"));
+                                    state.mergeScratchpad(cr.get("scratchpad_updates"));
+                                    if (hooks != null && !cThought.isEmpty()) hooks.onMissionHud(hudHead, cThought);
+
+                                    List<Map<String, Object>> cActs = new ArrayList<>();
+                                    Object ao = cr.get("actions");
+                                    if (ao instanceof List) {
+                                        for (Object it : (List<?>) ao) if (it instanceof Map) cActs.add((Map<String, Object>) it);
+                                    }
+                                    int cExec = 0;
+                                    boolean cNav = false;
+                                    boolean cFailFallback = false;
+                                    String beforeCdpUrl = dom.url;
+                                    for (Map<String, Object> am : cActs) {
+                                        HumanCursor.checkUserYield(brain);
+                                        String ca = Brain.sv(am.get("action")).toLowerCase(Locale.ROOT);
+                                        int eid = am.get("id") instanceof Number ? ((Number) am.get("id")).intValue() : 0;
+                                        String lbl = eid > 0 ? dom.labelsById.getOrDefault(eid, "") : "";
+                                        String sensR = SensitiveGuard.detectSensitiveReason(lbl + " " + Brain.sv(am.get("text")) + " " + Brain.sv(am.get("url")));
+                                        if (sensR != null) {
+                                            st = "PAUSE_FOR_USER";
+                                            cPause = sensR;
+                                            break;
+                                        }
+                                        if ("cdp_navigate".equals(ca) || "navigate".equals(ca)) {
+                                            String u = Brain.sv(am.get("url"));
+                                            if (u.isEmpty()) u = Brain.sv(am.get("target"));
+                                            CdpBrowserKit.navigate(u);
+                                            cExec++; cNav = true;
+                                            break;
+                                        } else if ("cdp_click".equals(ca) || "click".equals(ca) || "click_id".equals(ca)) {
+                                            if (eid <= 0 || !CdpBrowserKit.click(eid)) {
+                                                cFailFallback = true;
+                                                break;
+                                            }
+                                            cExec++; cNav = true;
+                                        } else if ("cdp_type".equals(ca) || "type".equals(ca)) {
+                                            String tx = am.get("text") == null ? Brain.sv(am.get("target")) : am.get("text").toString();
+                                            boolean ent = !Boolean.FALSE.equals(am.get("press_enter"));
+                                            if (eid <= 0 || !CdpBrowserKit.type(eid, tx, ent)) {
+                                                cFailFallback = true;
+                                                break;
+                                            }
+                                            cExec++;
+                                        } else if ("cdp_extract".equals(ca) || "extract".equals(ca)) {
+                                            lastCdpExtracted = CdpBrowserKit.extractText(2200);
+                                            String k = Brain.sv(am.get("key"));
+                                            if (k.isEmpty()) k = "extracted_text";
+                                            if (!lastCdpExtracted.isEmpty()) {
+                                                String shortEx = lastCdpExtracted.length() > 800 ? lastCdpExtracted.substring(0, 800) + "..." : lastCdpExtracted;
+                                                state.scratchpad.put(k, shortEx);
+                                            }
+                                            cExec++;
+                                        } else if ("cdp_scroll".equals(ca) || "scroll".equals(ca)) {
+                                            int amt = am.get("amount") instanceof Number ? ((Number) am.get("amount")).intValue() : 500;
+                                            CdpBrowserKit.scroll(amt);
+                                            cExec++;
+                                        } else if ("wait".equals(ca)) {
+                                            long msW = am.get("ms") instanceof Number ? ((Number) am.get("ms")).longValue() : 600L;
+                                            brain.sleepAbortable(Math.min(4000L, Math.max(150L, msW)));
+                                            cExec++;
+                                        } else if ("done".equals(ca)) {
+                                            st = "MISSION_COMPLETE";
+                                            break;
+                                        }
+                                    }
+                                    brain.log("mission step " + step + "/" + state.maxSteps + " [" + activeM.id + ": " + activeM.title + "] (CDP): dom=" + dom.elapsedMs + "ms | els=" + dom.count + " | llm=" + cdpLlmMs + "ms | exec=" + cExec + " | status=" + st);
+                                    if (cFailFallback) {
+                                        forceVisionNextTurn = true;
+                                        brain.log("mission CDP element miss -> falling back to Gemini CUA / UIA vision next turn");
+                                        continue;
+                                    }
+                                    if ("PAUSE_FOR_USER".equals(st)) {
+                                        pauseWithPrompt(brain, hooks, cPause.isEmpty() ? "Paused \u2014 confirm sensitive browser step." : cPause);
+                                        continue;
+                                    }
+                                    if ("MISSION_COMPLETE".equals(st)) {
+                                        completed = true;
+                                        finalSummary = cSum;
+                                        break;
+                                    }
+                                    if ("MILESTONE_DONE".equals(st)) {
+                                        state.advanceMilestone();
+                                        stuckTurns = 0;
+                                        if (state.activeMilestone() == null) {
+                                            completed = true;
+                                            finalSummary = cSum;
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    if ("REPLAN".equals(st)) {
+                                        MissionPlanner.replan(brain, state, "CDP page: " + dom.title + " (" + dom.url + ")");
+                                        continue;
+                                    }
+                                    String afterUrl = "";
+                                    try { afterUrl = String.valueOf(CdpBrowserKit.evalValue("location.href", 900)); } catch (Throwable ignored) {}
+                                    if (cNav || !afterUrl.equals(beforeCdpUrl) || cExec > 0) stuckTurns = 0;
+                                    else stuckTurns++;
+                                    history.add(new ScreenAgent.TurnSummary(step, "cdp (" + cExec + " actions)", "", dom.title, afterUrl, cNav));
+                                }
+                            }
+                        }
+                    } catch (Brain.CompanionAbort ca) {
+                        throw ca;
+                    } catch (Throwable cdpEx) {
+                        brain.log("mission CDP turn fallback -> vision/UIA: " + Brain.shortStr(String.valueOf(cdpEx.getMessage())));
+                        handledByCdp = false;
+                        forceVisionNextTurn = true;
+                    }
+                }
+                if (handledByCdp) continue;
+
                 boolean useVision = forceVisionNextTurn || uiaCount < 5 || stuckTurns >= 1;
                 String recoveryNudge = stuckTurns >= 2
                         ? "Previous action produced no visible change. Dismiss any popup/banner, scroll, or emit REPLAN if this milestone needs a different approach."
@@ -29144,6 +33219,9 @@ class Brain {
         if (n.matches(".*\\b(?:compare|research)\\b.+\\b(?:and|then)\\b.+\\b(?:summarize|pick|choose|recommend|report)\\b.*")) {
             return true;
         }
+        if (CdpBrowserKit.enabled && n.matches(".*\\b(?:search|browse|open|visit|go to)\\b.+\\b(?:wikipedia|amazon|flipkart|ebay|github|site|website|webpage)\\b.*\\b(?:and|then)\\b.*\\b(?:summarize|extract|headings|prices?|compare|read|list)\\b.*")) {
+            return true;
+        }
         String[] parts = n.split("(?:,\\s*(?:and\\s+|then\\s+)?|\\s+and\\s+then\\s+|\\s+then\\s+|\\s+and\\s+)");
         if (parts.length >= 3 && n.matches(".*\\b(open|launch|go to|visit|navigate|search|find|click|select|sort|filter|compare|summarize|extract|fill|add)\\b.*")) {
             return true;
@@ -30179,11 +34257,15 @@ class Brain {
         return process(userText, attachments, null);
     }
 
+    volatile String lastUserQueryForMemory = "";
+
     String process(String userText, List<Attachment> attachments, GlobalHotkeyHook.WindowContext windowCtx) throws Exception {
+        SnapTriggerKit.activeBrain = this;
         synchronized (planLock) {
             final GlobalHotkeyHook.WindowContext prevWin = activeWindowCtx;
             activeWindowCtx = windowCtx;
             lastGeneratedFile = null;
+            lastUserQueryForMemory = userText == null ? "" : userText;
             try {
             log("user: " + userText
                     + (attachments != null && !attachments.isEmpty() ? " [attachments=" + attachments.size() + "]" : "")
@@ -31453,6 +35535,7 @@ class Brain {
         b.append("- NOW: ").append(java.time.LocalDateTime.now().format(
                 java.time.format.DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy, h:mm a", Locale.ENGLISH))).append('\n');
         b.append(UserFacts.promptBlock());
+        b.append(MemoryVault.promptBlock(lastUserQueryForMemory));
         b.append(SkillStore.promptLine());
         if (!sLastApp.isEmpty())    b.append("- last app opened: ").append(sLastApp).append('\n');
         if (!sLastWindow.isEmpty()) b.append("- last window focused: ").append(sLastWindow).append('\n');
@@ -32186,7 +36269,7 @@ class Brain {
     static final java.util.regex.Pattern NAME_RX = java.util.regex.Pattern.compile(
         "(?i)^(?:please |ok |okay )?(?:proton[, ]+)?(?:my name is|my name's|call me|you can call me|i am called|i'm called)\\s+([\\p{L}][\\p{L}'\\- ]{0,24}?)\\s*[.!]?$");
     static final java.util.regex.Pattern REMEMBER_RX = java.util.regex.Pattern.compile(
-        "(?i)^(?:please |ok |okay )?(?:proton[, ]+)?remember (?:that )?(.{3,200}?)\\s*[.!]?$");
+        "(?i)^(?:please |ok |okay )?(?:proton[, ]+)?(?:remember (?:that )?|save to memory[: ]+|add to memory[: ]+)(.{3,240}?)\\s*[.!]?$");
     static final java.util.regex.Pattern FORGET_RX = java.util.regex.Pattern.compile(
         "(?i)^(?:please |ok |okay )?(?:proton[, ]+)?forget (?:that |about |what i said about )?(.{2,100}?)\\s*[.!]?$");
     static final Set<String> NOT_NAMES = new HashSet<>(Arrays.asList(
@@ -32204,6 +36287,26 @@ class Brain {
         String call = who.isEmpty() ? "" : ", " + who;
         java.time.LocalDateTime now = java.time.LocalDateTime.now();
         java.util.regex.Matcher m;
+
+        // ---- snap trigger & screen clip instant rules ----
+        SnapTriggerKit.activeBrain = this;
+        String snapRes = SnapTriggerKit.tryBindFromCommand(raw);
+        if (snapRes != null) return snapRes;
+
+        java.util.regex.Matcher clipM = java.util.regex.Pattern
+                .compile("(?i)^(?:please\\s+)?(?:record|capture)\\s+(?:a\\s+)?(\\d{1,2})[-\\s]*(?:second|sec|s)\\s+(?:screen\\s+)?clip(?:\\s+of\\s+(?:this\\s+window|my\\s+screen|the\\s+screen))?.*$")
+                .matcher(raw);
+        if (clipM.matches()) {
+            int sec = 3;
+            try { sec = Integer.parseInt(clipM.group(1)); } catch (Throwable ignored) {}
+            boolean winOnly = n.contains("this window") || n.contains("active window");
+            try {
+                Path p = ClipRecorderKit.recordClip(sec, winOnly);
+                return "Recorded " + Math.max(1, Math.min(8, sec)) + "s clip (" + p.getFileName() + ") and copied to clipboard (ready for Ctrl+V).";
+            } catch (Throwable t) {
+                return "Couldn't record screen clip: " + shortStr(String.valueOf(t.getMessage()));
+            }
+        }
 
         // ---- things about the user ----
         m = NAME_RX.matcher(raw);
@@ -32224,20 +36327,38 @@ class Brain {
         }
         m = REMEMBER_RX.matcher(raw);
         if (m.find()) {
-            UserFacts.addFact(m.group(1).trim());
-            return pick("Noted. I'll remember that" + call + ".", "Got it. That's stored.", "Understood. I won't forget.");
+            String memTxt = m.group(1).trim();
+            if (MemoryVault.containsSecret(memTxt)) {
+                return "I won't save passwords, API keys, OTPs, or sensitive credentials to memory.";
+            }
+            MemoryVault.add(MemoryVault.inferCategory(memTxt), memTxt, false);
+            UserFacts.addFact(memTxt);
+            return pick("Noted. I'll remember that" + call + ".", "Got it. Saved to memory.", "Understood. I won't forget.");
         }
         m = FORGET_RX.matcher(raw);
         if (m.find() && !m.group(1).trim().toLowerCase(Locale.ROOT).matches("it|that|this|about it|about that|everything i said|the last thing")) {
-            int gone = UserFacts.forget(m.group(1));
-            return gone > 0 ? "Done. It's forgotten." : "I don't have anything stored like that.";
+            int g1 = MemoryVault.forget(m.group(1));
+            int g2 = UserFacts.forget(m.group(1));
+            return (g1 + g2) > 0 ? "Done. It's forgotten." : "I don't have anything stored like that.";
         }
-        if (n.matches("what do you (know|remember) about me|what have i told you|what do you remember( about me)?")) {
+        if (n.matches("what do you (know|remember) about me|what have i told you|what do you remember( about me)?|what('s| is) in my memory|show my memory")) {
+            List<MemoryVault.MemoryEntry> mems = MemoryVault.listAll();
             List<String> f = UserFacts.facts();
-            if (who.isEmpty() && f.isEmpty()) return "Nothing yet. Tell me about yourself and say remember that, and I'll keep it.";
+            if (who.isEmpty() && mems.isEmpty() && f.isEmpty()) {
+                return "Nothing yet. Tell me about yourself or say remember that, and I'll keep it.";
+            }
             StringBuilder b = new StringBuilder();
             if (!who.isEmpty()) b.append("Your name is ").append(who).append(". ");
-            for (int i = 0; i < Math.min(5, f.size()); i++) b.append(secondPerson(f.get(i).replaceAll("[.!]+$", ""))).append(". ");
+            if (!mems.isEmpty()) {
+                int lim = Math.min(8, mems.size());
+                for (int i = 0; i < lim; i++) {
+                    b.append(secondPerson(mems.get(i).content.replaceAll("[.!]+$", ""))).append(". ");
+                }
+            } else {
+                for (int i = 0; i < Math.min(5, f.size()); i++) {
+                    b.append(secondPerson(f.get(i).replaceAll("[.!]+$", ""))).append(". ");
+                }
+            }
             return b.toString().trim();
         }
 
@@ -32448,7 +36569,8 @@ class Brain {
                 java.time.format.DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy, h:mm a", Locale.ENGLISH)) + "\n"
                 + "- " + runtimeLine + "\n"
                 + activeWindowLine()
-                + UserFacts.promptBlock();
+                + UserFacts.promptBlock()
+                + MemoryVault.promptBlock(userText);
         StringBuilder msgs = new StringBuilder();
         msgs.append("{\"role\":\"system\",\"content\":").append(js(sys)).append("}");
         synchronized (history) {
@@ -32596,6 +36718,7 @@ class Brain {
         "</coding_standards>\n\n" +
         "<desktop_automation_rules>\n" +
         "- SESSION MEMORY:\n" +
+        "  - Optionally include \"memory_add\":\"<concise fact/preference/workflow>\" in your JSON ONLY when the user states a durable preference, project workspace, or recurring workflow (NEVER passwords, API keys, OTPs, or secrets).\n" +
         "  - Check `<current_session>` for the last opened app, focused window, and last written content.\n" +
         "  - For 'add more lines', 'continue', 'expand', 'append', 'now write about X': do NOT reopen apps, do NOT press ctrl+n, do NOT reset the document; emit `focus` on the last window then `writetext`.\n" +
         "  - Only open a new app if the user explicitly names one.\n" +
@@ -33372,7 +37495,7 @@ class Brain {
     private String extractDocTopic(String prompt) {
         String s = prompt == null ? "Report" : prompt.trim();
         s = s.replaceFirst("(?i)^(?:please\\s+|can you\\s+|could you\\s+)?(?:create|make|generate|build|write|draft|prepare)\\s+(?:a|an|me\\s+a|me\\s+an)?\\s*", "");
-        s = s.replaceFirst("(?i)^(?:\\d{1,2}[-\\s]*slides?\\s+)?(?:word|docx|excel|xlsx|powerpoint|pptx|pdf)\\s+(?:report|document|doc|file|spreadsheet|workbook|presentation|deck|study\\s*sheet|guide|notes|summary)?\\s*(?:about|on|for|of)?\\s*", "");
+        s = s.replaceFirst("(?i)^(?:\\d{1,2}[-\\s]*slides?\\s+)?(?:word|docx?|excel|xlsx?|powerpoint|pptx?|pdf)\\s+(?:report|document|doc|file|spreadsheet|workbook|presentation|deck|slides?|study\\s*sheet|guide|notes|summary)?\\s*(?:about|on|for|of)?\\s*", "");
         s = s.replaceAll("[\"'`]+", "").trim();
         if (s.isEmpty()) s = "PROTON Report";
         return Character.toUpperCase(s.charAt(0)) + s.substring(1);
@@ -36681,6 +40804,15 @@ class Brain {
             Map<?, ?> m = (Map<?, ?>) o;
             Plan p = new Plan();
             if (m.get("speech") != null) p.speech = m.get("speech").toString();
+            Object memAdd = m.get("memory_add");
+            if (memAdd instanceof String) {
+                MemoryVault.addQuiet(null, ((String) memAdd).trim());
+            } else if (memAdd instanceof Map) {
+                Map<?, ?> mm = (Map<?, ?>) memAdd;
+                String cat = mm.get("category") == null ? null : mm.get("category").toString();
+                String cnt = mm.get("content") == null ? "" : mm.get("content").toString().trim();
+                MemoryVault.addQuiet(cat, cnt);
+            }
             Object st = m.get("steps");
             if (st instanceof List) {
                 for (Object so : (List<?>) st) {

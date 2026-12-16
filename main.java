@@ -78,7 +78,7 @@ public class main {
      *  VERSIONING & BRAND IDENTITY (Single Source of Truth)
      * ============================================================ */
     static final String APP_NAME            = "PROTON AI";
-    static final String APP_VERSION         = "v1.52.0"; // <-- Change version here
+    static final String APP_VERSION         = "v1.52.1"; // <-- Change version here
     static final String APP_COMPANY         = "Dev365";
     static final String APP_COPYRIGHT_SHORT = "\u00A9 2026 " + APP_COMPANY;
     static final String APP_COPYRIGHT       = APP_COPYRIGHT_SHORT + ". All rights reserved.";
@@ -19525,17 +19525,21 @@ final class SnapTriggerKit {
 
 final class ProtonLiveEngine {
     static final String[] LIVE_MODELS = {
-        "models/gemini-2.5-flash-native-audio-preview-12-2025",
-        "models/gemini-2.0-flash-live-001"
+        "models/gemini-4-live",
+        "models/gemini-3.8-live",
+        "models/gemini-2.5-flash-native-audio-preview-12-2025"
     };
     static final String[] LIVE_MODEL_LABELS = {
-        "Gemini 2.5 Flash Native Audio (Live)",
-        "Gemini 2.0 Flash Live (Fallback)"
+        "models/gemini-4-live",
+        "models/gemini-3.8-live",
+        "models/gemini-2.5-flash-native-audio"
     };
     static final int SCREEN_MAX_W = 768;
     static final float SCREEN_JPEG_Q = 0.65f;
     static final long SCREEN_INTERVAL_MS = 1200L;
     static final double SCREEN_DIFF_THRESHOLD = 2.2;
+    private static final long HEARTBEAT_INTERVAL_MS = 25_000L;
+    private static final String SILENT_HEARTBEAT_B64 = Base64.getEncoder().encodeToString(new byte[640]); // 20ms silence @ 16kHz 16-bit mono
 
     static volatile String liveModel = loadLiveModel();
     static volatile boolean screenShareDefault = Prefs.getBool("live.screenDefault", false);
@@ -19549,6 +19553,7 @@ final class ProtonLiveEngine {
 
     private static volatile float micLevel = 0f;
     private static volatile long speakingUntilMs = 0L;
+    private static volatile long lastOutboundMs = 0L;
     private static volatile String statusText = "Standby";
     private static volatile String clipBadge = "";
     private static volatile long lastWsCloseCode = 0L;
@@ -19557,6 +19562,12 @@ final class ProtonLiveEngine {
     private static volatile MiniWebSocket ws = null;
     private static volatile TargetDataLine micLine = null;
     private static volatile SourceDataLine speakerLine = null;
+    private static volatile Thread speakerThread = null;
+    private static final java.util.concurrent.LinkedBlockingQueue<byte[]> audioOutQueue =
+            new java.util.concurrent.LinkedBlockingQueue<>(256);
+    private static final StringBuilder liveInTranscript = new StringBuilder();
+    private static final StringBuilder liveOutTranscript = new StringBuilder();
+    private static final Object TRANSCRIPT_LOCK = new Object();
     private static volatile Brain activeBrain = null;
     private static volatile Thread activeMissionThread = null;
     private static volatile LiveModePill hudPill = null;
@@ -19569,6 +19580,19 @@ final class ProtonLiveEngine {
 
     private static String loadLiveModel() {
         String m = Prefs.getString("live.model", LIVE_MODELS[0]);
+        if (!Prefs.getBool("live.model.v1521Migrated", false)) {
+            Prefs.setBool("live.model.v1521Migrated", true);
+            if (m == null || m.isEmpty()
+                    || m.contains("gemini-2.5-flash-native-audio-preview-12-2025")
+                    || m.contains("gemini-2.0-flash-live-001")) {
+                Prefs.setString("live.model", LIVE_MODELS[0]);
+                return LIVE_MODELS[0];
+            }
+        }
+        if (m != null && m.contains("gemini-2.0-flash-live-001")) {
+            Prefs.setString("live.model", LIVE_MODELS[0]);
+            return LIVE_MODELS[0];
+        }
         for (String k : LIVE_MODELS) if (k.equals(m)) return k;
         return LIVE_MODELS[0];
     }
@@ -19580,9 +19604,22 @@ final class ProtonLiveEngine {
 
     static void setLiveModel(String m) {
         String chosen = LIVE_MODELS[0];
-        for (String k : LIVE_MODELS) if (k.equals(m)) chosen = k;
+        if (m != null) {
+            String norm = m.startsWith("models/") ? m : ("models/" + m);
+            for (String k : LIVE_MODELS) {
+                if (k.equals(m) || k.equals(norm)) { chosen = k; break; }
+            }
+        }
         liveModel = chosen;
         Prefs.setString("live.model", chosen);
+    }
+
+    private static String shortModelLabel(String model) {
+        if (model == null || model.isEmpty()) return "Gemini 4 Live";
+        if (model.contains("gemini-4-live")) return "Gemini 4 Live";
+        if (model.contains("gemini-3.8-live")) return "Gemini 3.8 Live";
+        if (model.contains("2.5")) return "Gemini 2.5 Live";
+        return model.replace("models/", "");
     }
 
     static void setScreenShareDefault(boolean on) {
@@ -19601,7 +19638,7 @@ final class ProtonLiveEngine {
     static String currentClipBadge() { return clipBadge; }
 
     static String buildLiveWsUrl(String apiKey) {
-        return "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.BidiGenerateContentService/BidiGenerateContent?key="
+        return "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key="
                 + Brain.enc(apiKey == null ? "" : apiKey.trim());
     }
 
@@ -19611,6 +19648,9 @@ final class ProtonLiveEngine {
     }
 
     static String buildSetupJson(String model) {
+        String resolvedModel = (model == null || model.trim().isEmpty())
+                ? LIVE_MODELS[0]
+                : (model.trim().startsWith("models/") ? model.trim() : ("models/" + model.trim()));
         String sys = "You are PROTON Live (Skydive Mode), a razor-sharp Jarvis-like desktop AI teammate on Windows. "
                 + "Keep spoken responses concise (1 natural sentence), execute tools immediately while narrating crisply, "
                 + "never fabricate results, and pause for confirmation before Login, OTP, CAPTCHA, Payment, or Checkout clicks.";
@@ -19632,13 +19672,46 @@ final class ProtonLiveEngine {
                 + "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"action\":{\"type\":\"STRING\"},\"custom_command\":{\"type\":\"STRING\"}},\"required\":[\"action\"]}}"
                 + "]";
         return "{\"setup\":{"
-                + "\"model\":" + Brain.js(model == null || model.isEmpty() ? LIVE_MODELS[0] : model) + ","
+                + "\"model\":" + Brain.js(resolvedModel) + ","
                 + "\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]},"
-                + "\"systemInstruction\":{\"parts\":[{\"text\":" + Brain.js(sys) + "}]},"
                 + "\"inputAudioTranscription\":{},"
                 + "\"outputAudioTranscription\":{},"
+                + "\"systemInstruction\":{\"parts\":[{\"text\":" + Brain.js(sys) + "}]},"
                 + "\"tools\":[{\"functionDeclarations\":" + decls + "}]"
                 + "}}";
+    }
+
+    static String buildRealtimeAudioJson(String b64Pcm) {
+        return "{\"realtimeInput\":{\"audio\":{\"data\":\"" + (b64Pcm == null ? "" : b64Pcm)
+                + "\",\"mimeType\":\"audio/pcm;rate=16000\"}}}";
+    }
+
+    static String buildRealtimeVideoJson(String b64Jpeg) {
+        return "{\"realtimeInput\":{\"video\":{\"data\":\"" + (b64Jpeg == null ? "" : b64Jpeg)
+                + "\",\"mimeType\":\"image/jpeg\"}}}";
+    }
+
+    static String buildRealtimeTextJson(String text) {
+        return "{\"realtimeInput\":{\"text\":" + Brain.js(text == null ? "" : text) + "}}";
+    }
+
+    static void sendText(String text) {
+        if (text == null || text.trim().isEmpty() || !active || !setupComplete) return;
+        MiniWebSocket curWs = ws;
+        if (curWs != null && curWs.isOpen()) {
+            sendLiveText(curWs, buildRealtimeTextJson(text.trim()));
+        }
+    }
+
+    private static boolean sendLiveText(MiniWebSocket sock, String payload) {
+        if (sock == null || !sock.isOpen() || payload == null) return false;
+        try {
+            sock.sendText(payload);
+            lastOutboundMs = System.currentTimeMillis();
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     static void toggle(Brain brain, Window owner) {
@@ -19661,6 +19734,9 @@ final class ProtonLiveEngine {
             localRestMode = false;
             forceNextFrame = false;
             speakingUntilMs = 0L;
+            lastOutboundMs = 0L;
+            clearTranscriptBuffers();
+            audioOutQueue.clear();
             statusText = "Connecting PROTON Live\u2026";
             clipBadge = "";
         }
@@ -19706,6 +19782,12 @@ final class ProtonLiveEngine {
             try { sl.stop(); } catch (Throwable ignored) {}
             try { sl.close(); } catch (Throwable ignored) {}
         }
+        Thread st = speakerThread;
+        speakerThread = null;
+        if (st != null) {
+            try { st.interrupt(); } catch (Throwable ignored) {}
+        }
+        clearTranscriptBuffers();
         SnapTriggerKit.liveStreamOwnsMic = false;
         SnapTriggerKit.resumeStandaloneIfArmed();
         ClipRecorderKit.statusListener = null;
@@ -19731,12 +19813,31 @@ final class ProtonLiveEngine {
 
     /** Immediately clears pending speaker PCM buffer (<50ms barge-in). */
     static void bargeInFlush() {
+        audioOutQueue.clear();
         speakingUntilMs = 0L;
         SourceDataLine sl = speakerLine;
         if (sl != null) {
             try { sl.flush(); } catch (Throwable ignored) {}
         }
         repaintHud();
+    }
+
+    private static void clearTranscriptBuffers() {
+        synchronized (TRANSCRIPT_LOCK) {
+            liveInTranscript.setLength(0);
+            liveOutTranscript.setLength(0);
+        }
+    }
+
+    private static String appendTranscriptChunk(StringBuilder buf, Object rawObj, int maxLen, int keepLen) {
+        if (rawObj == null) return "";
+        String chunk = rawObj.toString();
+        if (chunk.isEmpty()) return "";
+        buf.append(chunk);
+        if (buf.length() > maxLen) {
+            buf.delete(0, buf.length() - keepLen);
+        }
+        return buf.toString().trim();
     }
 
     private static void setStatus(String s) {
@@ -19792,6 +19893,9 @@ final class ProtonLiveEngine {
         screenThread.start();
 
         runMicStreamLoop();
+        if (active && localRestMode) {
+            runLocalRestLoop(brain);
+        }
     }
 
     private static boolean connectWithModelFallback(Brain brain) {
@@ -19807,34 +19911,38 @@ final class ProtonLiveEngine {
             lastWsCloseCode = 0L;
             lastWsCloseReason = "";
             try {
-                setStatus("Connecting " + (model.contains("2.5") ? "Gemini 2.5 Live" : "Gemini 2.0 Live") + "\u2026");
+                setStatus("Connecting " + shortModelLabel(model) + "\u2026");
                 MiniWebSocket sock = new MiniWebSocket(
                         url,
                         7000,
                         msg -> handleServerJson(brain, msg),
                         (code, reason) -> {
                             lastWsCloseCode = code;
-                            lastWsCloseReason = reason;
+                            lastWsCloseReason = reason == null ? "" : reason;
                             if (!setupComplete) {
-                                System.out.println("[proton] live setup closed (" + code + "): " + reason);
+                                System.out.println("[proton] live setup closed (" + code + "): " + lastWsCloseReason);
                             } else if (active && !localRestMode) {
+                                System.out.println("[proton] live ws closed (" + code + "): " + lastWsCloseReason);
                                 setStatus("Reconnecting\u2026");
                             }
                         });
                 ws = sock;
-                sock.sendText(buildSetupJson(model));
+                System.out.println("[proton] live ws connected -> " + model);
+                sendLiveText(sock, buildSetupJson(model));
                 long waitEnd = System.currentTimeMillis() + 6000L;
                 while (active && !setupComplete && sock.isOpen() && System.currentTimeMillis() < waitEnd) {
                     Thread.sleep(60);
                 }
                 if (setupComplete && sock.isOpen()) {
-                    System.out.println("[proton] live connected (" + model + ")");
                     return true;
+                }
+                if (!setupComplete && sock.isOpen()) {
+                    System.out.println("[proton] live setup timeout (" + model + ")");
                 }
                 try { sock.close(); } catch (Throwable ignored) {}
                 ws = null;
             } catch (Throwable ex) {
-                System.out.println("[proton] live ws attempt failed (" + model + "): " + Brain.shortStr(String.valueOf(ex.getMessage())));
+                System.out.println("[proton] live ws attempt failed (" + model + "): " + String.valueOf(ex.getMessage()));
             }
         }
         return false;
@@ -19849,18 +19957,43 @@ final class ProtonLiveEngine {
             line.open(fmt, 24000 * 2); // ~1s buffer
             line.start();
             speakerLine = line;
+            Thread t = new Thread(() -> {
+                while (active && speakerLine == line) {
+                    try {
+                        byte[] pcm = audioOutQueue.poll(150, TimeUnit.MILLISECONDS);
+                        if (pcm == null || pcm.length == 0) continue;
+                        synchronized (SPEAK_LOCK) {
+                            if (!active || speakerLine != line) break;
+                            line.write(pcm, 0, pcm.length);
+                        }
+                    } catch (InterruptedException ie) {
+                        break;
+                    } catch (Throwable ignored) {}
+                }
+            }, "proton-live-speaker");
+            t.setDaemon(true);
+            speakerThread = t;
+            t.start();
         } catch (Throwable ignored) {}
     }
 
     private static void runMicStreamLoop() {
+        TargetDataLine line = null;
         try {
             AudioFormat fmt = new AudioFormat(16000f, 16, 1, true, false);
             DataLine.Info info = new DataLine.Info(TargetDataLine.class, fmt);
             if (!AudioSystem.isLineSupported(info)) {
-                setStatus("Microphone unavailable");
+                setStatus("Microphone unavailable (Live active)");
+                while (active && !localRestMode) {
+                    MiniWebSocket curWs = ws;
+                    if (curWs == null || !curWs.isOpen()) {
+                        if (!tryReconnectOrSwitchLocal()) break;
+                    }
+                    Thread.sleep(250);
+                }
                 return;
             }
-            TargetDataLine line = (TargetDataLine) AudioSystem.getLine(info);
+            line = (TargetDataLine) AudioSystem.getLine(info);
             line.open(fmt, 16000);
             line.start();
             micLine = line;
@@ -19868,6 +20001,12 @@ final class ProtonLiveEngine {
             byte[] buf = new byte[3200]; // 100ms @ 16kHz 16-bit mono
             int loudFramesWhileSpeaking = 0;
             while (active && !localRestMode) {
+                MiniWebSocket curWs = ws;
+                if (curWs == null || !curWs.isOpen()) {
+                    if (!tryReconnectOrSwitchLocal()) break;
+                    curWs = ws;
+                }
+
                 int n = line.read(buf, 0, buf.length);
                 if (n <= 0) continue;
 
@@ -19900,17 +20039,38 @@ final class ProtonLiveEngine {
                     loudFramesWhileSpeaking = 0;
                 }
 
-                MiniWebSocket curWs = ws;
                 if (curWs != null && curWs.isOpen() && setupComplete) {
                     String b64 = Base64.getEncoder().encodeToString(Arrays.copyOf(buf, n));
-                    String frame = "{\"realtimeInput\":{\"mediaChunks\":[{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\""
-                            + b64 + "\"}]}}";
-                    try { curWs.sendText(frame); } catch (Throwable ignored) {}
+                    sendLiveText(curWs, buildRealtimeAudioJson(b64));
                 }
             }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
         } catch (Throwable ex) {
-            if (active) setStatus("Mic error: " + Brain.shortStr(String.valueOf(ex.getMessage())));
+            if (active && !localRestMode) {
+                setStatus("Live (Local Voice Mode)");
+                localRestMode = true;
+                System.out.println("[proton] mic error -> local/REST fallback: " + Brain.shortStr(String.valueOf(ex.getMessage())));
+            }
+        } finally {
+            if (line != null) {
+                if (micLine == line) micLine = null;
+                try { line.stop(); } catch (Throwable ignored) {}
+                try { line.close(); } catch (Throwable ignored) {}
+            }
         }
+    }
+
+    private static boolean tryReconnectOrSwitchLocal() {
+        if (!active || localRestMode) return false;
+        if (main.googleKey.isEmpty() || LocalAiKit.isLocalOnly() || !connectWithModelFallback(activeBrain)) {
+            localRestMode = true;
+            setStatus("Live (Local Voice Mode)");
+            System.out.println("[proton] live reconnect failed -> local/REST voice steering mode");
+            return false;
+        }
+        setStatus("Listening\u2026");
+        return true;
     }
 
     private static void screenStreamLoop() {
@@ -19918,9 +20078,16 @@ final class ProtonLiveEngine {
         while (active && !localRestMode) {
             try {
                 Thread.sleep(SCREEN_INTERVAL_MS);
-                if (!active || !screenShareOn || !setupComplete) continue;
+                if (!active || localRestMode || !setupComplete) continue;
                 MiniWebSocket curWs = ws;
                 if (curWs == null || !curWs.isOpen()) continue;
+
+                if (System.currentTimeMillis() - lastOutboundMs >= HEARTBEAT_INTERVAL_MS) {
+                    sendLiveText(curWs, buildRealtimeAudioJson(SILENT_HEARTBEAT_B64));
+                    try { curWs.sendPing(); } catch (Throwable ignored) {}
+                }
+
+                if (!screenShareOn) continue;
 
                 Rectangle bounds = ClipRecorderKit.resolveCaptureBounds(false);
                 BufferedImage raw = TurboVision.captureScreenRegion(bounds);
@@ -19935,9 +20102,7 @@ final class ProtonLiveEngine {
 
                 byte[] jpg = TurboVision.encodeJpeg(scaled, SCREEN_JPEG_Q);
                 String b64 = Base64.getEncoder().encodeToString(jpg);
-                String msg = "{\"realtimeInput\":{\"mediaChunks\":[{\"mimeType\":\"image/jpeg\",\"data\":\""
-                        + b64 + "\"}]}}";
-                curWs.sendText(msg);
+                sendLiveText(curWs, buildRealtimeVideoJson(b64));
                 System.out.println(String.format(Locale.US, "[proton] live screen frame sent (%dpx, diff=%.1f%%)",
                         scaled.getWidth(), diff));
             } catch (InterruptedException ie) {
@@ -19948,13 +20113,8 @@ final class ProtonLiveEngine {
     }
 
     private static void runLocalRestLoop(Brain brain) {
-        if (brain == null) {
-            while (active) {
-                try { Thread.sleep(250); } catch (InterruptedException e) { break; }
-            }
-            return;
-        }
         while (active && localRestMode) {
+            TargetDataLine line = null;
             try {
                 AudioFormat fmt = new AudioFormat(16000f, 16, 1, true, false);
                 DataLine.Info info = new DataLine.Info(TargetDataLine.class, fmt);
@@ -19962,7 +20122,7 @@ final class ProtonLiveEngine {
                     Thread.sleep(400);
                     continue;
                 }
-                TargetDataLine line = (TargetDataLine) AudioSystem.getLine(info);
+                line = (TargetDataLine) AudioSystem.getLine(info);
                 line.open(fmt, 16000);
                 line.start();
                 micLine = line;
@@ -19993,17 +20153,21 @@ final class ProtonLiveEngine {
                             byte[] rawPcm = utt.toByteArray();
                             utt.reset();
                             hearing = false;
-                            if (rawPcm.length > 6400 && brain.hasGoogle()) {
-                                byte[] wav = Brain.toWav(rawPcm, 16000);
-                                String text = brain.transcribe(wav);
-                                if (text != null && !text.trim().isEmpty()) {
-                                    setStatus("Thinking: " + Brain.shortStr(text));
-                                    String ans = brain.process(text);
-                                    setStatus(Brain.shortStr(ans));
-                                    if (ans != null && !ans.trim().isEmpty()) brain.speak(ans);
+                            if (brain != null && rawPcm.length > 6400 && brain.hasGoogle()) {
+                                try {
+                                    byte[] wav = Brain.toWav(rawPcm, 16000);
+                                    String text = brain.transcribe(wav);
+                                    if (text != null && !text.trim().isEmpty()) {
+                                        setStatus("Thinking: " + Brain.shortStr(text));
+                                        String ans = brain.process(text);
+                                        setStatus(Brain.shortStr(ans));
+                                        if (ans != null && !ans.trim().isEmpty()) brain.speak(ans);
+                                    }
+                                } catch (Throwable apiEx) {
+                                    System.out.println("[proton] live local/REST turn skipped: " + Brain.shortStr(String.valueOf(apiEx.getMessage())));
                                 }
                             }
-                            setStatus("Live (Local Mode)");
+                            setStatus("Live (Local Voice Mode)");
                         }
                     }
                 }
@@ -20011,6 +20175,12 @@ final class ProtonLiveEngine {
                 break;
             } catch (Throwable ex) {
                 try { Thread.sleep(500); } catch (InterruptedException ie) { break; }
+            } finally {
+                if (line != null) {
+                    if (micLine == line) micLine = null;
+                    try { line.stop(); } catch (Throwable ignored) {}
+                    try { line.close(); } catch (Throwable ignored) {}
+                }
             }
         }
     }
@@ -20024,20 +20194,44 @@ final class ProtonLiveEngine {
             Map<?, ?> m = (Map<?, ?>) root;
             if (m.containsKey("setupComplete")) {
                 setupComplete = true;
+                clearTranscriptBuffers();
+                System.out.println("[proton] live setupComplete");
                 setStatus("Listening\u2026");
                 return;
+            }
+            if (m.containsKey("error")) {
+                System.out.println("[proton] live server error: " + Brain.shortStr(String.valueOf(m.get("error"))));
+            }
+            if (m.containsKey("goAway")) {
+                System.out.println("[proton] live server goAway: " + Brain.shortStr(String.valueOf(m.get("goAway"))));
             }
             Object scObj = m.get("serverContent");
             if (scObj instanceof Map) {
                 Map<?, ?> sc = (Map<?, ?>) scObj;
                 if (Boolean.TRUE.equals(sc.get("interrupted"))) {
                     bargeInFlush();
+                    clearTranscriptBuffers();
                     setStatus("Listening\u2026");
                 }
-                String outTxt = Brain.sv(Brain.dig(sc, "outputTranscription", "text"));
-                if (!outTxt.isEmpty()) setStatus(outTxt);
-                String inTxt = Brain.sv(Brain.dig(sc, "inputTranscription", "text"));
-                if (!inTxt.isEmpty()) setStatus("You: " + Brain.shortStr(inTxt));
+                Object outRaw = Brain.dig(sc, "outputTranscription", "text");
+                boolean hasOutTxt = outRaw != null && !outRaw.toString().isEmpty();
+                if (hasOutTxt) {
+                    String display;
+                    synchronized (TRANSCRIPT_LOCK) {
+                        liveInTranscript.setLength(0);
+                        display = appendTranscriptChunk(liveOutTranscript, outRaw, 180, 140);
+                    }
+                    if (!display.isEmpty()) setStatus(display);
+                }
+                Object inRaw = Brain.dig(sc, "inputTranscription", "text");
+                if (inRaw != null && !inRaw.toString().isEmpty()) {
+                    String display;
+                    synchronized (TRANSCRIPT_LOCK) {
+                        liveOutTranscript.setLength(0);
+                        display = appendTranscriptChunk(liveInTranscript, inRaw, 140, 100);
+                    }
+                    if (!display.isEmpty()) setStatus("You: " + Brain.shortStr(display));
+                }
 
                 Object partsObj = Brain.dig(sc, "modelTurn", "parts");
                 if (partsObj instanceof List) {
@@ -20045,15 +20239,22 @@ final class ProtonLiveEngine {
                         if (!(po instanceof Map)) continue;
                         Map<?, ?> pm = (Map<?, ?>) po;
                         String txt = Brain.sv(pm.get("text"));
-                        if (!txt.isEmpty()) setStatus(txt);
+                        if (!txt.isEmpty() && (!hasOutTxt || outRaw.toString().trim().isEmpty())) setStatus(txt);
                         Object inline = pm.get("inlineData");
                         if (inline instanceof Map) {
-                            String b64 = Brain.sv(((Map<?, ?>) inline).get("data"));
-                            if (!b64.isEmpty()) {
-                                byte[] pcm = Base64.getDecoder().decode(b64);
+                            Map<?, ?> im = (Map<?, ?>) inline;
+                            String mime = Brain.sv(im.get("mimeType")).toLowerCase(Locale.ROOT);
+                            String b64 = Brain.sv(im.get("data"));
+                            if (!b64.isEmpty() && (mime.isEmpty() || mime.startsWith("audio/"))) {
+                                byte[] pcm = Base64.getMimeDecoder().decode(b64);
                                 playSpeakerPcm24k(pcm);
                             }
                         }
+                    }
+                }
+                if (Boolean.TRUE.equals(sc.get("turnComplete"))) {
+                    synchronized (TRANSCRIPT_LOCK) {
+                        liveInTranscript.setLength(0);
                     }
                 }
             }
@@ -20073,12 +20274,13 @@ final class ProtonLiveEngine {
     private static void playSpeakerPcm24k(byte[] pcm) {
         SourceDataLine sl = speakerLine;
         if (sl == null || pcm == null || pcm.length == 0 || !active) return;
-        synchronized (SPEAK_LOCK) {
-            long durMs = Math.max(40L, (pcm.length * 1000L) / (24000L * 2L));
-            speakingUntilMs = Math.max(System.currentTimeMillis(), speakingUntilMs) + durMs + 140L;
-            sl.write(pcm, 0, pcm.length);
-            repaintHud();
+        long durMs = Math.max(40L, (pcm.length * 1000L) / (24000L * 2L));
+        speakingUntilMs = Math.max(System.currentTimeMillis(), speakingUntilMs) + durMs + 140L;
+        if (!audioOutQueue.offer(pcm)) {
+            audioOutQueue.poll();
+            audioOutQueue.offer(pcm);
         }
+        repaintHud();
     }
 
     @SuppressWarnings("unchecked")
@@ -20099,7 +20301,7 @@ final class ProtonLiveEngine {
         MiniWebSocket curWs = ws;
         if (curWs != null && curWs.isOpen() && !respJsonItems.isEmpty()) {
             String msg = "{\"toolResponse\":{\"functionResponses\":[" + String.join(",", respJsonItems) + "]}}";
-            try { curWs.sendText(msg); } catch (Throwable ignored) {}
+            sendLiveText(curWs, msg);
         }
     }
 
@@ -30777,29 +30979,36 @@ final class MiniWebSocket implements Closeable {
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: " + wsKey + "\r\n"
                 + "Sec-WebSocket-Version: 13\r\n\r\n";
-        out.write(req.getBytes(StandardCharsets.US_ASCII));
-        out.flush();
+        try {
+            out.write(req.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
 
-        String hdrBlock = readHttpResponseHeader(in);
-        String[] hdrLines = hdrBlock.split("\r\n");
-        if (hdrLines.length == 0 || !hdrLines[0].contains("101")) {
-            closeQuiet(1002, hdrLines.length > 0 ? hdrLines[0] : "EOF");
-            throw new IOException("WebSocket handshake rejected: " + (hdrLines.length > 0 ? hdrLines[0] : "EOF"));
-        }
-        String expectedAccept = computeAcceptKey(wsKey);
-        String actualAccept = null;
-        for (int i = 1; i < hdrLines.length; i++) {
-            int col = hdrLines[i].indexOf(':');
-            if (col > 0) {
-                String k = hdrLines[i].substring(0, col).trim();
-                if ("sec-websocket-accept".equalsIgnoreCase(k)) {
-                    actualAccept = hdrLines[i].substring(col + 1).trim();
+            String hdrBlock = readHttpResponseHeader(in);
+            String[] hdrLines = hdrBlock.split("\r\n");
+            String statusLine = hdrLines.length > 0 ? hdrLines[0].trim() : "EOF";
+            if (!statusLine.matches("^HTTP/\\S+\\s+101(?:\\s.*|$)")) {
+                System.out.println("[proton] ws handshake failed: " + statusLine);
+                closeQuiet(1002, statusLine);
+                throw new IOException("WebSocket handshake rejected: " + statusLine);
+            }
+            String expectedAccept = computeAcceptKey(wsKey);
+            String actualAccept = null;
+            for (int i = 1; i < hdrLines.length; i++) {
+                int col = hdrLines[i].indexOf(':');
+                if (col > 0) {
+                    String k = hdrLines[i].substring(0, col).trim();
+                    if ("sec-websocket-accept".equalsIgnoreCase(k)) {
+                        actualAccept = hdrLines[i].substring(col + 1).trim();
+                    }
                 }
             }
-        }
-        if (actualAccept == null || !actualAccept.equals(expectedAccept)) {
-            closeQuiet(1002, "Invalid Sec-WebSocket-Accept");
-            throw new IOException("Invalid Sec-WebSocket-Accept from endpoint");
+            if (actualAccept == null || !actualAccept.equals(expectedAccept)) {
+                closeQuiet(1002, "Invalid Sec-WebSocket-Accept");
+                throw new IOException("Invalid Sec-WebSocket-Accept from endpoint");
+            }
+        } catch (IOException ioe) {
+            try { sock.close(); } catch (Throwable ignored) {}
+            throw ioe;
         }
 
         this.readerThread = new Thread(this::readLoop, "proton-ws-rx");
@@ -30838,6 +31047,10 @@ final class MiniWebSocket implements Closeable {
 
     void sendText(String text) throws IOException {
         writeFrame(0x1, text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    void sendPing() throws IOException {
+        writeFrame(0x9, new byte[0]);
     }
 
     String sendCdp(String method, String paramsJson, long timeoutMs) throws Exception {

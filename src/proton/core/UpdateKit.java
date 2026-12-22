@@ -14,6 +14,7 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -32,9 +33,10 @@ public final class UpdateKit {
     public static final String OWNER  = "Hellototech";
     public static final String REPO   = "Proton";
     public static final String BRANCH = "main";
-    public static final String COMMITS_API = "https://api.github.com/repos/" + OWNER + "/" + REPO + "/commits?per_page=1";
+    public static final String COMMITS_API = "https://api.github.com/repos/" + OWNER + "/" + REPO + "/commits/" + BRANCH;
+    public static final String CODELOAD_ZIP_BASE = "https://codeload.github.com/" + OWNER + "/" + REPO + "/zip/";
     public static final String ZIP_URL     = "https://github.com/" + OWNER + "/" + REPO + "/archive/refs/heads/" + BRANCH + ".zip";
-    private static final String UA  = "PROTON-AI-Updater/1.0";
+    private static final String UA  = "PROTON-Updater";
 
     public static final int IDLE = 0, CHECKING = 1, AVAILABLE = 2, UP_TO_DATE = 3,
                             INSTALLING = 4, UPDATED = 5, FAILED = 6;
@@ -106,25 +108,66 @@ public final class UpdateKit {
         t.start();
     }
 
+    public static File installedCommitFile() {
+        return new File(BootGuard.protonDir(), "installed_commit.txt");
+    }
+
+    public static File pendingCommitFile() {
+        return new File(BootGuard.protonDir(), "pending_commit.txt");
+    }
+
+    public static String readInstalledCommit() {
+        try {
+            File f = installedCommitFile();
+            if (f.isFile()) {
+                String s = Files.readString(f.toPath(), StandardCharsets.UTF_8).trim();
+                if (!s.isEmpty()) return s;
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    public static String readPendingCommit() {
+        try {
+            File f = pendingCommitFile();
+            if (f.isFile()) {
+                String s = Files.readString(f.toPath(), StandardCharsets.UTF_8).trim();
+                if (!s.isEmpty()) return s;
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    static void writeCommitFileAtomic(File dest, String sha) throws IOException {
+        File parent = dest.getParentFile();
+        if (parent != null && !parent.isDirectory()) Files.createDirectories(parent.toPath());
+        File tmp = new File(dest.getPath() + ".tmp");
+        Files.write(tmp.toPath(), (sha == null ? "" : sha.trim()).getBytes(StandardCharsets.UTF_8));
+        Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
+    }
+
     private static void runCheck(boolean manual) throws Exception {
         set(CHECKING, "Checking GitHub for new commits\u2026");
         Commit c = fetchLatest();
-        String known = Prefs.getString("update.commit", "");
+        File appRoot = appDir();
+        String known = readInstalledCommit();
         if (known.isEmpty()) {
-            // First ever check: this build is the starting point.
-            Prefs.setString("update.commit", c.sha);
-            latestSha = c.sha;
-            set(UP_TO_DATE, "Up to date.");
-            return;
+            known = readPendingCommit();
         }
-        if (known.equalsIgnoreCase(c.sha)) {
-            latestSha = c.sha;
-            set(UP_TO_DATE, "Up to date.");
-            return;
-        }
+        String localShort = known.isEmpty() ? "none" : shortSha(known);
+        String remoteShort = shortSha(c.sha);
+        System.out.println("[proton] update check: local=" + localShort
+                + " remote=" + remoteShort
+                + " ver=" + AppState.VERSION
+                + " appRoot=" + appRoot.getAbsolutePath());
+
         latestSha = c.sha;
+        if (!known.isEmpty() && known.equalsIgnoreCase(c.sha)) {
+            set(UP_TO_DATE, "Up to date (" + AppState.VERSION + " \u00B7 " + remoteShort + ")");
+            return;
+        }
         if (manual || auto) installBlocking(manual);
-        else set(AVAILABLE, "Update available for " + AppState.APP_NAME);
+        else set(AVAILABLE, "Update available (" + AppState.VERSION + " \u00B7 " + remoteShort + ")");
     }
 
     private static void startInstallAsync(final boolean restartWhenDone) {
@@ -160,51 +203,72 @@ public final class UpdateKit {
 
     private static void installBlocking(boolean restartWhenDone) throws Exception {
         String sha = latestSha;
-        if (sha.isEmpty()) { set(UP_TO_DATE, "Up to date."); return; }
+        if (sha.isEmpty()) {
+            set(UP_TO_DATE, "Up to date (" + AppState.VERSION + ")");
+            return;
+        }
+        String sha7 = shortSha(sha);
         File appDir = appDir();
         File tmp = stageDir(appDir);
         try {
-            set(INSTALLING, "Downloading update\u2026");
-            File stageSrc = fetchRemoteSourceTree(tmp);
+            set(INSTALLING, "Downloading update (" + sha7 + ")\u2026");
+            File stageSrc = fetchRemoteSourceTree(tmp, sha);
 
             // Compile the full multi-file source tree in an isolated folder first:
-            // never touch live src/ or out/ unless pre-flight compilation succeeds.
-            set(INSTALLING, "Checking update\u2026");
+            // never touch live src/, out/, or classes/ unless pre-flight compilation succeeds.
+            set(INSTALLING, "Compiling update (" + sha7 + ")\u2026");
             File stageOut = new File(tmp, "out");
             compileTree(stageSrc, stageOut, tmp);
 
             File liveSrc = srcDir(appDir);
-            File liveOut = outDir(appDir);
+            File liveOut = new File(appDir, "out");
+            File liveClasses = new File(appDir, "classes");
+            boolean mirrorClasses = liveClasses.isDirectory() || isPackaged();
+            String nextVer = extractRemoteVersion(stageSrc, sha7);
 
             set(INSTALLING, "Backing up verified build\u2026");
-            BootGuard.createBackupSnapshot(appDir, liveSrc, liveOut, AppState.APP_VERSION);
-            String nextVer = extractRemoteVersion(stageSrc, shortSha(sha));
-            set(INSTALLING, "Installing update\u2026");
+            BootGuard.createBackupSnapshot(appDir, liveSrc, liveOut, mirrorClasses ? liveClasses : null, AppState.APP_VERSION);
+
+            set(INSTALLING, "Installing " + nextVer + " (" + sha7 + ")\u2026");
             try {
+                // Swap src/
                 deleteTree(liveSrc);
                 Files.createDirectories(liveSrc.toPath());
                 copyTreeAll(stageSrc, liveSrc);
 
+                // Always update appRoot/out/
                 deleteTree(liveOut);
                 Files.createDirectories(liveOut.toPath());
                 copyTreeAll(stageOut, liveOut);
+
+                // Also mirror compiled bytecode into appRoot/classes/ whenever packaged layout exists
+                if (mirrorClasses) {
+                    deleteTree(liveClasses);
+                    Files.createDirectories(liveClasses.toPath());
+                    copyTreeAll(stageOut, liveClasses);
+                }
             } catch (IOException ce) {
-                BootGuard.restoreBackupInto(appDir, liveSrc, liveOut);
+                BootGuard.restoreBackupInto(appDir, liveSrc, liveOut, mirrorClasses ? liveClasses : null);
                 throw ce;
             }
-            Prefs.setString("update.commit", sha);
+
+            // Record pending commit ONLY; BootGuard.confirmHealthyNow() promotes it to installed_commit.txt after 8s clean uptime
+            writeCommitFileAtomic(pendingCommitFile(), sha);
             BootGuard.markPendingVerify(AppState.APP_VERSION, nextVer);
+            System.out.println("[proton] update staged: " + AppState.APP_VERSION + " -> " + nextVer
+                    + " (" + sha7 + ") out=" + liveOut.getAbsolutePath()
+                    + (mirrorClasses ? (" classes=" + liveClasses.getAbsolutePath()) : ""));
 
             BootGuard.MemoryToastCallback mt = onMemoryToast;
             if (restartWhenDone) {
-                set(UPDATED, "Updated (" + AppState.APP_VERSION + ") \u00B7 restarting\u2026");
-                if (mt != null) mt.show("PROTON updated", "Latest build installed \u00B7 restarting", 0);
+                set(UPDATED, "Updated (" + nextVer + " \u00B7 " + sha7 + ") \u00B7 restarting\u2026");
+                if (mt != null) mt.show("PROTON updated", nextVer + " (" + sha7 + ") installed \u00B7 restarting", 0);
                 try { Thread.sleep(1600); } catch (InterruptedException ignored) {}
                 Runnable restart = onRestartApp;
                 if (restart != null) SwingUtilities.invokeLater(restart);
             } else {
-                set(UPDATED, "Updated (" + AppState.APP_VERSION + ") \u00B7 restart to finish.");
-                if (mt != null) mt.show("PROTON updated", "Latest build installed \u00B7 restart to finish", 0);
+                set(UPDATED, "Updated (" + nextVer + " \u00B7 " + sha7 + ") \u00B7 restart to finish.");
+                if (mt != null) mt.show("PROTON updated", nextVer + " (" + sha7 + ") installed \u00B7 restart to finish", 0);
             }
         } finally {
             deleteTree(tmp);
@@ -212,7 +276,8 @@ public final class UpdateKit {
     }
 
     private static Commit fetchLatest() throws IOException {
-        String json = httpGet(COMMITS_API);
+        String url = COMMITS_API + "?t=" + System.currentTimeMillis();
+        String json = httpGet(url);
         java.util.regex.Matcher m = java.util.regex.Pattern
                 .compile("\"sha\"\\s*:\\s*\"([0-9a-fA-F]{40})\"").matcher(json);
         if (!m.find()) throw new IOException("GitHub returned an unexpected answer.");
@@ -229,6 +294,7 @@ public final class UpdateKit {
             Map<String, String> hdrs = new LinkedHashMap<>();
             hdrs.put("User-Agent", UA);
             hdrs.put("Accept", "application/vnd.github+json");
+            hdrs.put("Cache-Control", "no-cache");
             NetKit.HttpRes res = NetKit.get(url, hdrs, 12000, 15000, true, false, null);
             int code = res.statusCode;
             if (code == 403 || code == 429)
@@ -277,10 +343,26 @@ public final class UpdateKit {
         throw new IOException("Too many redirects while downloading update.");
     }
 
-    /** Downloads GitHub archive ZIP to repo.zip and extracts all * /src/*.java into stage/src/. */
+    /** Downloads GitHub archive ZIP (SHA-pinned codeload first, cache-busted branch fallback) into stage/src/. */
     public static File fetchRemoteSourceTree(File tmp) throws IOException {
+        return fetchRemoteSourceTree(tmp, latestSha);
+    }
+
+    public static File fetchRemoteSourceTree(File tmp, String sha) throws IOException {
         File zip = new File(tmp, "repo.zip");
-        httpDownload(ZIP_URL, zip);
+        String cleanSha = sha == null ? "" : sha.trim();
+        if (!cleanSha.isEmpty()) {
+            String pinnedUrl = CODELOAD_ZIP_BASE + cleanSha;
+            try {
+                httpDownload(pinnedUrl, zip);
+            } catch (IOException ex) {
+                System.out.println("[proton] codeload SHA download failed (" + shortSha(cleanSha)
+                        + "), falling back to cache-busted main.zip: " + ex.getMessage());
+                httpDownload(ZIP_URL + "?t=" + System.currentTimeMillis(), zip);
+            }
+        } else {
+            httpDownload(ZIP_URL + "?t=" + System.currentTimeMillis(), zip);
+        }
         File stageSrc = new File(tmp, "src");
         Files.createDirectories(stageSrc.toPath());
         String canonicalBase = stageSrc.getCanonicalPath() + File.separator;
@@ -444,31 +526,14 @@ public final class UpdateKit {
         return "true".equalsIgnoreCase(System.getProperty("proton.packaged"));
     }
 
-    /** Project root that holds src/ and out/ (or app\ when packaged). */
+    /** Project root resolved from -Dproton.appdir when non-blank, falling back to current working directory. */
     public static File appDir() {
-        String prop = System.getProperty("proton.appdir", "");
+        String prop = System.getProperty("proton.appdir", "").trim();
         if (!prop.isEmpty()) {
             File d = new File(prop);
             if (d.isDirectory()) return d;
         }
-        File cwd = new File(System.getProperty("user.dir", "."));
-        if (new File(cwd, "src" + File.separator + "proton" + File.separator + "Main.java").isFile()
-                || new File(cwd, "out" + File.separator + "proton" + File.separator + "Main.class").isFile()
-                || new File(cwd, "main.java").isFile()) {
-            return cwd;
-        }
-        try {
-            File f = new File(UpdateKit.class.getProtectionDomain()
-                    .getCodeSource().getLocation().toURI());
-            if (f.isDirectory()) {
-                if (("out".equals(f.getName()) || "classes".equals(f.getName())) && f.getParentFile() != null) {
-                    return f.getParentFile();
-                }
-                return f;
-            }
-            if (f.isFile() && f.getParentFile() != null) return f.getParentFile();
-        } catch (Throwable ignored) {}
-        return cwd;
+        return Path.of("").toAbsolutePath().toFile();
     }
 
     public static File srcDir(File appDir) {

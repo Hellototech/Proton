@@ -177,6 +177,11 @@ public final class BootGuard {
     }
 
     public static synchronized boolean createBackupSnapshot(File appDir, File liveSrcDir, File liveOutDir, String currentVersion) {
+        return createBackupSnapshot(appDir, liveSrcDir, liveOutDir, null, currentVersion);
+    }
+
+    public static synchronized boolean createBackupSnapshot(File appDir, File liveSrcDir, File liveOutDir,
+                                                            File liveClassesDir, String currentVersion) {
         try {
             File bdir = backupLastGoodDir();
             ensureDir(bdir);
@@ -203,6 +208,11 @@ public final class BootGuard {
             ensureDir(bakOut);
             if (liveOutDir != null && liveOutDir.isDirectory()) {
                 UpdateKit.copyTreeAll(liveOutDir, bakOut);
+            }
+            if (liveClassesDir != null && liveClassesDir.isDirectory()) {
+                File bakCls = new File(bdir, "classes");
+                ensureDir(bakCls);
+                UpdateKit.copyTreeAll(liveClassesDir, bakCls);
             }
             String meta = "{\n"
                     + "  \"version\": " + jsonEsc(currentVersion == null ? AppState.APP_VERSION : currentVersion) + ",\n"
@@ -247,6 +257,10 @@ public final class BootGuard {
     }
 
     public static synchronized boolean restoreBackupInto(File appDir, File liveSrcDir, File liveOutDir) {
+        return restoreBackupInto(appDir, liveSrcDir, liveOutDir, new File(appDir, "classes"));
+    }
+
+    public static synchronized boolean restoreBackupInto(File appDir, File liveSrcDir, File liveOutDir, File liveClassesDir) {
         try {
             if (!hasBackup()) return false;
             File bdir = backupLastGoodDir();
@@ -272,6 +286,22 @@ public final class BootGuard {
                 ensureDir(liveOutDir);
                 UpdateKit.copyTreeAll(bakOut, liveOutDir);
             }
+
+            File bakCls = new File(bdir, "classes");
+            if (liveClassesDir != null && (liveClassesDir.isDirectory() || bakCls.isDirectory())) {
+                File clsSource = bakCls.isDirectory() ? bakCls : bakOut;
+                if (clsSource.isDirectory()) {
+                    UpdateKit.deleteTree(liveClassesDir);
+                    ensureDir(liveClassesDir);
+                    UpdateKit.copyTreeAll(clsSource, liveClassesDir);
+                }
+            }
+
+            // Discard pending commit on rollback so next check knows the update did not stick
+            try {
+                File pending = UpdateKit.pendingCommitFile();
+                if (pending.isFile()) pending.delete();
+            } catch (Throwable ignored) {}
             return true;
         } catch (Throwable ex) {
             logCrash("boot-guard-restore", ex);
@@ -287,7 +317,7 @@ public final class BootGuard {
     /** Called at startup before SingleInstanceLock. Returns true if it auto-healed & relaunched. */
     public static synchronized boolean checkAndHealBeforeBoot(boolean trayFlag) {
         File appDir = UpdateKit.appDir();
-        return checkAndHealBeforeBoot(appDir, UpdateKit.srcDir(appDir), UpdateKit.outDir(appDir), trayFlag, true);
+        return checkAndHealBeforeBoot(appDir, UpdateKit.srcDir(appDir), new File(appDir, "out"), trayFlag, true);
     }
 
     public static synchronized boolean checkAndHealBeforeBoot(File appDir, File classesDir, boolean trayFlag, boolean doRelaunch) {
@@ -337,6 +367,22 @@ public final class BootGuard {
             String newVer = readStringField(raw, "newVersion", "");
             String notice = readStringField(raw, "healedNotice", "");
             writeBootState(false, 0, prevVer, newVer, notice);
+
+            // Promote pending_commit.txt -> installed_commit.txt after 8s clean uptime
+            File pending = UpdateKit.pendingCommitFile();
+            if (pending.isFile()) {
+                String sha = Files.readString(pending.toPath(), StandardCharsets.UTF_8).trim();
+                if (!sha.isEmpty()) {
+                    File installed = UpdateKit.installedCommitFile();
+                    ensureDir(installed.getParentFile());
+                    Files.move(pending.toPath(), installed.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    AppState.Prefs.setString("update.commit", sha);
+                    System.out.println("[proton] boot-guard: promoted installed_commit="
+                            + (sha.length() > 7 ? sha.substring(0, 7) : sha));
+                } else {
+                    pending.delete();
+                }
+            }
             System.out.println("[proton] boot-guard: build verified healthy (pendingVerify=false)");
         } catch (Throwable ignored) {}
     }
@@ -382,7 +428,7 @@ public final class BootGuard {
             String targetVer = backupVersion();
             if (targetVer.isEmpty()) targetVer = "previous version";
             File appDir = UpdateKit.appDir();
-            boolean ok = restoreBackupInto(appDir, UpdateKit.srcDir(appDir), UpdateKit.outDir(appDir));
+            boolean ok = restoreBackupInto(appDir, UpdateKit.srcDir(appDir), new File(appDir, "out"), new File(appDir, "classes"));
             if (ok) {
                 writeBootState(false, 0, targetVer, AppState.APP_VERSION, targetVer);
                 MemoryToastCallback mt = onMemoryToast;

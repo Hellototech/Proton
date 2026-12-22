@@ -2,7 +2,6 @@ package proton.ai;
 
 import proton.core.*;
 import proton.core.AppState.CompanionAbort;
-import proton.core.AppState.ExecutionMode;
 import proton.core.AppState.LockSource;
 import proton.core.AppState.Prefs;
 import proton.docs.*;
@@ -13,7 +12,6 @@ import proton.automation.HumanCursor.ScreenCoords;
 import proton.automation.RoutineEngine.TriggerMonitor;
 import proton.automation.UiaOcrBridge.ScreenMap;
 import proton.automation.UiaOcrBridge.UiaBridge;
-import proton.live.*;
 
 import javax.swing.*;
 import javax.imageio.IIOImage;
@@ -216,7 +214,6 @@ public final class MissionRunner {
 
         HumanCursor.lastProtonPos = null;
         long runEpoch = AppState.beginEpoch();
-        AppState.driveInputWatchActive = (AppState.executionMode == ExecutionMode.DRIVE);
         List<ScreenAgent.TurnSummary> history = new ArrayList<>();
         ArrayDeque<TurnTuple> recentTuples = new ArrayDeque<>();
         GeminiComputerUseEngine.Session cuaSession = new GeminiComputerUseEngine.Session(
@@ -751,7 +748,6 @@ public final class MissionRunner {
             brain.log("mission runner error: " + Brain.shortStr(String.valueOf(t.getMessage())));
             return "Couldn't complete the mission: " + Brain.shortStr(String.valueOf(t.getMessage()));
         } finally {
-            AppState.driveInputWatchActive = false;
             GeminiComputerUseEngine.releaseAllHeldKeys(robot, cuaSession.heldKeyCodes);
             HumanCursor.lastProtonPos = null;
             if (hudEntered && hooks != null) {

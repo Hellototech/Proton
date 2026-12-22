@@ -2,7 +2,6 @@ package proton.ui;
 
 import proton.core.*;
 import proton.core.AppState.CompanionAbort;
-import proton.core.AppState.ExecutionMode;
 import proton.core.AppState.LockSource;
 import proton.core.AppState.Prefs;
 import proton.docs.*;
@@ -13,7 +12,6 @@ import proton.automation.HumanCursor.ScreenCoords;
 import proton.automation.RoutineEngine.TriggerMonitor;
 import proton.automation.UiaOcrBridge.ScreenMap;
 import proton.automation.UiaOcrBridge.UiaBridge;
-import proton.live.*;
 import proton.ai.*;
 
 import javax.swing.*;
@@ -47,7 +45,7 @@ import javax.sound.sampled.*;
 @SuppressWarnings("serial")
 public class SettingsPanel extends JComponent {
     private static final int PANEL_W = 396;
-    private static final int CONTENT_H = 1624;
+    private static final int CONTENT_H = 1646;
 
     private final Runnable onClose;
     private final java.util.function.Consumer<Boolean> onWake;
@@ -60,21 +58,20 @@ public class SettingsPanel extends JComponent {
     private float autoAnim;
     private float summonAnim;
     private float targetRingAnim;
-    private float appScopedAnim;
     private float trayAnim;
     private float startupAnim;
     private float adaptiveMemAnim;
     private float cdpAnim;
+    private float liveShareScreenAnim;
     private javax.swing.Timer toggleTimer;
     private int scrollY = 0;
 
     private boolean hoverClose = false, hoverChange = false, hoverRefreshLocal = false, hoverUpdate = false;
     private boolean hoverWake = false, hoverAuto = false, hoverSummon = false, hoverTargetRing = false;
-    private boolean hoverAppScoped = false, hoverLockApp = false;
     private boolean hoverTray = false, hoverStartup = false, hoverQuit = false;
     private boolean hoverAdaptiveMem = false, hoverManageMem = false, hoverCdp = false, hoverRollback = false;
+    private boolean hoverLiveShareScreen = false;
     private int hoverSeg = -1;
-    private int hoverSnapSeg = -1;
 
     private final Rectangle toggleR = new Rectangle();
     private final Rectangle wakeRowR = new Rectangle();
@@ -82,14 +79,13 @@ public class SettingsPanel extends JComponent {
     private final Rectangle summonRowR = new Rectangle();
     private final Rectangle targetRingR = new Rectangle();
     private final Rectangle targetRingRowR = new Rectangle();
-    private final Rectangle appScopedR = new Rectangle();
-    private final Rectangle appScopedRowR = new Rectangle();
-    private final Rectangle lockActiveAppR = new Rectangle();
     private final Rectangle adaptiveMemR = new Rectangle();
     private final Rectangle adaptiveMemRowR = new Rectangle();
     private final Rectangle manageMemR = new Rectangle();
     private final Rectangle cdpR = new Rectangle();
     private final Rectangle cdpRowR = new Rectangle();
+    private final Rectangle liveShareScreenR = new Rectangle();
+    private final Rectangle liveShareScreenRowR = new Rectangle();
     private final Rectangle rollbackR = new Rectangle();
     private final Rectangle closeR = new Rectangle();
     private final Rectangle keysR = new Rectangle();
@@ -104,7 +100,6 @@ public class SettingsPanel extends JComponent {
     private final Rectangle startupRowR = new Rectangle();
     private final Rectangle quitR = new Rectangle();
     private final Rectangle[] segR = {new Rectangle(), new Rectangle(), new Rectangle()};
-    private final Rectangle[] snapSegR = {new Rectangle(), new Rectangle(), new Rectangle()};
     final JComboBox<Theme.AccentPreset> themeCombo;
     final JComboBox<String> summonHotkeyCombo;
     final JComboBox<String> aiModeCombo;
@@ -112,11 +107,12 @@ public class SettingsPanel extends JComponent {
     final JComboBox<String> localModelCombo;
     final JTextField localUrlField;
     final JComboBox<String> visionModelCombo;
-    final JComboBox<String> liveModelCombo;
     final JComboBox<String> fastModelCombo;
-    final JComboBox<String> execModeCombo;
     final JComboBox<String> takeoverCombo;
     final JTextField privacyExcludedField;
+    final JComboBox<String> liveVoiceModelCombo;
+    final JComboBox<String> fastClickModelCombo;
+    final JComboBox<String> guardPolicyCombo;
     final JComboBox<String> maxStepsCombo;
     private boolean syncingTheme = false;
     private boolean syncingLocalAi = false;
@@ -140,11 +136,11 @@ public class SettingsPanel extends JComponent {
         this.autoAnim = UpdateKit.auto ? 1f : 0f;
         this.summonAnim = GlobalHotkeyHook.enabled ? 1f : 0f;
         this.targetRingAnim = TargetRingOverlay.enabled ? 1f : 0f;
-        this.appScopedAnim = PrivacyShield.appScopedMode ? 1f : 0f;
         this.trayAnim = ProtonTray.minimizeToTray ? 1f : 0f;
         this.startupAnim = ProtonTray.startWithWindows ? 1f : 0f;
         this.adaptiveMemAnim = MemoryVault.enabled ? 1f : 0f;
         this.cdpAnim = CdpBrowserKit.enabled ? 1f : 0f;
+        this.liveShareScreenAnim = AppState.liveShareScreenOnStart ? 1f : 0f;
         setOpaque(false);
         setLayout(null);
         setPreferredSize(new Dimension(PANEL_W, CONTENT_H));
@@ -230,18 +226,6 @@ public class SettingsPanel extends JComponent {
         });
         add(visionModelCombo);
 
-        liveModelCombo = createStringCombo(AppState.LIVE_MODEL_LABELS);
-        liveModelCombo.setSelectedIndex(AppState.liveVoiceModelIndex());
-        liveModelCombo.addActionListener(e -> {
-            if (syncingLive) return;
-            int idx = liveModelCombo.getSelectedIndex();
-            if (idx >= 0 && idx < AppState.LIVE_MODELS.length) {
-                AppState.setLiveVoiceModel(AppState.LIVE_MODELS[idx]);
-                repaint();
-            }
-        });
-        add(liveModelCombo);
-
         fastModelCombo = createStringCombo(AppState.FAST_DECISION_LABELS);
         fastModelCombo.setSelectedIndex(AppState.fastDecisionModelIndex());
         fastModelCombo.addActionListener(e -> {
@@ -249,22 +233,11 @@ public class SettingsPanel extends JComponent {
             int idx = fastModelCombo.getSelectedIndex();
             if (idx >= 0 && idx < AppState.FAST_DECISION_MODELS.length) {
                 AppState.setFastDecisionModel(AppState.FAST_DECISION_MODELS[idx]);
+                refreshLiveState();
                 repaint();
             }
         });
         add(fastModelCombo);
-
-        execModeCombo = createStringCombo(new String[]{
-                ExecutionMode.BACKGROUND.label, ExecutionMode.DRIVE.label, ExecutionMode.DRY_RUN.label});
-        execModeCombo.setSelectedIndex(AppState.executionModeIndex());
-        execModeCombo.addActionListener(e -> {
-            if (syncingLive) return;
-            int idx = execModeCombo.getSelectedIndex();
-            ExecutionMode m = idx == 1 ? ExecutionMode.DRIVE : (idx == 2 ? ExecutionMode.DRY_RUN : ExecutionMode.BACKGROUND);
-            AppState.setExecutionMode(m);
-            repaint();
-        });
-        add(execModeCombo);
 
         takeoverCombo = createStringCombo(AppState.TAKEOVER_PX_LABELS);
         takeoverCombo.setSelectedIndex(AppState.takeoverIndex());
@@ -299,6 +272,43 @@ public class SettingsPanel extends JComponent {
         });
         add(privacyExcludedField);
 
+        liveVoiceModelCombo = createStringCombo(AppState.LIVE_VOICE_LABELS);
+        liveVoiceModelCombo.setSelectedIndex(AppState.liveVoiceModelIndex());
+        liveVoiceModelCombo.addActionListener(e -> {
+            if (syncingLive) return;
+            int idx = liveVoiceModelCombo.getSelectedIndex();
+            if (idx >= 0 && idx < AppState.LIVE_VOICE_MODELS.length) {
+                AppState.setLiveVoiceModel(AppState.LIVE_VOICE_MODELS[idx]);
+                repaint();
+            }
+        });
+        add(liveVoiceModelCombo);
+
+        fastClickModelCombo = createStringCombo(AppState.FAST_DECISION_LABELS);
+        fastClickModelCombo.setSelectedIndex(AppState.fastDecisionModelIndex());
+        fastClickModelCombo.addActionListener(e -> {
+            if (syncingLive) return;
+            int idx = fastClickModelCombo.getSelectedIndex();
+            if (idx >= 0 && idx < AppState.FAST_DECISION_MODELS.length) {
+                AppState.setFastDecisionModel(AppState.FAST_DECISION_MODELS[idx]);
+                refreshLiveState();
+                repaint();
+            }
+        });
+        add(fastClickModelCombo);
+
+        guardPolicyCombo = createStringCombo(AppState.GUARD_POLICY_LABELS);
+        guardPolicyCombo.setSelectedIndex(AppState.defaultGuardPolicyIndex());
+        guardPolicyCombo.addActionListener(e -> {
+            if (syncingLive) return;
+            int idx = guardPolicyCombo.getSelectedIndex();
+            if (idx >= 0 && idx < AppState.GUARD_POLICY_KEYS.length) {
+                AppState.setDefaultGuardPolicy(AppState.GUARD_POLICY_KEYS[idx]);
+                repaint();
+            }
+        });
+        add(guardPolicyCombo);
+
         maxStepsCombo = createStringCombo(MissionRunner.STEP_CAP_LABELS);
         maxStepsCombo.setSelectedIndex(MissionRunner.stepCapIndex());
         maxStepsCombo.addActionListener(e -> {
@@ -317,40 +327,40 @@ public class SettingsPanel extends JComponent {
             float at = UpdateKit.auto ? 1f : 0f;
             float st = GlobalHotkeyHook.enabled ? 1f : 0f;
             float tr = TargetRingOverlay.enabled ? 1f : 0f;
-            float as = PrivacyShield.appScopedMode ? 1f : 0f;
             float ty = ProtonTray.minimizeToTray ? 1f : 0f;
             float ws = ProtonTray.startWithWindows ? 1f : 0f;
             float am = MemoryVault.enabled ? 1f : 0f;
             float cp = CdpBrowserKit.enabled ? 1f : 0f;
+            float ls = AppState.liveShareScreenOnStart ? 1f : 0f;
             wakeAnim += (wt - wakeAnim) * 0.28f;
             autoAnim += (at - autoAnim) * 0.28f;
             summonAnim += (st - summonAnim) * 0.28f;
             targetRingAnim += (tr - targetRingAnim) * 0.28f;
-            appScopedAnim += (as - appScopedAnim) * 0.28f;
             trayAnim += (ty - trayAnim) * 0.28f;
             startupAnim += (ws - startupAnim) * 0.28f;
             adaptiveMemAnim += (am - adaptiveMemAnim) * 0.28f;
             cdpAnim += (cp - cdpAnim) * 0.28f;
+            liveShareScreenAnim += (ls - liveShareScreenAnim) * 0.28f;
             boolean doneW = Math.abs(wt - wakeAnim) < 0.01f;
             boolean doneA = Math.abs(at - autoAnim) < 0.01f;
             boolean doneS = Math.abs(st - summonAnim) < 0.01f;
             boolean doneT = Math.abs(tr - targetRingAnim) < 0.01f;
-            boolean doneAs = Math.abs(as - appScopedAnim) < 0.01f;
             boolean doneTy = Math.abs(ty - trayAnim) < 0.01f;
             boolean doneWs = Math.abs(ws - startupAnim) < 0.01f;
             boolean doneAm = Math.abs(am - adaptiveMemAnim) < 0.01f;
             boolean doneCp = Math.abs(cp - cdpAnim) < 0.01f;
+            boolean doneLs = Math.abs(ls - liveShareScreenAnim) < 0.01f;
             if (doneW) wakeAnim = wt;
             if (doneA) autoAnim = at;
             if (doneS) summonAnim = st;
             if (doneT) targetRingAnim = tr;
-            if (doneAs) appScopedAnim = as;
             if (doneTy) trayAnim = ty;
             if (doneWs) startupAnim = ws;
             if (doneAm) adaptiveMemAnim = am;
             if (doneCp) cdpAnim = cp;
+            if (doneLs) liveShareScreenAnim = ls;
             repaint();
-            if (doneW && doneA && doneS && doneT && doneAs && doneTy && doneWs && doneAm && doneCp) toggleTimer.stop();
+            if (doneW && doneA && doneS && doneT && doneTy && doneWs && doneAm && doneCp && doneLs) toggleTimer.stop();
         });
         toggleTimer.setCoalesce(true);
 
@@ -387,33 +397,11 @@ public class SettingsPanel extends JComponent {
                     repaint();
                     return;
                 }
-                if (lockActiveAppR.contains(p)) {
-                    PrivacyShield.lockToActiveForegroundApp();
-                    ScreenStreamKit.mode = ScreenStreamKit.StreamMode.APP_SCOPED;
+                if (liveShareScreenR.contains(p) || liveShareScreenRowR.contains(p)) {
+                    AppState.setLiveShareScreenOnStart(!AppState.liveShareScreenOnStart);
                     toggleTimer.start();
                     repaint();
                     return;
-                }
-                if (appScopedR.contains(p) || appScopedRowR.contains(p)) {
-                    if (PrivacyShield.appScopedMode) {
-                        PrivacyShield.clearAppScopedMode();
-                        if (ScreenStreamKit.mode == ScreenStreamKit.StreamMode.APP_SCOPED) {
-                            ScreenStreamKit.mode = ScreenStreamKit.StreamMode.FULL;
-                        }
-                    } else {
-                        PrivacyShield.lockToActiveForegroundApp();
-                        ScreenStreamKit.mode = ScreenStreamKit.StreamMode.APP_SCOPED;
-                    }
-                    toggleTimer.start();
-                    repaint();
-                    return;
-                }
-                for (int i = 0; i < snapSegR.length; i++) {
-                    if (snapSegR[i].contains(p)) {
-                        AppState.setSnapSensitivity(i);
-                        repaint();
-                        return;
-                    }
                 }
                 if (targetRingR.contains(p) || targetRingRowR.contains(p)) {
                     TargetRingOverlay.setEnabled(!TargetRingOverlay.enabled);
@@ -469,15 +457,15 @@ public class SettingsPanel extends JComponent {
             }
             public void mouseExited(MouseEvent e) {
                 if (hoverClose || hoverChange || hoverRefreshLocal || hoverUpdate || hoverWake
-                        || hoverAuto || hoverSummon || hoverTargetRing || hoverAppScoped || hoverLockApp
+                        || hoverAuto || hoverSummon || hoverTargetRing
                         || hoverTray || hoverStartup
                         || hoverAdaptiveMem || hoverManageMem || hoverCdp || hoverRollback || hoverQuit
-                        || hoverSeg != -1 || hoverSnapSeg != -1) {
+                        || hoverLiveShareScreen || hoverSeg != -1) {
                     hoverClose = hoverChange = hoverRefreshLocal = hoverUpdate = hoverWake = hoverAuto
-                            = hoverSummon = hoverTargetRing = hoverAppScoped = hoverLockApp = hoverTray = hoverStartup
-                            = hoverAdaptiveMem = hoverManageMem = hoverCdp = hoverRollback = hoverQuit = false;
+                            = hoverSummon = hoverTargetRing = hoverTray = hoverStartup
+                            = hoverAdaptiveMem = hoverManageMem = hoverCdp = hoverRollback = hoverQuit
+                            = hoverLiveShareScreen = false;
                     hoverSeg = -1;
-                    hoverSnapSeg = -1;
                     repaint();
                 }
             }
@@ -494,36 +482,29 @@ public class SettingsPanel extends JComponent {
                 boolean hw = p.y >= 58 && (toggleR.contains(p) || wakeRowR.contains(p));
                 boolean hsm = p.y >= 58 && (summonToggleR.contains(p) || summonRowR.contains(p));
                 boolean htr = p.y >= 58 && (targetRingR.contains(p) || targetRingRowR.contains(p));
-                boolean hla = p.y >= 58 && lockActiveAppR.contains(p);
-                boolean has = p.y >= 58 && !hla && (appScopedR.contains(p) || appScopedRowR.contains(p));
                 boolean hmm = p.y >= 58 && manageMemR.contains(p);
                 boolean ham = p.y >= 58 && !hmm && (adaptiveMemR.contains(p) || adaptiveMemRowR.contains(p));
                 boolean hcdp = p.y >= 58 && (cdpR.contains(p) || cdpRowR.contains(p));
+                boolean hlss = p.y >= 58 && (liveShareScreenR.contains(p) || liveShareScreenRowR.contains(p));
                 boolean ha = p.y >= 58 && (autoR.contains(p) || autoRowR.contains(p));
                 boolean hty = p.y >= 58 && (trayR.contains(p) || trayRowR.contains(p));
                 boolean hst = p.y >= 58 && (startupR.contains(p) || startupRowR.contains(p));
                 boolean hqt = p.y >= 58 && quitR.contains(p);
                 int hs = -1;
-                int hss = -1;
                 if (p.y >= 58) {
                     for (int i = 0; i < segR.length; i++) {
                         if (segR[i].contains(p)) { hs = i; break; }
                     }
-                    for (int i = 0; i < snapSegR.length; i++) {
-                        if (snapSegR[i].contains(p)) { hss = i; break; }
-                    }
                 }
                 if (hc != hoverClose || hch != hoverChange || hrl != hoverRefreshLocal || hu != hoverUpdate
                         || hrb != hoverRollback || hw != hoverWake || hsm != hoverSummon || htr != hoverTargetRing
-                        || hla != hoverLockApp || has != hoverAppScoped
-                        || hmm != hoverManageMem || ham != hoverAdaptiveMem || hcdp != hoverCdp
+                        || hmm != hoverManageMem || ham != hoverAdaptiveMem || hcdp != hoverCdp || hlss != hoverLiveShareScreen
                         || ha != hoverAuto || hty != hoverTray || hst != hoverStartup || hqt != hoverQuit
-                        || hs != hoverSeg || hss != hoverSnapSeg) {
+                        || hs != hoverSeg) {
                     hoverClose = hc; hoverChange = hch; hoverRefreshLocal = hrl; hoverUpdate = hu;
                     hoverRollback = hrb; hoverWake = hw; hoverSummon = hsm; hoverTargetRing = htr;
-                    hoverLockApp = hla; hoverAppScoped = has;
-                    hoverManageMem = hmm; hoverAdaptiveMem = ham; hoverCdp = hcdp;
-                    hoverAuto = ha; hoverTray = hty; hoverStartup = hst; hoverQuit = hqt; hoverSeg = hs; hoverSnapSeg = hss;
+                    hoverManageMem = hmm; hoverAdaptiveMem = ham; hoverCdp = hcdp; hoverLiveShareScreen = hlss;
+                    hoverAuto = ha; hoverTray = hty; hoverStartup = hst; hoverQuit = hqt; hoverSeg = hs;
                     repaint();
                 }
                 String tip = null;
@@ -788,12 +769,15 @@ public class SettingsPanel extends JComponent {
         int cLiveY = cVisY + 104 + 8;
         int liveW = 186;
         int liveX = cardX + cardW - 14 - liveW;
-        syncFloatingComp(liveModelCombo, liveX, cLiveY + 26, liveW, 26, h);
-        syncFloatingComp(fastModelCombo, liveX, cLiveY + 58, liveW, 26, h);
-        syncFloatingComp(execModeCombo, liveX, cLiveY + 90, liveW, 26, h);
-        syncFloatingComp(takeoverCombo, liveX, cLiveY + 122, liveW, 26, h);
-        syncFloatingComp(privacyExcludedField, cardX + 16, cLiveY + 258, cardW - 32, 26, h);
-        int cMemY = cLiveY + 304 + 8;
+        syncFloatingComp(fastModelCombo, liveX, cLiveY + 26, liveW, 26, h);
+        syncFloatingComp(takeoverCombo, liveX, cLiveY + 58, liveW, 26, h);
+        syncFloatingComp(privacyExcludedField, cardX + 16, cLiveY + 118, cardW - 32, 26, h);
+        int cProtonLiveY = cLiveY + 156 + 8;
+        int plW = 196;
+        syncFloatingComp(liveVoiceModelCombo, cardX + cardW - 14 - plW, cProtonLiveY + 26, plW, 26, h);
+        syncFloatingComp(fastClickModelCombo, cardX + cardW - 14 - plW, cProtonLiveY + 58, plW, 26, h);
+        syncFloatingComp(guardPolicyCombo, cardX + cardW - 14 - plW, cProtonLiveY + 90, plW, 26, h);
+        int cMemY = cProtonLiveY + 162 + 8;
         int c4y = cMemY + 148 + 8;
         syncFloatingComp(maxStepsCombo, cardX + cardW - 14 - 124, c4y + 156, 124, 26, h);
     }
@@ -848,12 +832,13 @@ public class SettingsPanel extends JComponent {
     void refreshLiveState() {
         syncingLive = true;
         try {
-            appScopedAnim = PrivacyShield.appScopedMode ? 1f : 0f;
-            if (liveModelCombo != null) liveModelCombo.setSelectedIndex(AppState.liveVoiceModelIndex());
+            liveShareScreenAnim = AppState.liveShareScreenOnStart ? 1f : 0f;
             if (fastModelCombo != null) fastModelCombo.setSelectedIndex(AppState.fastDecisionModelIndex());
-            if (execModeCombo != null) execModeCombo.setSelectedIndex(AppState.executionModeIndex());
+            if (fastClickModelCombo != null) fastClickModelCombo.setSelectedIndex(AppState.fastDecisionModelIndex());
+            if (guardPolicyCombo != null) guardPolicyCombo.setSelectedIndex(AppState.defaultGuardPolicyIndex());
             if (takeoverCombo != null) takeoverCombo.setSelectedIndex(AppState.takeoverIndex());
             if (privacyExcludedField != null) privacyExcludedField.setText(PrivacyShield.getExcludedKeywordsCsv());
+            if (liveVoiceModelCombo != null) liveVoiceModelCombo.setSelectedIndex(AppState.liveVoiceModelIndex());
         } finally {
             syncingLive = false;
         }
@@ -1254,77 +1239,51 @@ public class SettingsPanel extends JComponent {
         targetRingR.setBounds(trX, trY, 44, 24);
         drawPillToggle(g2, trX, trY, targetRingAnim, hoverTargetRing);
 
-        // ---- Card 3c2: PROTON LIVE & AUTOPILOT ----
-        int cLiveY = cVisY + cVisH + 8, cLiveH = 304;
+        // ---- Card 3c2: AUTOPILOT & PRIVACY SHIELD ----
+        int cLiveY = cVisY + cVisH + 8, cLiveH = 156;
         drawSubCard(g2, cardX, cLiveY, cardW, cLiveH);
         g2.setFont(Fnt.get(Font.BOLD, 9.5f));
         g2.setColor(Theme.TEXT3);
-        g2.drawString("PROTON LIVE & AUTOPILOT", cardX + 16, cLiveY + 18);
+        g2.drawString("AUTOPILOT & PRIVACY SHIELD", cardX + 16, cLiveY + 18);
 
         g2.setFont(Fnt.get(Font.BOLD, 11f));
         g2.setColor(Theme.TEXT);
-        g2.drawString("Live Voice Model", cardX + 16, cLiveY + 44);
-        g2.drawString("Fast Decision Model", cardX + 16, cLiveY + 76);
-        g2.drawString("Execution Mode", cardX + 16, cLiveY + 108);
-        g2.drawString("Takeover Sensitivity", cardX + 16, cLiveY + 140);
-        g2.drawString("Finger-Snap Sensitivity", cardX + 16, cLiveY + 173);
-
-        int snTotalW = 186, snX = cardX + cardW - 14 - snTotalW, snY = cLiveY + 156, snH = 24;
-        int snEachW = (snTotalW - 8) / 3;
-        for (int i = 0; i < 3; i++) {
-            int sx = snX + i * (snEachW + 4);
-            snapSegR[i].setBounds(sx, snY, snEachW, snH);
-            boolean sel = AppState.snapSensitivity == i;
-            RoundRectangle2D pill = new RoundRectangle2D.Float(sx + 0.5f, snY + 0.5f, snEachW - 1f, snH - 1f, snH, snH);
-            g2.setColor(sel ? Theme.alpha(Theme.ACCENT, 0.22) : (hoverSnapSeg == i ? Theme.BORDER : Theme.SURFACE));
-            g2.fill(pill);
-            g2.setColor(sel ? Theme.ACCENT : (hoverSnapSeg == i ? Theme.TEXT3 : Theme.BORDER));
-            g2.setStroke(new BasicStroke(1f));
-            g2.draw(pill);
-            g2.setFont(Fnt.get(Font.BOLD, 10f));
-            g2.setColor(sel ? Theme.TEXT : Theme.TEXT2);
-            String sl = AppState.SNAP_SENS_LABELS[i];
-            FontMetrics snFm = g2.getFontMetrics();
-            g2.drawString(sl, sx + (snEachW - snFm.stringWidth(sl)) / 2,
-                    snY + (snH + snFm.getAscent() - snFm.getDescent()) / 2);
-        }
+        g2.drawString("Fast Decision Model", cardX + 16, cLiveY + 44);
+        g2.drawString("Takeover Sensitivity", cardX + 16, cLiveY + 76);
 
         g2.setColor(Theme.BORDER);
-        g2.drawLine(cardX + 16, cLiveY + 188, cardX + cardW - 16, cLiveY + 188);
-
-        appScopedRowR.setBounds(cardX + 8, cLiveY + 192, cardW - 16, 44);
-        g2.setFont(Fnt.get(Font.BOLD, 11.5f));
-        g2.setColor(Theme.TEXT);
-        g2.drawString("App-Scoped Private Mode", cardX + 16, cLiveY + 210);
-        g2.setFont(Fnt.get(Font.PLAIN, 10f));
-        g2.setColor(Theme.TEXT2);
-        String scopeSub = PrivacyShield.appScopedMode && !PrivacyShield.scopedAppProc.isEmpty()
-                ? ("Locked to " + PrivacyShield.scopedAppProc) : "Mask all background windows outside active app";
-        g2.drawString(scopeSub, cardX + 16, cLiveY + 225);
-
-        int laW = 74, laH = 22, laX = cardX + cardW - 16 - 44 - 8 - laW, laY = cLiveY + 198;
-        lockActiveAppR.setBounds(laX, laY, laW, laH);
-        RoundRectangle2D laPill = new RoundRectangle2D.Float(laX + 0.5f, laY + 0.5f, laW - 1f, laH - 1f, laH, laH);
-        g2.setColor(hoverLockApp ? Theme.BORDER : Theme.SURFACE);
-        g2.fill(laPill);
-        g2.setColor(hoverLockApp ? Theme.ACCENT : Theme.BORDER);
-        g2.draw(laPill);
-        g2.setFont(Fnt.get(Font.BOLD, 10f));
-        g2.setColor(hoverLockApp ? Theme.TEXT : Theme.BTN_SEC_TEXT);
-        FontMetrics laFm = g2.getFontMetrics();
-        g2.drawString("Lock Active", laX + (laW - laFm.stringWidth("Lock Active")) / 2,
-                laY + (laH + laFm.getAscent() - laFm.getDescent()) / 2);
-
-        int asX = cardX + cardW - 16 - 44, asY = cLiveY + 197;
-        appScopedR.setBounds(asX, asY, 44, 24);
-        drawPillToggle(g2, asX, asY, appScopedAnim, hoverAppScoped);
+        g2.drawLine(cardX + 16, cLiveY + 94, cardX + cardW - 16, cLiveY + 94);
 
         g2.setFont(Fnt.get(Font.BOLD, 10f));
         g2.setColor(Theme.TEXT3);
-        g2.drawString("Privacy Shield Excluded Apps (comma-separated)", cardX + 16, cLiveY + 250);
+        g2.drawString("Privacy Shield Excluded Apps (comma-separated)", cardX + 16, cLiveY + 111);
+
+        // ---- Card 3c3: PROTON LIVE ----
+        int cProtonLiveY = cLiveY + cLiveH + 8, cProtonLiveH = 162;
+        drawSubCard(g2, cardX, cProtonLiveY, cardW, cProtonLiveH);
+        g2.setFont(Fnt.get(Font.BOLD, 9.5f));
+        g2.setColor(Theme.TEXT3);
+        g2.drawString("PROTON LIVE", cardX + 16, cProtonLiveY + 18);
+
+        g2.setFont(Fnt.get(Font.BOLD, 11f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Live Voice Model", cardX + 16, cProtonLiveY + 44);
+        g2.drawString("Fast Clicking Model", cardX + 16, cProtonLiveY + 76);
+        g2.drawString("Default Guard Policy", cardX + 16, cProtonLiveY + 108);
+
+        g2.setColor(Theme.BORDER);
+        g2.drawLine(cardX + 16, cProtonLiveY + 124, cardX + cardW - 16, cProtonLiveY + 124);
+
+        liveShareScreenRowR.setBounds(cardX + 8, cProtonLiveY + 127, cardW - 16, 33);
+        g2.setFont(Fnt.get(Font.BOLD, 11.5f));
+        g2.setColor(Theme.TEXT);
+        g2.drawString("Share Screen on Live Start", cardX + 16, cProtonLiveY + 148);
+        int lssX = cardX + cardW - 16 - 44, lssY = cProtonLiveY + 132;
+        liveShareScreenR.setBounds(lssX, lssY, 44, 24);
+        drawPillToggle(g2, lssX, lssY, liveShareScreenAnim, hoverLiveShareScreen);
 
         // ---- Card 3d: MEMORY & BROWSER ----
-        int cMemY = cLiveY + cLiveH + 8, cMemH = 148;
+        int cMemY = cProtonLiveY + cProtonLiveH + 8, cMemH = 148;
         drawSubCard(g2, cardX, cMemY, cardW, cMemH);
         g2.setFont(Fnt.get(Font.BOLD, 9.5f));
         g2.setColor(Theme.TEXT3);

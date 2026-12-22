@@ -2,7 +2,6 @@ package proton.ai;
 
 import proton.core.*;
 import proton.core.AppState.CompanionAbort;
-import proton.core.AppState.ExecutionMode;
 import proton.core.AppState.LockSource;
 import proton.core.AppState.Prefs;
 import proton.docs.*;
@@ -13,7 +12,6 @@ import proton.automation.HumanCursor.ScreenCoords;
 import proton.automation.RoutineEngine.TriggerMonitor;
 import proton.automation.UiaOcrBridge.ScreenMap;
 import proton.automation.UiaOcrBridge.UiaBridge;
-import proton.live.*;
 
 import javax.swing.*;
 import javax.imageio.IIOImage;
@@ -69,7 +67,6 @@ public final class LineCommandParser {
 
     private final Brain brain;
     private final long runEpoch;
-    private final ExecutionMode mode;
     private final StringBuilder lineBuf = new StringBuilder();
     private final java.util.concurrent.BlockingQueue<String> queue = new java.util.concurrent.LinkedBlockingQueue<>();
     private final CompletableFuture<String> doneFuture = new CompletableFuture<>();
@@ -85,10 +82,9 @@ public final class LineCommandParser {
     private volatile String lastFoundLabel = "";
     private volatile java.util.function.Consumer<String> onStepStatus;
 
-    public LineCommandParser(Brain brain, long runEpoch, ExecutionMode mode) {
+    public LineCommandParser(Brain brain, long runEpoch) {
         this.brain = brain;
         this.runEpoch = runEpoch;
-        this.mode = mode == null ? AppState.executionMode : mode;
         Robot rb = null;
         try { if (!GraphicsEnvironment.isHeadless()) rb = new Robot(); } catch (Throwable ignored) {}
         this.robot = rb;
@@ -164,7 +160,6 @@ public final class LineCommandParser {
         } catch (Throwable t) {
             lastError = String.valueOf(t.getMessage());
         } finally {
-            AppState.driveInputWatchActive = false;
             ACTIVE_PARSERS.remove(this);
             String res = !summaryText.isEmpty() ? summaryText
                     : (!lastError.isEmpty() ? lastError : "Completed.");
@@ -215,10 +210,8 @@ public final class LineCommandParser {
         if (!AppState.isEpochCurrent(runEpoch)) return true;
         ParsedCmd cmd = parseLine(rawLine);
         if (cmd == null) return false;
-        if (mode == ExecutionMode.DRIVE) AppState.driveInputWatchActive = true;
 
         try {
-            if (mode == ExecutionMode.DRIVE) AppState.checkDriveTakeover(runEpoch);
             GlobalHotkeyHook.WindowContext fg = GlobalHotkeyHook.getActiveWindowContext();
             String fgTitle = fg != null ? fg.windowTitle : "";
             String targetForSafety = cmd.args.isEmpty() ? "" : String.join(" ", cmd.args);
@@ -293,27 +286,14 @@ public final class LineCommandParser {
                     String tag = cmd.arg(0).replace("[", "").replace("]", "");
                     UiaBridge.UiaElement el = UiaBridge.resolveByTagOrId(tag);
                     String lbl = el != null && !el.name.isEmpty() ? el.name : ("#" + tag);
-                    int tx = el != null ? el.cx : (lastFoundX > 0 ? lastFoundX : 400);
-                    int ty = el != null ? el.cy : (lastFoundY > 0 ? lastFoundY : 300);
 
-                    if (mode == ExecutionMode.DRY_RUN) {
-                        if (Brain.uiBridge != null) Brain.uiBridge.showDryRunPreview(tx, ty, "[DRY-RUN] Click \"" + Brain.shortLabel(lbl) + "\"");
-                        emitHud("[DRY-RUN] Click \"" + Brain.shortLabel(lbl) + "\"");
+                    emitHud("Invoke \"" + Brain.shortLabel(lbl) + "\"");
+                    if (UiaBridge.invokeElement(tag)) {
+                        if ((Brain.uiBridge != null && Brain.uiBridge.isTargetRingEnabled()) && el != null) {
+                            Brain.uiBridge.flashBeforeClick(el.cx, el.cy, LockSource.UIA_OCR, "Invoked \"" + Brain.shortLabel(lbl) + "\"");
+                        }
+                        waitAfterNavigationBarrier(fgTitle);
                         return false;
-                    }
-                    if (mode == ExecutionMode.BACKGROUND) {
-                        emitHud("BG Invoke \"" + Brain.shortLabel(lbl) + "\"");
-                        if (UiaBridge.invokeElement(tag)) {
-                            if ((Brain.uiBridge != null && Brain.uiBridge.isTargetRingEnabled()) && el != null) {
-                                if (Brain.uiBridge != null) Brain.uiBridge.flashBeforeClick(el.cx, el.cy, LockSource.UIA_OCR, "Invoked \"" + Brain.shortLabel(lbl) + "\"");
-                            }
-                            waitAfterNavigationBarrier(fgTitle);
-                            return false;
-                        }
-                        if (!AppState.allowDriveFallback || el == null) {
-                            lastError = "No UIA InvokePattern for [" + tag + "] and Drive fallback disabled.";
-                            return false;
-                        }
                     }
                     if (el != null && robot != null) {
                         HumanCursor.moveAndClick(robot, el.cx, el.cy, HumanCursor.ClickType.LEFT,
@@ -326,51 +306,29 @@ public final class LineCommandParser {
                 case "cdp_click": {
                     int cid = cmd.intArg(0, lastFoundCdpId);
                     if (cid <= 0) return false;
-                    if (mode == ExecutionMode.DRY_RUN) {
-                        Rectangle scr = ScreenCoords.primaryLogicalBounds();
-                        if (Brain.uiBridge != null) Brain.uiBridge.showDryRunPreview(scr.x + scr.width / 2, scr.y + scr.height / 2, "[DRY-RUN] CDP Click #" + cid);
-                        emitHud("[DRY-RUN] CDP Click #" + cid);
-                        return false;
-                    }
                     emitHud("CDP Click #" + cid);
                     if (CdpBrowserKit.ensureConnected(brain)) {
                         CdpBrowserKit.click(cid);
-                        ScreenStreamKit.notifyActionSettled();
                     }
                     return false;
                 }
                 case "cdp_type": {
                     int cid = cmd.intArg(0, lastFoundCdpId);
                     String txt = cmd.args.size() >= 2 ? cmd.arg(1) : cmd.arg(0);
-                    if (mode == ExecutionMode.DRY_RUN) {
-                        Rectangle scr = ScreenCoords.primaryLogicalBounds();
-                        if (Brain.uiBridge != null) Brain.uiBridge.showDryRunPreview(scr.x + scr.width / 2, scr.y + scr.height / 2, "[DRY-RUN] Type \"" + Brain.shortLabel(txt) + "\"");
-                        emitHud("[DRY-RUN] Type \"" + Brain.shortLabel(txt) + "\"");
-                        return false;
-                    }
                     if (cid > 0 && CdpBrowserKit.ensureConnected(brain)) {
                         emitHud("CDP Type \"" + Brain.shortLabel(txt) + "\"");
                         CdpBrowserKit.type(cid, txt, false);
-                        ScreenStreamKit.notifyActionSettled();
                     }
                     return false;
                 }
                 case "cdp_nav": {
                     String url = cmd.arg(0);
                     if (url.isEmpty()) return false;
-                    if (mode == ExecutionMode.DRY_RUN) {
-                        Rectangle scr = ScreenCoords.primaryLogicalBounds();
-                        if (Brain.uiBridge != null) Brain.uiBridge.showDryRunPreview(scr.x + scr.width / 2, scr.y + 80, "[DRY-RUN] Navigate " + Brain.shortLabel(url));
-                        emitHud("[DRY-RUN] Navigate " + Brain.shortLabel(url));
-                        return false;
-                    }
                     emitHud("Navigating to " + Brain.shortLabel(url));
                     if (CdpBrowserKit.ensureConnected(brain)) {
                         CdpBrowserKit.navigate(url);
-                        ScreenStreamKit.notifyActionSettled();
                     } else if (brain != null) {
                         brain.actOpenUrl(url);
-                        ScreenStreamKit.notifyActionSettled();
                     }
                     return false;
                 }
@@ -382,20 +340,11 @@ public final class LineCommandParser {
                     int[] pt = ScreenCoords.normalized999ToLogical(nx, ny, Brain.virtualBounds());
                     HumanCursor.ClickType ctype = "double_click".equals(cmd.verb) ? HumanCursor.ClickType.DOUBLE
                             : ("right_click".equals(cmd.verb) ? HumanCursor.ClickType.RIGHT : HumanCursor.ClickType.LEFT);
-                    if (mode == ExecutionMode.DRY_RUN) {
-                        if (Brain.uiBridge != null) Brain.uiBridge.showDryRunPreview(pt[0], pt[1], "[DRY-RUN] " + cmd.verb + " (" + pt[0] + "," + pt[1] + ")");
-                        emitHud("[DRY-RUN] " + cmd.verb);
-                        return false;
-                    }
-                    if (mode == ExecutionMode.BACKGROUND && lastFoundUia != null && ctype == HumanCursor.ClickType.LEFT) {
+                    if (lastFoundUia != null && ctype == HumanCursor.ClickType.LEFT) {
                         if (UiaBridge.invokeElement(lastFoundUia.tag)) {
                             waitAfterNavigationBarrier(fgTitle);
                             return false;
                         }
-                    }
-                    if (mode == ExecutionMode.BACKGROUND && !AppState.allowDriveFallback) {
-                        lastError = "Background mode blocked physical mouse click.";
-                        return false;
                     }
                     if (robot != null) {
                         HumanCursor.moveAndClick(robot, pt[0], pt[1], ctype,
@@ -407,33 +356,17 @@ public final class LineCommandParser {
                 }
                 case "type": {
                     String txt = cmd.arg(0);
-                    if (mode == ExecutionMode.DRY_RUN) {
-                        int tx = lastFoundX > 0 ? lastFoundX : ScreenCoords.primaryLogicalBounds().width / 2;
-                        int ty = lastFoundY > 0 ? lastFoundY : ScreenCoords.primaryLogicalBounds().height / 2;
-                        if (Brain.uiBridge != null) Brain.uiBridge.showDryRunPreview(tx, ty, "[DRY-RUN] Type \"" + Brain.shortLabel(txt) + "\"");
-                        emitHud("[DRY-RUN] Type \"" + Brain.shortLabel(txt) + "\"");
+                    if (lastFoundCdpId > 0 && CdpBrowserKit.hasAttachedSession()) {
+                        CdpBrowserKit.type(lastFoundCdpId, txt, false);
                         return false;
                     }
-                    if (mode == ExecutionMode.BACKGROUND) {
-                        if (lastFoundCdpId > 0 && CdpBrowserKit.hasAttachedSession()) {
-                            CdpBrowserKit.type(lastFoundCdpId, txt, false);
-                            ScreenStreamKit.notifyActionSettled();
-                            return false;
-                        }
-                        if (lastFoundUia != null && UiaBridge.setValueElement(lastFoundUia.tag, txt)) {
-                            ScreenStreamKit.notifyActionSettled();
-                            return false;
-                        }
-                        if (!AppState.allowDriveFallback) {
-                            lastError = "Background mode could not SetValue directly.";
-                            return false;
-                        }
+                    if (lastFoundUia != null && UiaBridge.setValueElement(lastFoundUia.tag, txt)) {
+                        return false;
                     }
                     if (brain != null && robot != null) {
                         emitHud("Typing \"" + Brain.shortLabel(txt) + "\"");
                         AppState.isInjectingKeys = true;
                         try { brain.actTypeFast(robot, txt); } finally { AppState.isInjectingKeys = false; }
-                        ScreenStreamKit.notifyActionSettled();
                     }
                     return false;
                 }
@@ -441,12 +374,6 @@ public final class LineCommandParser {
                 case "hotkey": {
                     String combo = cmd.arg(0);
                     if (combo.isEmpty()) return false;
-                    if (mode == ExecutionMode.DRY_RUN) {
-                        Rectangle scr = ScreenCoords.primaryLogicalBounds();
-                        if (Brain.uiBridge != null) Brain.uiBridge.showDryRunPreview(scr.x + scr.width / 2, scr.y + scr.height / 2, "[DRY-RUN] Press " + combo);
-                        emitHud("[DRY-RUN] Press " + combo);
-                        return false;
-                    }
                     if (brain != null && robot != null) {
                         emitHud("Pressing " + combo);
                         AppState.isInjectingKeys = true;
@@ -456,7 +383,6 @@ public final class LineCommandParser {
                         } finally {
                             AppState.isInjectingKeys = false;
                         }
-                        ScreenStreamKit.notifyActionSettled();
                     }
                     return false;
                 }
@@ -464,17 +390,11 @@ public final class LineCommandParser {
                     String dir = cmd.arg(0).toLowerCase(Locale.ROOT);
                     int amt = Math.max(1, Math.min(20, cmd.intArg(1, 5)));
                     int signed = "up".equals(dir) ? -amt : amt;
-                    if (mode == ExecutionMode.DRY_RUN) {
-                        Rectangle scr = ScreenCoords.primaryLogicalBounds();
-                        if (Brain.uiBridge != null) Brain.uiBridge.showDryRunPreview(scr.x + scr.width / 2, scr.y + scr.height / 2, "[DRY-RUN] Scroll " + dir + " " + amt);
-                        return false;
-                    }
-                    if (mode == ExecutionMode.BACKGROUND && CdpBrowserKit.hasAttachedSession()) {
+                    if (CdpBrowserKit.hasAttachedSession()) {
                         CdpBrowserKit.scroll(signed * 90);
                     } else if (brain != null && robot != null) {
                         brain.smoothScroll(robot, signed);
                     }
-                    ScreenStreamKit.notifyActionSettled();
                     return false;
                 }
                 case "wait": {
@@ -505,18 +425,16 @@ public final class LineCommandParser {
 
     private void waitAfterNavigationBarrier(String prevTitle) throws CompanionAbort {
         if (!AppState.isEpochCurrent(runEpoch)) throw new CompanionAbort();
-        if (brain != null && mode != ExecutionMode.DRY_RUN) {
+        if (brain != null) {
             AppWaiter.waitForReady(brain, "window", 2600L, prevTitle == null ? "" : prevTitle);
         }
-        ScreenStreamKit.notifyActionSettled();
     }
 
     public static String runStreamingGoal(Brain brain, String goal, String extraContext,
                                    java.util.function.Consumer<String> onStatus) {
         if (brain == null || goal == null || goal.trim().isEmpty()) return "No goal provided.";
         long epoch = AppState.beginEpoch();
-        ExecutionMode mode = AppState.executionMode;
-        LineCommandParser parser = new LineCommandParser(brain, epoch, mode);
+        LineCommandParser parser = new LineCommandParser(brain, epoch);
         parser.setOnStepStatus(onStatus);
 
         UiaBridge.UiaSnapshot snap = UiaBridge.scanActiveWindow();

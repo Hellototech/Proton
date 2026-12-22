@@ -2,7 +2,6 @@ package proton.ai;
 
 import proton.core.*;
 import proton.core.AppState.CompanionAbort;
-import proton.core.AppState.ExecutionMode;
 import proton.core.AppState.LockSource;
 import proton.core.AppState.Prefs;
 import proton.docs.*;
@@ -13,7 +12,6 @@ import proton.automation.HumanCursor.ScreenCoords;
 import proton.automation.RoutineEngine.TriggerMonitor;
 import proton.automation.UiaOcrBridge.ScreenMap;
 import proton.automation.UiaOcrBridge.UiaBridge;
-import proton.live.*;
 
 import javax.swing.*;
 import javax.imageio.IIOImage;

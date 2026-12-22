@@ -2,7 +2,6 @@ package proton.ai;
 
 import proton.core.*;
 import proton.core.AppState.CompanionAbort;
-import proton.core.AppState.ExecutionMode;
 import proton.core.AppState.LockSource;
 import proton.core.AppState.Prefs;
 import proton.docs.*;
@@ -13,7 +12,6 @@ import proton.automation.HumanCursor.ScreenCoords;
 import proton.automation.RoutineEngine.TriggerMonitor;
 import proton.automation.UiaOcrBridge.ScreenMap;
 import proton.automation.UiaOcrBridge.UiaBridge;
-import proton.live.*;
 
 import javax.swing.*;
 import javax.imageio.IIOImage;
@@ -94,7 +92,6 @@ public class Brain {
         void showApprovalDialog(String name, String title, String desc, List<String> risks,
                                 String code, Runnable onApprove, Runnable onDeny);
         void closeApprovalDialog(String name);
-        void showDryRunPreview(int x, int y, String tag);
         void flashBeforeClick(int x, int y, LockSource source, String actionTag);
         boolean isTargetRingEnabled();
         Color memoryRingColor();
@@ -5690,15 +5687,6 @@ public class Brain {
 
     public void actTypeFast(Robot r, String text) throws Exception {
         if (text == null || text.isEmpty()) return;
-        if (AppState.executionMode == ExecutionMode.DRY_RUN) {
-            Point p = null;
-            try { PointerInfo pi = MouseInfo.getPointerInfo(); if (pi != null) p = pi.getLocation(); } catch (Throwable ignored) {}
-            Rectangle vb = virtualBounds();
-            int px = p != null ? p.x : (vb.x + vb.width / 2);
-            int py = p != null ? p.y : (vb.y + vb.height / 2);
-            if (uiBridge != null) uiBridge.showDryRunPreview(px, py, "[DRY-RUN] Type \"" + shortStr(text) + "\"");
-            return;
-        }
         Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
         Thread.sleep(60);
         Robot rb = r != null ? r : new Robot();
@@ -5722,11 +5710,6 @@ public class Brain {
     public String actPress(Robot r, String key) throws Exception {
         int c = keyCode(key);
         if (c == 0) return "unknown key: " + key;
-        if (AppState.executionMode == ExecutionMode.DRY_RUN) {
-            Rectangle vb = virtualBounds();
-            if (uiBridge != null) uiBridge.showDryRunPreview(vb.x + vb.width / 2, vb.y + vb.height / 2, "[DRY-RUN] Press " + key);
-            return "[DRY-RUN] press " + key;
-        }
         Robot rb = r != null ? r : new Robot();
         AppState.isInjectingKeys = true;
         try {
@@ -5748,11 +5731,6 @@ public class Brain {
         for (int i = 0; i < parts.length; i++) {
             codes[i] = keyCode(parts[i].trim());
             if (codes[i] == 0) return "unknown key: " + parts[i];
-        }
-        if (AppState.executionMode == ExecutionMode.DRY_RUN) {
-            Rectangle vb = virtualBounds();
-            if (uiBridge != null) uiBridge.showDryRunPreview(vb.x + vb.width / 2, vb.y + vb.height / 2, "[DRY-RUN] Hotkey " + combo);
-            return "[DRY-RUN] hotkey " + combo;
         }
         Robot rb = r != null ? r : new Robot();
         AppState.isInjectingKeys = true;

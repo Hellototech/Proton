@@ -12,12 +12,10 @@ import java.util.Map;
 import proton.ai.Brain;
 import proton.automation.UiaOcrBridge.UiaBridge;
 import proton.core.AppState;
-import proton.core.AppState.ExecutionMode;
 import proton.core.AppState.Prefs;
 import proton.core.MiniWebSocket;
 import proton.core.NetKit;
 import proton.core.SafetyGate;
-import proton.ui.TargetRingOverlay;
 
 public final class CdpBrowserKit {
     public static volatile boolean enabled = Prefs.getBool("browser.cdp", true);
@@ -210,11 +208,6 @@ public final class CdpBrowserKit {
         long ep = AppState.activeRunEpoch.get();
         SafetyGate.Verdict sgv = SafetyGate.evaluate("cdp_navigate", url, "");
         if (sgv.isBlocked()) throw new IOException(sgv.reason);
-        if (AppState.executionMode == ExecutionMode.DRY_RUN) {
-            Rectangle vb = AppState.virtualBounds();
-            TargetRingOverlay.showDryRunPreview(vb.x + vb.width / 2, vb.y + 84, "[DRY-RUN] Navigate " + AppState.shortStr(url));
-            return "[DRY-RUN] " + url;
-        }
         MiniWebSocket cur = ws;
         if (cur == null || !cur.isOpen()) throw new IOException("CDP not connected");
         String target = url == null ? "" : url.trim();
@@ -300,11 +293,6 @@ public final class CdpBrowserKit {
         String elLbl = AppState.sv(((Map<?, ?>) info).get("lbl"));
         SafetyGate.Verdict sgv = SafetyGate.evaluate("cdp_click", elLbl + " #" + id, "");
         if (sgv.isBlocked()) throw new IOException(sgv.reason);
-        if (AppState.executionMode == ExecutionMode.DRY_RUN) {
-            Rectangle vb = AppState.virtualBounds();
-            TargetRingOverlay.showDryRunPreview(vb.x + vb.width / 2, vb.y + vb.height / 2, "[DRY-RUN] CDP Click \"" + AppState.shortStr(elLbl.isEmpty() ? ("#" + id) : elLbl) + "\"");
-            return true;
-        }
         double x = ((Map<?, ?>) info).get("x") instanceof Number ? ((Number) ((Map<?, ?>) info).get("x")).doubleValue() : -1;
         double y = ((Map<?, ?>) info).get("y") instanceof Number ? ((Number) ((Map<?, ?>) info).get("y")).doubleValue() : -1;
         Thread.sleep(90);
@@ -334,11 +322,6 @@ public final class CdpBrowserKit {
         long ep = AppState.activeRunEpoch.get();
         SafetyGate.Verdict sgv = SafetyGate.evaluate("cdp_type", text + " #" + id, "");
         if (sgv.isBlocked()) throw new IOException(sgv.reason);
-        if (AppState.executionMode == ExecutionMode.DRY_RUN) {
-            Rectangle vb = AppState.virtualBounds();
-            TargetRingOverlay.showDryRunPreview(vb.x + vb.width / 2, vb.y + vb.height / 2, "[DRY-RUN] CDP Type \"" + AppState.shortStr(text) + "\"");
-            return true;
-        }
         MiniWebSocket cur = ws;
         if (cur == null || !cur.isOpen()) throw new IOException("CDP not connected");
         if (!AppState.isEpochCurrent(ep)) throw new IOException("Aborted (stale epoch)");

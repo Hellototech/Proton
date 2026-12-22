@@ -26,9 +26,8 @@ public final class GlobalHotkeyHook {
     private static volatile boolean running = false;
     private static volatile boolean shutdownHookAdded = false;
     private static volatile Consumer<WindowContext> triggerCb;
-    private static volatile Consumer<WindowContext> liveTriggerCb;
+    private static volatile Runnable liveTriggerCb;
     private static volatile Runnable statusCb;
-    private static volatile long lastPhysKeyAbortAt = 0L;
     private static final Object LOCK = new Object();
 
     private static volatile WindowContext fgCache = new WindowContext("", "", 0L);
@@ -135,12 +134,17 @@ public final class GlobalHotkeyHook {
         if (r != null) r.run();
     }
 
-    public static void setLiveTriggerHandler(Consumer<WindowContext> onLiveTriggered) {
+    public static void setLiveHotkeyHandler(Runnable onLiveTriggered) {
         liveTriggerCb = onLiveTriggered;
     }
 
     public static void start(Consumer<WindowContext> onTriggered, Runnable onStatusChanged) {
+        start(onTriggered, liveTriggerCb, onStatusChanged);
+    }
+
+    public static void start(Consumer<WindowContext> onTriggered, Runnable onLiveTriggered, Runnable onStatusChanged) {
         triggerCb = onTriggered;
+        if (onLiveTriggered != null) liveTriggerCb = onLiveTriggered;
         statusCb = onStatusChanged;
         if (!shutdownHookAdded) {
             shutdownHookAdded = true;
@@ -222,6 +226,11 @@ public final class GlobalHotkeyHook {
                     System.out.println("[proton] global quick-summon unavailable (hotkey claimed by another app)");
                     notifyStatus();
                     break;
+                } else if (trim.startsWith("LIVE_REGISTERED|")) {
+                    System.out.println("[proton] global live hotkey active: " + trim.substring("LIVE_REGISTERED|".length()).trim());
+                } else if (trim.startsWith("LIVE_HOTKEY|")) {
+                    Runnable lcb = liveTriggerCb;
+                    if (lcb != null) lcb.run();
                 } else if (trim.startsWith("HOTKEY|")) {
                     String[] parts = trim.split("\\|", 3);
                     String proc = parts.length > 1 ? parts[1].trim() : "";
@@ -230,24 +239,8 @@ public final class GlobalHotkeyHook {
                     fgCache = wc;
                     Consumer<WindowContext> cb = triggerCb;
                     if (cb != null && enabled) cb.accept(wc);
-                } else if (trim.startsWith("LIVE_HOTKEY|")) {
-                    String[] parts = trim.split("\\|", 3);
-                    String proc = parts.length > 1 ? parts[1].trim() : "";
-                    String title = parts.length > 2 ? parts[2].trim() : "";
-                    WindowContext wc = new WindowContext(proc, title, System.currentTimeMillis());
-                    fgCache = wc;
-                    Consumer<WindowContext> lcb = liveTriggerCb;
-                    if (lcb != null) lcb.accept(wc);
                 } else if ("DOUBLE_ESC".equals(trim)) {
                     AppState.abortAndPurge("Stopped (Double-Esc)");
-                } else if (trim.startsWith("PHYS_KEY|")) {
-                    if (AppState.driveInputWatchActive && !AppState.isInjectingKeys) {
-                        long now = System.currentTimeMillis();
-                        if (now - lastPhysKeyAbortAt > 350L) {
-                            lastPhysKeyAbortAt = now;
-                            AppState.abortAndPurge("User takeover");
-                        }
-                    }
                 }
             }
         } catch (Throwable ignored) {}
@@ -377,7 +370,9 @@ public final class GlobalHotkeyHook {
             + "        else { Console.Out.WriteLine(\"FAILED|Unavailable\"); Console.Out.Flush(); }\n"
             + "      }\n"
             + "    }\n"
-            + "    RegisterHotKey(IntPtr.Zero, 2, 0x0001 | 0x0004 | 0x4000, 0x20);\n"
+            + "    if (RegisterHotKey(IntPtr.Zero, 2, 0x0001u | 0x0004u | 0x4000u, 0x20u)) {\n"
+            + "      Console.Out.WriteLine(\"LIVE_REGISTERED|Alt+Shift+Space\"); Console.Out.Flush();\n"
+            + "    }\n"
             + "    _proc = HookCallback;\n"
             + "    using (var curProc = Process.GetCurrentProcess())\n"
             + "    using (var curMod = curProc.MainModule) {\n"
@@ -389,14 +384,18 @@ public final class GlobalHotkeyHook {
             + "      while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) {\n"
             + "        if (msg.message == 0x0312) {\n"
             + "          int hkId = (int)msg.wParam;\n"
+            + "          if (hkId == 2) {\n"
+            + "            Console.Out.WriteLine(\"LIVE_HOTKEY|Alt+Shift+Space\");\n"
+            + "            Console.Out.Flush();\n"
+            + "            continue;\n"
+            + "          }\n"
             + "          IntPtr fg = GetForegroundWindow();\n"
             + "          StringBuilder sb = new StringBuilder(512);\n"
             + "          if (fg != IntPtr.Zero) GetWindowText(fg, sb, 512);\n"
             + "          uint pid = 0; if (fg != IntPtr.Zero) GetWindowThreadProcessId(fg, out pid);\n"
             + "          string proc = \"\"; try { if (pid > 0) proc = Process.GetProcessById((int)pid).ProcessName; } catch {}\n"
             + "          string title = sb.ToString().Replace('\\r', ' ').Replace('\\n', ' ');\n"
-            + "          string prefix = (hkId == 2) ? \"LIVE_HOTKEY|\" : \"HOTKEY|\";\n"
-            + "          Console.Out.WriteLine(prefix + proc.Replace('\\r', ' ').Replace('\\n', ' ') + \"|\" + title);\n"
+            + "          Console.Out.WriteLine(\"HOTKEY|\" + proc.Replace('\\r', ' ').Replace('\\n', ' ') + \"|\" + title);\n"
             + "          Console.Out.Flush();\n"
             + "        } else if (msg.message == 0x0113) {\n"
             + "          try { Process.GetProcessById(parentPid); } catch { break; }\n"

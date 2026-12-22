@@ -52,8 +52,6 @@ public final class PrivacyShield {
 
     public interface HostBridge {
         String[] getActiveWindowProcAndTitle();
-        boolean isScreenOff();
-        boolean isStreamAppScoped();
         String prettyProcessName(String proc);
         String shortLabel(String title);
         Rectangle primaryLogicalBounds();
@@ -107,9 +105,10 @@ public final class PrivacyShield {
             }
             saveConfig();
         }
-        appScopedMode = "true".equalsIgnoreCase(p.getProperty("appScopedMode", "false").trim());
-        scopedAppProc = p.getProperty("scopedAppProc", "").trim();
-        scopedAppTitle = p.getProperty("scopedAppTitle", "").trim();
+        // App-Scoped blocking removed: always start unlocked (excluded windows remain protected).
+        appScopedMode = false;
+        scopedAppProc = "";
+        scopedAppTitle = "";
     }
 
     public static synchronized void saveConfig() {
@@ -159,11 +158,10 @@ public final class PrivacyShield {
     }
 
     public static void setAppScopedMode(boolean enabled, String procName, String title) {
-        appScopedMode = enabled;
-        if (enabled) {
-            if (procName != null && !procName.trim().isEmpty()) scopedAppProc = procName.trim();
-            if (title != null && !title.trim().isEmpty()) scopedAppTitle = title.trim();
-        }
+        // Keep API for compatibility, never enable app-scoped window blocking.
+        appScopedMode = false;
+        scopedAppProc = "";
+        scopedAppTitle = "";
         saveConfig();
     }
 
@@ -201,7 +199,7 @@ public final class PrivacyShield {
 
     public static boolean isProtonOwnWindow(String procName, String windowTitle) {
         String t = windowTitle == null ? "" : windowTitle.toLowerCase(Locale.ROOT);
-        return t.contains("proton ai") || t.contains("proton live") || t.contains("proton ide");
+        return t.contains("proton ai") || t.contains("proton ide");
     }
 
     public static boolean isShellOrSystemWindow(String procName, String windowTitle) {
@@ -225,8 +223,7 @@ public final class PrivacyShield {
 
     public static String captureModeLabel() {
         HostBridge hb = hostBridge;
-        if (hb != null && hb.isScreenOff()) return "Screen Off";
-        if (appScopedMode || (hb != null && hb.isStreamAppScoped())) {
+        if (appScopedMode) {
             String app;
             if (scopedAppProc != null && !scopedAppProc.isEmpty()) {
                 app = hb != null ? hb.prettyProcessName(scopedAppProc) : scopedAppProc;

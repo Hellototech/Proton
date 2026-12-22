@@ -77,15 +77,17 @@ public final class MiniWebSocket implements Closeable {
             SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
                     .createSocket(plain, host, port, true);
             SSLParameters params = ssl.getSSLParameters();
-            if (!host.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) {
+            if (!host.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$") && !host.contains(":")) {
                 params.setServerNames(Collections.singletonList(new SNIHostName(host)));
             }
             params.setEndpointIdentificationAlgorithm("HTTPS");
             ssl.setSSLParameters(params);
             ssl.setTcpNoDelay(true);
+            ssl.setSoTimeout(Math.max(3000, connectTimeoutMs));
             ssl.startHandshake();
             sock = ssl;
         } else {
+            plain.setSoTimeout(Math.max(3000, connectTimeoutMs));
             sock = plain;
         }
         this.socket = sock;
@@ -110,9 +112,11 @@ public final class MiniWebSocket implements Closeable {
             String[] hdrLines = hdrBlock.split("\r\n");
             String statusLine = hdrLines.length > 0 ? hdrLines[0].trim() : "EOF";
             if (!statusLine.matches("^HTTP/\\S+\\s+101(?:\\s.*|$)")) {
-                System.out.println("[proton] ws handshake failed: " + statusLine);
-                closeQuiet(1002, statusLine);
-                throw new IOException("WebSocket handshake rejected: " + statusLine);
+                String bodySnippet = readHttpErrorBodySnippet(sock, in, hdrLines);
+                String errSummary = bodySnippet.isEmpty() ? statusLine : (statusLine + " | " + bodySnippet);
+                System.out.println("[proton] ws handshake failed: " + errSummary);
+                closeQuiet(1002, errSummary);
+                throw new IOException("WebSocket handshake rejected: " + errSummary);
             }
             String expectedAccept = computeAcceptKey(wsKey);
             String actualAccept = null;
@@ -129,6 +133,7 @@ public final class MiniWebSocket implements Closeable {
                 closeQuiet(1002, "Invalid Sec-WebSocket-Accept");
                 throw new IOException("Invalid Sec-WebSocket-Accept from endpoint");
             }
+            sock.setSoTimeout(0);
         } catch (IOException ioe) {
             try { sock.close(); } catch (Throwable ignored) {}
             throw ioe;
@@ -164,12 +169,58 @@ public final class MiniWebSocket implements Closeable {
         return new String(buf.toByteArray(), StandardCharsets.ISO_8859_1);
     }
 
+    private static String readHttpErrorBodySnippet(Socket sock, InputStream in, String[] hdrLines) {
+        try {
+            int contentLen = -1;
+            for (int i = 1; i < hdrLines.length; i++) {
+                int col = hdrLines[i].indexOf(':');
+                if (col > 0 && "content-length".equalsIgnoreCase(hdrLines[i].substring(0, col).trim())) {
+                    try {
+                        contentLen = Integer.parseInt(hdrLines[i].substring(col + 1).trim());
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+            int maxRead = contentLen >= 0 ? Math.min(contentLen, 512) : 512;
+            if (maxRead <= 0) return "";
+            sock.setSoTimeout(450);
+            byte[] buf = new byte[maxRead];
+            int total = 0;
+            while (total < maxRead) {
+                int n = in.read(buf, total, maxRead - total);
+                if (n <= 0) break;
+                total += n;
+            }
+            if (total <= 0) return "";
+            return new String(buf, 0, total, StandardCharsets.UTF_8)
+                    .replaceAll("\\s+", " ")
+                    .trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
     public boolean isOpen() {
         return open && !socket.isClosed();
     }
 
     public void sendText(String text) throws IOException {
-        writeFrame(0x1, text.getBytes(StandardCharsets.UTF_8));
+        writeFrame(0x1, (text == null ? "" : text).getBytes(StandardCharsets.UTF_8));
+    }
+
+    public void sendPong(byte[] payload) throws IOException {
+        writeFrame(0xA, payload == null ? new byte[0] : payload);
+    }
+
+    public void sendClose(int code, String reason) throws IOException {
+        byte[] reasonBytes = (reason == null || reason.isEmpty())
+                ? new byte[0]
+                : reason.getBytes(StandardCharsets.UTF_8);
+        int maxReason = Math.min(reasonBytes.length, 123);
+        byte[] payload = new byte[2 + maxReason];
+        payload[0] = (byte) ((code >>> 8) & 0xFF);
+        payload[1] = (byte) (code & 0xFF);
+        if (maxReason > 0) System.arraycopy(reasonBytes, 0, payload, 2, maxReason);
+        writeFrame(0x8, payload);
     }
 
     public String sendCdp(String method, String paramsJson, long timeoutMs) throws Exception {
@@ -217,13 +268,17 @@ public final class MiniWebSocket implements Closeable {
 
     private static byte[] readExact(InputStream in, int len) throws IOException {
         byte[] buf = new byte[len];
-        int off = 0;
-        while (off < len) {
-            int n = in.read(buf, off, len - off);
-            if (n < 0) throw new EOFException("WebSocket EOF");
-            off += n;
-        }
+        readFully(in, buf, 0, len);
         return buf;
+    }
+
+    private static void readFully(InputStream in, byte[] buf, int off, int len) throws IOException {
+        int total = 0;
+        while (total < len) {
+            int n = in.read(buf, off + total, len - total);
+            if (n < 0) throw new EOFException("WebSocket EOF");
+            total += n;
+        }
     }
 
     private void readLoop() {
@@ -267,12 +322,13 @@ public final class MiniWebSocket implements Closeable {
                             closeReason = new String(payload, 2, payload.length - 2, StandardCharsets.UTF_8);
                         }
                     }
+                    System.out.println("[proton] ws close (" + closeCode + "): " + closeReason);
                     if (!closing) {
-                        try { writeFrame(0x8, new byte[0]); } catch (Throwable ignored) {}
+                        try { sendClose(closeCode, ""); } catch (Throwable ignored) {}
                     }
                     break;
-                } else if (opcode == 0x9) { // PING -> PONG
-                    try { writeFrame(0xA, payload); } catch (Throwable ignored) {}
+                } else if (opcode == 0x9) { // PING -> masked PONG
+                    try { sendPong(payload); } catch (Throwable ignored) {}
                     continue;
                 } else if (opcode == 0xA) { // PONG
                     continue;
@@ -285,6 +341,12 @@ public final class MiniWebSocket implements Closeable {
                         fragOpcode = opcode;
                         fragBuf.reset();
                         fragBuf.write(payload);
+                        if (fin) {
+                            String msg = new String(fragBuf.toByteArray(), StandardCharsets.UTF_8);
+                            fragBuf.reset();
+                            fragOpcode = -1;
+                            dispatchText(msg);
+                        }
                     }
                 } else if (opcode == 0x0 && fragOpcode != -1) {
                     fragBuf.write(payload);
@@ -348,7 +410,7 @@ public final class MiniWebSocket implements Closeable {
     public void close() {
         closing = true;
         if (open) {
-            try { writeFrame(0x8, new byte[0]); } catch (Throwable ignored) {}
+            try { sendClose(1000, "closed"); } catch (Throwable ignored) {}
         }
         closeQuiet(1000, "closed");
     }

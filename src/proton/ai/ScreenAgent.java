@@ -2,7 +2,6 @@ package proton.ai;
 
 import proton.core.*;
 import proton.core.AppState.CompanionAbort;
-import proton.core.AppState.ExecutionMode;
 import proton.core.AppState.LockSource;
 import proton.core.AppState.Prefs;
 import proton.docs.*;
@@ -13,7 +12,6 @@ import proton.automation.HumanCursor.ScreenCoords;
 import proton.automation.RoutineEngine.TriggerMonitor;
 import proton.automation.UiaOcrBridge.ScreenMap;
 import proton.automation.UiaOcrBridge.UiaBridge;
-import proton.live.*;
 
 import javax.swing.*;
 import javax.imageio.IIOImage;
@@ -653,25 +651,16 @@ public final class ScreenAgent {
                     if (sgv.needsConfirm() && !SafetyGate.requestApproval(brain, sgv.reason, AppState.activeRunEpoch.get())) {
                         throw new CompanionAbort();
                     }
-                    if (AppState.executionMode == ExecutionMode.DRY_RUN) {
-                        if (Brain.uiBridge != null) Brain.uiBridge.showDryRunPreview(el.cx, el.cy, "[DRY-RUN] Click \"" + Brain.shortLabel(lbl) + "\"");
-                        return "[DRY-RUN] " + act + " [" + el.tag + "] \"" + lbl + "\"";
-                    }
-                    if (AppState.executionMode == ExecutionMode.BACKGROUND && ctype == HumanCursor.ClickType.LEFT) {
-                        if (UiaBridge.invokeElement(el.tag)) {
-                            if (Brain.uiBridge != null) Brain.uiBridge.flashBeforeClick(el.cx, el.cy, LockSource.UIA_OCR, "Invoke \"" + Brain.shortLabel(lbl) + "\"");
-                            if (track != null) {
-                                track.hadClick = true;
-                                track.lastClickLabel = lbl;
-                                track.lastClickX = el.cx;
-                                track.lastClickY = el.cy;
-                            }
-                            brain.log("background INVOKE [" + el.tag + "] \"" + lbl + "\" (zero cursor hijack)");
-                            return "invoke [" + el.tag + "] \"" + lbl + "\"";
+                    if (ctype == HumanCursor.ClickType.LEFT && UiaBridge.invokeElement(el.tag)) {
+                        if (Brain.uiBridge != null) Brain.uiBridge.flashBeforeClick(el.cx, el.cy, LockSource.UIA_OCR, "Invoke \"" + Brain.shortLabel(lbl) + "\"");
+                        if (track != null) {
+                            track.hadClick = true;
+                            track.lastClickLabel = lbl;
+                            track.lastClickX = el.cx;
+                            track.lastClickY = el.cy;
                         }
-                        if (!AppState.allowDriveFallback) {
-                            return "background invoke skipped [" + el.tag + "] (Drive fallback off)";
-                        }
+                        brain.log("UIA INVOKE [" + el.tag + "] \"" + lbl + "\"");
+                        return "invoke [" + el.tag + "] \"" + lbl + "\"";
                     }
                     BufferedImage pBefore = ctype == HumanCursor.ClickType.LEFT ? PrecisionGrounder.capturePatch64(robot, el.cx, el.cy) : null;
                     int[] hBefore = ctype == HumanCursor.ClickType.LEFT ? brain.snapThumb(64, 36) : null;
@@ -802,17 +791,11 @@ public final class ScreenAgent {
                 if (sgv.needsConfirm() && !SafetyGate.requestApproval(brain, sgv.reason, AppState.activeRunEpoch.get())) {
                     throw new CompanionAbort();
                 }
-                if (AppState.executionMode == ExecutionMode.DRY_RUN) {
-                    Rectangle wb = (snap != null && snap.winBounds != null) ? snap.winBounds : Brain.virtualBounds();
-                    if (Brain.uiBridge != null) Brain.uiBridge.showDryRunPreview(wb.x + wb.width / 2, wb.y + wb.height / 2,
-                            "[DRY-RUN] Type \"" + Brain.shortStr(text) + "\"");
-                    return "[DRY-RUN] type \"" + Brain.shortStr(text) + "\"";
-                }
-                if (AppState.executionMode == ExecutionMode.BACKGROUND && !idRaw.isEmpty() && !"-1".equals(idRaw)) {
+                if (!idRaw.isEmpty() && !"-1".equals(idRaw)) {
                     if (UiaBridge.setValueElement(idRaw, text)) {
                         String preview = text.length() > 24 ? text.substring(0, 21) + "..." : text;
                         if (track != null) track.hadNonClickStep = true;
-                        brain.log("background SETVALUE [" + idRaw + "] -> \"" + preview + "\"");
+                        brain.log("UIA SETVALUE [" + idRaw + "] -> \"" + preview + "\"");
                         return "setvalue [" + idRaw + "] \"" + preview + "\"";
                     }
                 }

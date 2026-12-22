@@ -2,7 +2,6 @@ package proton.ui;
 
 import proton.core.*;
 import proton.core.AppState.CompanionAbort;
-import proton.core.AppState.ExecutionMode;
 import proton.core.AppState.LockSource;
 import proton.core.AppState.Prefs;
 import proton.docs.*;
@@ -13,7 +12,6 @@ import proton.automation.HumanCursor.ScreenCoords;
 import proton.automation.RoutineEngine.TriggerMonitor;
 import proton.automation.UiaOcrBridge.ScreenMap;
 import proton.automation.UiaOcrBridge.UiaBridge;
-import proton.live.*;
 import proton.ai.*;
 
 import javax.swing.*;
@@ -50,12 +48,10 @@ public final class TargetRingOverlay {
     static final Color COL_UIA_OCR       = new Color(0x34D399); // Emerald
     static final Color COL_MAGNETIC_SNAP = new Color(0x38BDF8); // Cyan
     static final Color COL_NATIVE_VISION = new Color(0xA855F7); // Violet
-    static final Color COL_DRY_RUN       = new Color(0xF59E0B); // Amber
 
     public static volatile boolean enabled = loadEnabled();
     private static volatile JWindow ringWin;
     private static volatile JWindow tagWin;
-    private static volatile javax.swing.Timer dryRunHideTimer;
     private static volatile LockSource activeSource = LockSource.NATIVE_VISION;
     private static volatile String activeTagText = "";
     private static volatile LockSource lastFlashedSource = null;
@@ -74,7 +70,6 @@ public final class TargetRingOverlay {
     static Color colorFor(LockSource src) {
         if (src == LockSource.UIA_OCR) return COL_UIA_OCR;
         if (src == LockSource.MAGNETIC_SNAP) return COL_MAGNETIC_SNAP;
-        if (src == LockSource.DRY_RUN) return COL_DRY_RUN;
         return COL_NATIVE_VISION;
     }
 
@@ -121,6 +116,7 @@ public final class TargetRingOverlay {
     private static JWindow ensureTagWindowOnEdt() {
         if (tagWin != null) return tagWin;
         JWindow tw = new JWindow((Frame) null);
+        try { tw.setType(Window.Type.UTILITY); } catch (Throwable ignored) {}
         tw.setAlwaysOnTop(true);
         tw.setFocusableWindowState(false);
         try { tw.setAutoRequestFocus(false); } catch (Throwable ignored) {}
@@ -134,10 +130,17 @@ public final class TargetRingOverlay {
                 int w = getWidth(), h = getHeight();
                 Color col = colorFor(activeSource);
                 RoundRectangle2D rr = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, h, h);
-                g2.setColor(new Color(10, 14, 24, 232));
+                g2.setPaint(new GradientPaint(0f, 0.5f, new Color(22, 27, 43, 218),
+                        0f, h - 0.5f, new Color(10, 14, 24, 228)));
                 g2.fill(rr);
-                g2.setColor(Theme.alpha(col, 0.72));
-                g2.setStroke(new BasicStroke(1.1f));
+                Shape prevClip = g2.getClip();
+                g2.setClip(rr);
+                g2.setPaint(new GradientPaint(0f, 0.5f, new Color(255, 255, 255, 24),
+                        0f, h * 0.5f, new Color(255, 255, 255, 0)));
+                g2.fillRect(0, 0, w, h / 2 + 1);
+                g2.setClip(prevClip);
+                g2.setColor(Theme.alpha(col, 0.70));
+                g2.setStroke(new BasicStroke(1.05f));
                 g2.draw(rr);
                 g2.setColor(col);
                 g2.fill(new Ellipse2D.Double(8, (h - 6) / 2.0, 6, 6));
@@ -155,15 +158,23 @@ public final class TargetRingOverlay {
     }
 
     public static void hideImmediate() {
-        try {
-            if (dryRunHideTimer != null) dryRunHideTimer.stop();
-        } catch (Throwable ignored) {}
         Runnable r = () -> {
             if (ringWin != null && ringWin.isVisible()) ringWin.setVisible(false);
             if (tagWin != null && tagWin.isVisible()) tagWin.setVisible(false);
         };
         if (SwingUtilities.isEventDispatchThread()) r.run();
         else SwingUtilities.invokeLater(r);
+    }
+
+    private static String resolveWhisperTag(LockSource src, String actionTag) {
+        String cleanTag = actionTag == null ? "" : actionTag.trim();
+        if (!cleanTag.isEmpty()) {
+            return cleanTag.length() > 44 ? cleanTag.substring(0, 41) + "..." : cleanTag;
+        }
+        if (src == LockSource.NATIVE_VISION) return "Vision click";
+        if (src == LockSource.MAGNETIC_SNAP) return "Snap click";
+        if (src == LockSource.UIA_OCR) return "UIA click";
+        return "";
     }
 
     private static void showOverlayAtOnEdt(int logicalX, int logicalY, LockSource src, String actionTag) {
@@ -173,8 +184,7 @@ public final class TargetRingOverlay {
         if (!w.isVisible()) w.setVisible(true);
         w.repaint();
 
-        String cleanTag = actionTag == null ? "" : actionTag.trim();
-        if (cleanTag.length() > 44) cleanTag = cleanTag.substring(0, 41) + "...";
+        String cleanTag = resolveWhisperTag(src, actionTag);
         activeTagText = cleanTag;
         if (!cleanTag.isEmpty()) {
             JWindow tw = ensureTagWindowOnEdt();
@@ -212,9 +222,10 @@ public final class TargetRingOverlay {
     public static void flashBeforeClick(int logicalX, int logicalY, LockSource source, String actionTag) {
         if (!enabled) return;
         LockSource src = source != null ? source : LockSource.NATIVE_VISION;
+        String resolvedTag = resolveWhisperTag(src, actionTag);
         lastFlashedSource = src;
         lastFlashedPos = new Point(logicalX, logicalY);
-        lastFlashedTag = actionTag == null ? "" : actionTag;
+        lastFlashedTag = resolvedTag;
         if (GraphicsEnvironment.isHeadless()) return;
         try {
             Runnable showR = () -> showOverlayAtOnEdt(logicalX, logicalY, src, actionTag);
@@ -234,20 +245,5 @@ public final class TargetRingOverlay {
         } catch (Throwable ignored) {
             hideImmediate();
         }
-    }
-
-    /** Non-intrusive Amber (#F59E0B) Dry-Run preview with floating action tag (never posts real clicks). */
-    public static void showDryRunPreview(int logicalX, int logicalY, String actionTag) {
-        lastFlashedSource = LockSource.DRY_RUN;
-        lastFlashedPos = new Point(logicalX, logicalY);
-        lastFlashedTag = actionTag == null ? "[DRY-RUN]" : actionTag;
-        if (GraphicsEnvironment.isHeadless()) return;
-        SwingUtilities.invokeLater(() -> {
-            if (dryRunHideTimer != null) dryRunHideTimer.stop();
-            showOverlayAtOnEdt(logicalX, logicalY, LockSource.DRY_RUN, lastFlashedTag);
-            dryRunHideTimer = new javax.swing.Timer(1250, e -> hideImmediate());
-            dryRunHideTimer.setRepeats(false);
-            dryRunHideTimer.start();
-        });
     }
 }

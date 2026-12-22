@@ -2,7 +2,6 @@ package proton.ui;
 
 import proton.core.*;
 import proton.core.AppState.CompanionAbort;
-import proton.core.AppState.ExecutionMode;
 import proton.core.AppState.LockSource;
 import proton.core.AppState.Prefs;
 import proton.docs.*;
@@ -13,7 +12,6 @@ import proton.automation.HumanCursor.ScreenCoords;
 import proton.automation.RoutineEngine.TriggerMonitor;
 import proton.automation.UiaOcrBridge.ScreenMap;
 import proton.automation.UiaOcrBridge.UiaBridge;
-import proton.live.*;
 import proton.ai.*;
 
 import javax.swing.*;
@@ -74,7 +72,6 @@ public final class UiWidgets {
     public static void registerAllBridges() {
         AppState.onLoadLocalConfigHook = LocalAiKit::loadPrefs;
         AppState.isLocalOnlyHook = LocalAiKit::isLocalOnly;
-        AppState.userTakeoverCheckHook = HumanCursor::didUserTakeControl;
         AppState.onPurgeRuntimeHook = UiWidgets::purgeRuntime;
         AppState.jsonBridge = new AppState.JsonBridge() {
             @Override public Object parse(String s) { return Brain.jparse(s); }
@@ -114,8 +111,6 @@ public final class UiWidgets {
                 }
                 return new String[]{proc, title};
             }
-            @Override public boolean isScreenOff() { return ScreenStreamKit.mode == ScreenStreamKit.StreamMode.OFF; }
-            @Override public boolean isStreamAppScoped() { return ScreenStreamKit.mode == ScreenStreamKit.StreamMode.APP_SCOPED; }
             @Override public String prettyProcessName(String proc) { return GlobalHotkeyHook.prettyProcessName(proc); }
             @Override public String shortLabel(String title) { return Brain.shortLabel(title); }
             @Override public Rectangle primaryLogicalBounds() { return ScreenCoords.primaryLogicalBounds(); }
@@ -167,9 +162,6 @@ public final class UiWidgets {
                 ApprovalDialog.show(name, title, desc, risks, code, onApprove, onDeny);
             }
             @Override public void closeApprovalDialog(String name) { ApprovalDialog.close(name); }
-            @Override public void showDryRunPreview(int x, int y, String tag) {
-                TargetRingOverlay.showDryRunPreview(x, y, tag);
-            }
             @Override public void flashBeforeClick(int x, int y, LockSource source, String actionTag) {
                 TargetRingOverlay.flashBeforeClick(x, y, source, actionTag);
             }
@@ -188,13 +180,12 @@ public final class UiWidgets {
             st.missionActive = false;
         }
         try { LineCommandParser.clearAllPending(); } catch (Throwable ignored) {}
+        try { proton.live.ProtonLiveController.onPurgeRuntime(); } catch (Throwable ignored) {}
         try { TargetRingOverlay.hideImmediate(); } catch (Throwable ignored) {}
         try {
             Brain b = activeBrainRef;
             if (b != null) b.stopSpeaking();
         } catch (Throwable ignored) {}
-        try { ProtonLiveEngine.flushPlayback(); } catch (Throwable ignored) {}
-        try { ProtonLiveEngine.cancelActiveWorkers(); } catch (Throwable ignored) {}
     }
 
     public static void showProactiveToast(String title, String detail, String actLabel, int severity, Runnable onAction) {

@@ -21,7 +21,6 @@ import proton.automation.HumanCursor.ScreenCoords;
 import proton.automation.UiaOcrBridge.ScreenMap;
 import proton.automation.UiaOcrBridge.UiaBridge;
 import proton.core.AppState;
-import proton.core.AppState.ExecutionMode;
 import proton.core.AppState.LockSource;
 import proton.core.SafetyGate;
 
@@ -644,7 +643,7 @@ public final class GeminiComputerUseEngine {
                     int[] gpt = groundCuaPoint(b, screenMap, rawCap, args, activeBounds, true, fname);
                     LockSource lockSrc = lockFromFlag(gpt[2]);
                     HumanCursor.MoveResult mv = HumanCursor.moveAndClick(robot, gpt[0], gpt[1], ctype, b::isTaskAborted, lockSrc,
-                            (AppState.executionMode == ExecutionMode.DRY_RUN ? "[DRY-RUN] " : "") + fname);
+                            fname);
                     b.log("cua " + fname + " -> logical=(" + mv.actualX + "," + mv.actualY + ") | lock=" + lockSrc + " | glide=" + mv.glideMs + "ms");
                     if (ctype != HumanCursor.ClickType.MOVE_ONLY) tookScreenshotOrNav = true;
                     break;

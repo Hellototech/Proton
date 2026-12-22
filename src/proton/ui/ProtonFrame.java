@@ -2,7 +2,6 @@ package proton.ui;
 
 import proton.core.*;
 import proton.core.AppState.CompanionAbort;
-import proton.core.AppState.ExecutionMode;
 import proton.core.AppState.LockSource;
 import proton.core.AppState.Prefs;
 import proton.docs.*;
@@ -13,8 +12,8 @@ import proton.automation.HumanCursor.ScreenCoords;
 import proton.automation.RoutineEngine.TriggerMonitor;
 import proton.automation.UiaOcrBridge.ScreenMap;
 import proton.automation.UiaOcrBridge.UiaBridge;
-import proton.live.*;
 import proton.ai.*;
+import proton.live.*;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -425,6 +424,7 @@ public class ProtonFrame extends JFrame {
     private SiriOverlay siri;
     private volatile long lastAwtEscMs = 0L;
     private java.awt.event.AWTEventListener escDoubleTapListener;
+    private final Runnable liveStateListener;
 
     public ProtonFrame() {
         super(AppState.APP_NAME);
@@ -445,7 +445,8 @@ public class ProtonFrame extends JFrame {
         ambient  = new AmbientPanel();
         titleBar = new TitleBar(this);
         rail     = new RailPanel(s, glass);
-        topBar   = new TopBar(s, this::openSettingsAtLocalAi, () -> ProtonLiveEngine.toggle(this));
+        topBar   = new TopBar(s, this::openSettingsAtLocalAi, this::toggleProtonLive);
+        liveStateListener = () -> SwingUtilities.invokeLater(() -> topBar.repaint());
         stage    = new StagePanel(s);
         dock     = new DockPanel(s);
         orb      = stage.orb;
@@ -528,7 +529,7 @@ public class ProtonFrame extends JFrame {
             }
         });
         if (!GraphicsEnvironment.isHeadless() && !"true".equalsIgnoreCase(System.getProperty("proton.disableGlobalHooks"))) {
-            GlobalHotkeyHook.setLiveTriggerHandler(ctx -> SwingUtilities.invokeLater(() -> ProtonLiveEngine.toggle(this)));
+            GlobalHotkeyHook.setLiveHotkeyHandler(() -> SwingUtilities.invokeLater(this::toggleProtonLive));
             GlobalHotkeyHook.start(
                     ctx -> SwingUtilities.invokeLater(() -> toggleQuickSummon(ctx)),
                     () -> SwingUtilities.invokeLater(() -> {
@@ -624,6 +625,8 @@ public class ProtonFrame extends JFrame {
         ticker.setCoalesce(true);
         ticker.start();
 
+        ProtonLiveController.addStateListener(liveStateListener);
+
         if (!brain.hasAnyAi()) {
             showCaption("add API keys or enable Local AI in Settings", 30f, false);
         }
@@ -668,6 +671,7 @@ public class ProtonFrame extends JFrame {
             if (orb != null) orb.invalidatePaints();
             if (siri != null) siri.repaint();
             if (actionPill != null) actionPill.repaint();
+            ProtonLiveController.refreshThemeActive();
             ProtonTray.refreshTheme();
             repaint();
         } catch (Throwable ignored) {}
@@ -1102,13 +1106,12 @@ public class ProtonFrame extends JFrame {
         rp.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
           .put(KeyStroke.getKeyStroke(KeyEvent.VK_SPACE, InputEvent.ALT_DOWN_MASK | InputEvent.SHIFT_DOWN_MASK), "toggleLive");
         rp.getActionMap().put("toggleLive", new AbstractAction() {
-            public void actionPerformed(ActionEvent e) { ProtonLiveEngine.toggle(ProtonFrame.this); }
+            public void actionPerformed(ActionEvent e) { toggleProtonLive(); }
         });
         escDoubleTapListener = ev -> {
             if (ev instanceof KeyEvent ke && ke.getID() == KeyEvent.KEY_PRESSED && ke.getKeyCode() == KeyEvent.VK_ESCAPE) {
                 long now = System.currentTimeMillis();
-                boolean active = s.companionMode || s.thinking || s.missionActive
-                        || ProtonLiveEngine.isRunning() || AppState.driveInputWatchActive;
+                boolean active = s.companionMode || s.thinking || s.missionActive || ProtonLiveController.isActive();
                 if (now - lastAwtEscMs <= 1000L && active) {
                     lastAwtEscMs = 0L;
                     AppState.abortAndPurge("Stopped (Double-Esc)");
@@ -1426,8 +1429,6 @@ public class ProtonFrame extends JFrame {
             try { Toolkit.getDefaultToolkit().removeAWTEventListener(escDoubleTapListener); } catch (Throwable ignored) {}
             escDoubleTapListener = null;
         }
-        try { ProtonLiveEngine.stopActive(); } catch (Throwable ignored) {}
-        try { ProtonLivePill.disposeActive(); } catch (Throwable ignored) {}
         try { TargetRingOverlay.hideImmediate(); } catch (Throwable ignored) {}
         stopWake();
             if (!ProtonTray.minimizeToTray) removeTray();
@@ -1514,11 +1515,20 @@ public class ProtonFrame extends JFrame {
         lastNanos = System.nanoTime();
     }
 
+    void toggleProtonLive() {
+        if (!ProtonLiveController.isActive()) {
+            if (s.micActive) cancelMic(null);
+            if (s.mode == AppMode.VOICE) setAssistantMode();
+            try { brain.stopSpeaking(); } catch (Throwable ignored) {}
+        }
+        ProtonLiveController.toggle(this);
+    }
+
     void ensureTray() {
         ProtonTray.install(
                 this::showFromTray,
                 () -> toggleQuickSummon(GlobalHotkeyHook.getActiveWindowContext()),
-                () -> ProtonLiveEngine.toggle(this),
+                this::toggleProtonLive,
                 this::shutdown);
     }
 
@@ -1604,25 +1614,15 @@ public class ProtonFrame extends JFrame {
     }
 
     void shutdown() {
+        ProtonLiveController.removeStateListener(liveStateListener);
+        try { ProtonLiveController.stopActive(); } catch (Throwable ignored) {}
         if (outsideClickListener != null) {
             try { Toolkit.getDefaultToolkit().removeAWTEventListener(outsideClickListener); } catch (Throwable ignored) {}
             outsideClickListener = null;
         }
-        if (escDoubleTapListener != null) {
-            try { Toolkit.getDefaultToolkit().removeAWTEventListener(escDoubleTapListener); } catch (Throwable ignored) {}
-            escDoubleTapListener = null;
-        }
-        try { ProtonLiveEngine.stopActive(); } catch (Throwable ignored) {}
-        try { ProtonLivePill.disposeActive(); } catch (Throwable ignored) {}
         try { TargetRingOverlay.hideImmediate(); } catch (Throwable ignored) {}
         stopWake();
         removeTray();
-        if (escDoubleTapListener != null) {
-            try { Toolkit.getDefaultToolkit().removeAWTEventListener(escDoubleTapListener); } catch (Throwable ignored) {}
-            escDoubleTapListener = null;
-        }
-        try { ProtonLiveEngine.stopActive(); } catch (Throwable ignored) {}
-        try { ProtonLivePill.disposeActive(); } catch (Throwable ignored) {}
         try { TargetRingOverlay.hideImmediate(); } catch (Throwable ignored) {}
         if (liquidGlass != null) liquidGlass.stopTimers();
         if (ticker != null) ticker.stop();
@@ -1653,6 +1653,8 @@ public class ProtonFrame extends JFrame {
 
     /** Test-only: full teardown without killing the JVM. */
     public void shutdownNoExitForTest() {
+        ProtonLiveController.removeStateListener(liveStateListener);
+        try { ProtonLiveController.stopActive(); } catch (Throwable ignored) {}
         if (outsideClickListener != null) {
             try { Toolkit.getDefaultToolkit().removeAWTEventListener(outsideClickListener); } catch (Throwable ignored) {}
             outsideClickListener = null;
@@ -1661,8 +1663,6 @@ public class ProtonFrame extends JFrame {
             try { Toolkit.getDefaultToolkit().removeAWTEventListener(escDoubleTapListener); } catch (Throwable ignored) {}
             escDoubleTapListener = null;
         }
-        try { ProtonLiveEngine.stopActive(); } catch (Throwable ignored) {}
-        try { ProtonLivePill.disposeActive(); } catch (Throwable ignored) {}
         try { TargetRingOverlay.hideImmediate(); } catch (Throwable ignored) {}
         if (liquidGlass != null) liquidGlass.stopTimers();
         if (ticker != null) ticker.stop();
@@ -2665,13 +2665,14 @@ class TopBar extends JPanel {
         addMouseMotionListener(new MouseMotionAdapter() {
             @Override public void mouseMoved(MouseEvent e) {
                 boolean hl = TopBar.this.onLocalClick != null && localPillR.width > 0 && localPillR.contains(e.getPoint());
-                boolean hv = TopBar.this.onLiveClick != null && livePillR.width > 0 && livePillR.contains(e.getPoint());
-                if (hl != hoverLocalPill || hv != hoverLivePill) {
+                boolean hlv = TopBar.this.onLiveClick != null && livePillR.width > 0 && livePillR.contains(e.getPoint());
+                if (hl != hoverLocalPill || hlv != hoverLivePill) {
                     hoverLocalPill = hl;
-                    hoverLivePill = hv;
-                    setCursor(Cursor.getPredefinedCursor((hl || hv) ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
+                    hoverLivePill = hlv;
+                    setCursor(Cursor.getPredefinedCursor((hl || hlv) ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
                     repaint();
                 }
+                setToolTipText(hlv ? "Toggle PROTON Live (Alt+Shift+Space)" : null);
             }
         });
     }
@@ -2741,33 +2742,47 @@ class TopBar extends JPanel {
             localPillR.setBounds(0, 0, 0, 0);
         }
 
-        if (onLiveClick != null && getWidth() > 260) {
-            boolean liveOn = ProtonLiveEngine.isRunning();
-            String ltxt = liveOn ? "Live \u00B7 ON" : "Live";
-            g2.setFont(Fnt.get(Font.BOLD, 11f));
-            FontMetrics lfm = g2.getFontMetrics();
-            int lph = 22;
-            int lpy = cy - lph / 2;
-            int lpw = 28 + lfm.stringWidth(ltxt);
-            int lpx = getWidth() - lpw - 18;
-            livePillR.setBounds(lpx, lpy, lpw, lph);
-            Color accent = liveOn ? Theme.OK : Theme.ACCENT_INDIGO;
-            RoundRectangle2D lpill = new RoundRectangle2D.Float(lpx + 0.5f, lpy + 0.5f, lpw - 1f, lph - 1f, lph, lph);
-            g2.setColor(Theme.alpha(accent, (liveOn || hoverLivePill) ? 0.20 : 0.10));
-            g2.fill(lpill);
-            g2.setColor(Theme.alpha(accent, (liveOn || hoverLivePill) ? 0.65 : 0.34));
+        if (onLiveClick != null) {
+            boolean liveOn = ProtonLiveController.isActive();
+            LiveContracts.LiveState lState = ProtonLiveController.getState();
+            String liveLbl = liveOn
+                    ? (lState == LiveContracts.LiveState.CONNECTING ? "Live Connecting"
+                    : lState == LiveContracts.LiveState.THINKING ? "Live Thinking"
+                    : lState == LiveContracts.LiveState.ACTING ? "Live Acting"
+                    : lState == LiveContracts.LiveState.AWAITING_APPROVAL ? "Live Approval"
+                    : lState == LiveContracts.LiveState.ERROR ? "Live Error"
+                    : "Live Active")
+                    : "PROTON Live";
+            g2.setFont(Fnt.get(Font.BOLD, 10.5f));
+            FontMetrics lvfm = g2.getFontMetrics();
+            int lvw = 26 + lvfm.stringWidth(liveLbl);
+            int lvh = 22;
+            int lvx = Math.max(tx + 90, getWidth() - lvw - 16);
+            int lvy = cy - lvh / 2;
+            livePillR.setBounds(lvx, lvy, lvw, lvh);
+            RoundRectangle2D lvPill = new RoundRectangle2D.Float(lvx + 0.5f, lvy + 0.5f, lvw - 1f, lvh - 1f, lvh, lvh);
+            if (liveOn) {
+                g2.setColor(hoverLivePill ? Theme.alpha(Theme.ACCENT, 0.28) : Theme.alpha(Theme.ACCENT, 0.18));
+                g2.fill(lvPill);
+                g2.setColor(Theme.alpha(Theme.ACCENT, hoverLivePill ? 0.85 : 0.62));
+            } else {
+                g2.setColor(hoverLivePill ? Theme.ELEVATED : Theme.alpha(Theme.SURFACE, 0.90));
+                g2.fill(lvPill);
+                g2.setColor(hoverLivePill ? Theme.BORDER_HOVER : Theme.BORDER);
+            }
             g2.setStroke(new BasicStroke(1f));
-            g2.draw(lpill);
-            double lp = 0.5 + 0.5 * Math.sin(System.currentTimeMillis() / 320.0);
-            g2.setColor(Theme.alpha(accent, 0.25 + 0.25 * lp));
-            g2.fill(new Ellipse2D.Double(lpx + 7.5, cy - 4.5, 9, 9));
-            g2.setColor(accent);
-            g2.fill(new Ellipse2D.Double(lpx + 9.5, cy - 2.5, 5, 5));
+            g2.draw(lvPill);
+            Color lvDot = liveOn
+                    ? (lState == LiveContracts.LiveState.ERROR ? Theme.ERR : Theme.OK)
+                    : (hoverLivePill ? Theme.ACCENT : Theme.TEXT3);
+            g2.setColor(lvDot);
+            g2.fill(new Ellipse2D.Double(lvx + 8, cy - 3.0, 6, 6));
             g2.setColor(liveOn ? Theme.TEXT : (hoverLivePill ? Theme.TEXT : Theme.TEXT2));
-            g2.drawString(ltxt, lpx + 20, lpy + (lph + lfm.getAscent() - lfm.getDescent()) / 2);
+            g2.drawString(liveLbl, lvx + 18, lvy + (lvh + lvfm.getAscent() - lvfm.getDescent()) / 2);
         } else {
             livePillR.setBounds(0, 0, 0, 0);
         }
+
         g2.dispose();
     }
 }

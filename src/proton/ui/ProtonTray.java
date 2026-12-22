@@ -2,7 +2,6 @@ package proton.ui;
 
 import proton.core.*;
 import proton.core.AppState.CompanionAbort;
-import proton.core.AppState.ExecutionMode;
 import proton.core.AppState.LockSource;
 import proton.core.AppState.Prefs;
 import proton.docs.*;
@@ -13,7 +12,6 @@ import proton.automation.HumanCursor.ScreenCoords;
 import proton.automation.RoutineEngine.TriggerMonitor;
 import proton.automation.UiaOcrBridge.ScreenMap;
 import proton.automation.UiaOcrBridge.UiaBridge;
-import proton.live.*;
 import proton.ai.*;
 
 import javax.swing.*;
@@ -53,6 +51,7 @@ public final class ProtonTray {
 
     private static volatile TrayIcon trayIcon;
     private static volatile MenuItem summonItem;
+    private static volatile MenuItem liveItem;
     private static volatile boolean hookAdded = false;
 
     static Image createTrayIconImage(Theme.AccentPreset preset) {
@@ -122,11 +121,22 @@ public final class ProtonTray {
         return "Quick Summon (" + GlobalHotkeyHook.activeBindingLabel + ")";
     }
 
+    static String liveMenuLabel(boolean running) {
+        return (running ? "Stop PROTON Live" : "Start PROTON Live") + " (Alt+Shift+Space)";
+    }
+
+    public static void setLiveRunning(boolean running) {
+        MenuItem li = liveItem;
+        if (li != null) {
+            try { li.setLabel(liveMenuLabel(running)); } catch (Throwable ignored) {}
+        }
+    }
+
     static synchronized boolean install(Runnable onOpen, Runnable onQuickSummon, Runnable onQuit) {
         return install(onOpen, onQuickSummon, null, onQuit);
     }
 
-    static synchronized boolean install(Runnable onOpen, Runnable onQuickSummon, Runnable onStartLive, Runnable onQuit) {
+    static synchronized boolean install(Runnable onOpen, Runnable onQuickSummon, Runnable onToggleLive, Runnable onQuit) {
         if (trayIcon != null) {
             refreshTheme();
             return true;
@@ -143,22 +153,23 @@ public final class ProtonTray {
             openItem.addActionListener(e -> {
                 if (onOpen != null) SwingUtilities.invokeLater(onOpen);
             });
+            MenuItem lvItem = new MenuItem(liveMenuLabel(proton.live.ProtonLiveController.isActive()));
+            lvItem.addActionListener(e -> {
+                if (onToggleLive != null) SwingUtilities.invokeLater(onToggleLive);
+            });
+            liveItem = lvItem;
             MenuItem qsItem = new MenuItem(quickSummonMenuLabel());
             qsItem.addActionListener(e -> {
                 if (onQuickSummon != null) SwingUtilities.invokeLater(onQuickSummon);
             });
             summonItem = qsItem;
-            MenuItem liveItem = new MenuItem("Start PROTON Live (Alt+Shift+Space)");
-            liveItem.addActionListener(e -> {
-                if (onStartLive != null) SwingUtilities.invokeLater(onStartLive);
-            });
             MenuItem quitItem = new MenuItem("Quit PROTON");
             quitItem.addActionListener(e -> {
                 if (onQuit != null) SwingUtilities.invokeLater(onQuit);
             });
             menu.add(openItem);
+            menu.add(lvItem);
             menu.add(qsItem);
-            menu.add(liveItem);
             menu.addSeparator();
             menu.add(quitItem);
 
@@ -180,6 +191,7 @@ public final class ProtonTray {
         } catch (Throwable ignored) {
             trayIcon = null;
             summonItem = null;
+            liveItem = null;
             return false;
         }
     }
@@ -188,6 +200,7 @@ public final class ProtonTray {
         TrayIcon ti = trayIcon;
         trayIcon = null;
         summonItem = null;
+        liveItem = null;
         if (ti != null) {
             try { SystemTray.getSystemTray().remove(ti); } catch (Throwable ignored) {}
         }

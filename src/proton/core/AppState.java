@@ -21,7 +21,6 @@ import java.util.Properties;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
-import java.util.function.IntPredicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -31,7 +30,7 @@ public final class AppState {
      *  VERSIONING & BRAND IDENTITY (Single Source of Truth)
      * ============================================================ */
     public static final String APP_NAME            = "PROTON AI";
-    public static final String APP_VERSION         = "v1.53.0"; // <-- Change version here
+    public static final String APP_VERSION         = "v1.53.1"; // <-- Change version here
     public static final String VERSION             = APP_VERSION;
     public static final String APP_COMPANY         = "Dev365";
     public static final String APP_COPYRIGHT_SHORT = "\u00A9 2026 " + APP_COMPANY;
@@ -63,7 +62,6 @@ public final class AppState {
     public static volatile Runnable onPurgeRuntimeHook;
     public static volatile Runnable onLoadLocalConfigHook;
     public static volatile BooleanSupplier isLocalOnlyHook;
-    public static volatile IntPredicate userTakeoverCheckHook;
 
     /* ============================================================
      *  SETTINGS STORE (~/.proton-ai.properties)
@@ -123,54 +121,27 @@ public final class AppState {
     }
 
     /* ============================================================
-     *  EXECUTION MODE & RUN EPOCH GUARD
+     *  RUN EPOCH GUARD & AUTOPILOT CONFIG
      * ============================================================ */
-    public enum ExecutionMode {
-        BACKGROUND("Background", "BG"),
-        DRIVE("Drive", "DRIVE"),
-        DRY_RUN("Dry-Run", "DRY");
-
-        public final String label;
-        public final String chip;
-
-        ExecutionMode(String label, String chip) {
-            this.label = label;
-            this.chip = chip;
-        }
-
-        public ExecutionMode next() {
-            if (this == BACKGROUND) return DRIVE;
-            if (this == DRIVE) return DRY_RUN;
-            return BACKGROUND;
-        }
-
-        public static ExecutionMode fromKey(String raw) {
-            if (raw == null) return BACKGROUND;
-            String k = raw.trim().toUpperCase(Locale.ROOT).replace('-', '_').replace(' ', '_');
-            if ("DRIVE".equals(k)) return DRIVE;
-            if ("DRY_RUN".equals(k) || "DRY".equals(k) || "DRYRUN".equals(k)) return DRY_RUN;
-            return BACKGROUND;
-        }
-    }
-
-    public static final String[] LIVE_MODELS = {"models/gemini-4-live", "models/gemini-3.8-live"};
-    public static final String[] LIVE_MODEL_LABELS = {"gemini-4-live (Recommended)", "gemini-3.8-live (Backup)"};
-    public static final String[] FAST_DECISION_MODELS = {"gemini-3.5-flash-lite", "gemini-3.8-flash", "local"};
-    public static final String[] FAST_DECISION_LABELS = {"gemini-3.5-flash-lite (Ultra-Fast)", "gemini-3.8-flash (Balanced)", "Local Model (Offline)"};
+    public static final String[] FAST_DECISION_MODELS = {"gemini-decision-2", "gemini-3.5-flash-lite", "gemini-3.8-flash", "local"};
+    public static final String[] FAST_DECISION_LABELS = {"gemini-decision-2 (Decisions API)", "gemini-3.5-flash-lite (Ultra-Fast)", "gemini-3.8-flash (Balanced)", "Local Model (Offline)"};
     public static final int[] TAKEOVER_PX_OPTIONS = {6, 25};
     public static final String[] TAKEOVER_PX_LABELS = {"6 px (Hair-Trigger)", "25 px (Relaxed)"};
-    public static final String[] SNAP_SENS_LABELS = {"Low", "Medium", "High"};
+    public static final String DEFAULT_LIVE_VOICE_MODEL = "models/gemini-4-live";
+    public static final String[] LIVE_VOICE_MODELS = {"models/gemini-4-live", "models/gemini-live-1", "models/gemini-3.8-live"};
+    public static final String[] LIVE_VOICE_LABELS = {"gemini-4-live (Primary)", "gemini-live-1 (Fallback)", "gemini-3.8-live (Legacy)"};
+    public static final String DEFAULT_GUARD_POLICY = "SAFE";
+    public static final String[] GUARD_POLICY_KEYS = {"SAFE", "YOLO"};
+    public static final String[] GUARD_POLICY_LABELS = {"Safe (Ask on Risk)", "YOLO (Auto-Allow Low Risk)"};
 
     public static final AtomicLong activeRunEpoch = new AtomicLong(1L);
-    public static volatile ExecutionMode executionMode = ExecutionMode.fromKey(Prefs.getString("autopilot.execMode", "BACKGROUND"));
-    public static volatile boolean allowDriveFallback = Prefs.getBool("autopilot.allowDriveFallback", true);
     public static volatile int takeoverThresholdPx = loadTakeoverPx();
-    public static volatile String liveVoiceModel = loadLiveVoiceModel();
     public static volatile String fastDecisionModel = loadFastDecisionModel();
-    public static volatile int snapSensitivity = loadSnapSensitivity();
+    public static volatile String liveVoiceModel = loadLiveVoiceModel();
+    public static volatile String defaultGuardPolicy = loadDefaultGuardPolicy();
+    public static volatile boolean liveShareScreenOnStart = loadLiveShareScreenOnStart();
 
     public static volatile boolean isInjectingKeys = false;
-    public static volatile boolean driveInputWatchActive = false;
     public static volatile Runnable onPurgeListener;
     public static volatile Consumer<String> onStatusFlash;
     public static volatile String lastAbortReason = "";
@@ -189,30 +160,8 @@ public final class AppState {
 
     public static int takeoverIndex() { return takeoverThresholdPx == 25 ? 1 : 0; }
 
-    public static String loadLiveVoiceModel() {
-        String v = Prefs.getString("live.voiceModel", "models/gemini-4-live").trim();
-        for (String m : LIVE_MODELS) if (m.equals(v)) return m;
-        return LIVE_MODELS[0];
-    }
-
-    public static void setLiveVoiceModel(String m) {
-        String chosen = LIVE_MODELS[0];
-        if (m != null) {
-            String t = m.trim();
-            if (!t.startsWith("models/")) t = "models/" + t;
-            for (String ok : LIVE_MODELS) if (ok.equals(t)) { chosen = ok; break; }
-        }
-        liveVoiceModel = chosen;
-        Prefs.setString("live.voiceModel", chosen);
-    }
-
-    public static int liveVoiceModelIndex() {
-        for (int i = 0; i < LIVE_MODELS.length; i++) if (LIVE_MODELS[i].equals(liveVoiceModel)) return i;
-        return 0;
-    }
-
     public static String loadFastDecisionModel() {
-        String v = Prefs.getString("live.fastModel", "gemini-3.5-flash-lite").trim();
+        String v = Prefs.getString("live.fastModel", "gemini-decision-2").trim();
         for (String m : FAST_DECISION_MODELS) if (m.equals(v)) return m;
         return FAST_DECISION_MODELS[0];
     }
@@ -232,23 +181,57 @@ public final class AppState {
         return 0;
     }
 
-    public static int loadSnapSensitivity() {
-        int s = Prefs.getInt("live.snapSensitivity", 1);
-        return Math.max(0, Math.min(2, s));
+    public static String loadLiveVoiceModel() {
+        String raw = Prefs.getString("live.voiceModel", DEFAULT_LIVE_VOICE_MODEL).trim();
+        if (!raw.isEmpty() && !raw.startsWith("models/")) raw = "models/" + raw;
+        for (String m : LIVE_VOICE_MODELS) if (m.equals(raw)) return m;
+        return DEFAULT_LIVE_VOICE_MODEL;
     }
 
-    public static void setSnapSensitivity(int level) {
-        snapSensitivity = Math.max(0, Math.min(2, level));
-        Prefs.setInt("live.snapSensitivity", snapSensitivity);
+    public static void setLiveVoiceModel(String m) {
+        String chosen = DEFAULT_LIVE_VOICE_MODEL;
+        if (m != null) {
+            String t = m.trim();
+            if (!t.isEmpty() && !t.startsWith("models/")) t = "models/" + t;
+            for (String ok : LIVE_VOICE_MODELS) if (ok.equals(t)) { chosen = ok; break; }
+        }
+        liveVoiceModel = chosen;
+        Prefs.setString("live.voiceModel", chosen);
     }
 
-    public static void setExecutionMode(ExecutionMode mode) {
-        executionMode = mode == null ? ExecutionMode.BACKGROUND : mode;
-        Prefs.setString("autopilot.execMode", executionMode.name());
+    public static int liveVoiceModelIndex() {
+        for (int i = 0; i < LIVE_VOICE_MODELS.length; i++) if (LIVE_VOICE_MODELS[i].equals(liveVoiceModel)) return i;
+        return 0;
     }
 
-    public static int executionModeIndex() {
-        return executionMode == ExecutionMode.DRIVE ? 1 : (executionMode == ExecutionMode.DRY_RUN ? 2 : 0);
+    public static String loadDefaultGuardPolicy() {
+        String raw = Prefs.getString("live.guardPolicy", DEFAULT_GUARD_POLICY).trim().toUpperCase(Locale.ROOT);
+        for (String p : GUARD_POLICY_KEYS) if (p.equals(raw)) return p;
+        return DEFAULT_GUARD_POLICY;
+    }
+
+    public static void setDefaultGuardPolicy(String p) {
+        String chosen = DEFAULT_GUARD_POLICY;
+        if (p != null) {
+            String t = p.trim().toUpperCase(Locale.ROOT);
+            for (String ok : GUARD_POLICY_KEYS) if (ok.equals(t)) { chosen = ok; break; }
+        }
+        defaultGuardPolicy = chosen;
+        Prefs.setString("live.guardPolicy", chosen);
+    }
+
+    public static int defaultGuardPolicyIndex() {
+        for (int i = 0; i < GUARD_POLICY_KEYS.length; i++) if (GUARD_POLICY_KEYS[i].equals(defaultGuardPolicy)) return i;
+        return 0;
+    }
+
+    public static boolean loadLiveShareScreenOnStart() {
+        return Prefs.getBool("live.shareScreenOnStart", true);
+    }
+
+    public static void setLiveShareScreenOnStart(boolean on) {
+        liveShareScreenOnStart = on;
+        Prefs.setBool("live.shareScreenOnStart", on);
     }
 
     public static long beginEpoch() {
@@ -277,7 +260,6 @@ public final class AppState {
 
     public static synchronized void abortAndPurge(String reason) {
         long next = activeRunEpoch.incrementAndGet();
-        driveInputWatchActive = false;
         lastAbortReason = (reason == null || reason.trim().isEmpty()) ? "Stopped" : reason.trim();
         try { NetKit.abortAll(); } catch (Throwable ignored) {}
         try { SafetyGate.cancelPendingApproval(); } catch (Throwable ignored) {}
@@ -295,12 +277,6 @@ public final class AppState {
         if (fl != null) {
             try { fl.accept(lastAbortReason); } catch (Throwable ignored) {}
         }
-    }
-
-    public static boolean didUserTakeOver() {
-        if (executionMode != ExecutionMode.DRIVE) return false;
-        IntPredicate hook = userTakeoverCheckHook;
-        return hook != null && hook.test(takeoverThresholdPx);
     }
 
     public static String shortStr(String s) {
@@ -330,7 +306,7 @@ public final class AppState {
         return b.append('"').toString();
     }
 
-    public enum LockSource { UIA_OCR, MAGNETIC_SNAP, NATIVE_VISION, DRY_RUN }
+    public enum LockSource { UIA_OCR, MAGNETIC_SNAP, NATIVE_VISION }
 
     public static class CompanionAbort extends Exception {
         private static final long serialVersionUID = 1L;
@@ -432,14 +408,6 @@ public final class AppState {
             return sb.append(']').toString();
         }
         return quoteJson(val.toString());
-    }
-
-    public static void checkDriveTakeover(long runEpoch) throws CompanionAbort {
-        if (!isEpochCurrent(runEpoch)) throw new CompanionAbort();
-        if (didUserTakeOver()) {
-            abortAndPurge("User takeover");
-            throw new CompanionAbort();
-        }
     }
 
     public static volatile Runnable onReleaseLockHook;

@@ -70,6 +70,11 @@ public class SettingsPanel extends JComponent {
     private boolean hoverWake = false, hoverAuto = false, hoverSummon = false, hoverTargetRing = false;
     private boolean hoverTray = false, hoverStartup = false, hoverQuit = false;
     private boolean hoverAdaptiveMem = false, hoverManageMem = false, hoverCdp = false, hoverRollback = false;
+    private boolean overDoctor = false;
+    private boolean doctorBusy = false;
+    private String doctorSummary = "";
+    private Color doctorSummaryColor = null;
+    private ProtonDoctor.DoctorReport lastDoctorReport = null;
     private boolean hoverLiveShareScreen = false;
     private int hoverSeg = -1;
 
@@ -87,6 +92,7 @@ public class SettingsPanel extends JComponent {
     private final Rectangle liveShareScreenR = new Rectangle();
     private final Rectangle liveShareScreenRowR = new Rectangle();
     private final Rectangle rollbackR = new Rectangle();
+    private final Rectangle doctorR = new Rectangle();
     private final Rectangle closeR = new Rectangle();
     private final Rectangle keysR = new Rectangle();
     private final Rectangle localRefreshR = new Rectangle();
@@ -380,6 +386,10 @@ public class SettingsPanel extends JComponent {
                     if (BootGuard.hasBackup()) BootGuard.rollbackNowAsync();
                     return;
                 }
+                if (doctorR.contains(p)) {
+                    if (!doctorBusy) runDoctorAsync();
+                    return;
+                }
                 if (manageMemR.contains(p)) {
                     Window owner = SwingUtilities.getWindowAncestor(SettingsPanel.this);
                     new MemoryManagerDialog(owner, SettingsPanel.this::repaint).setVisible(true);
@@ -459,11 +469,11 @@ public class SettingsPanel extends JComponent {
                 if (hoverClose || hoverChange || hoverRefreshLocal || hoverUpdate || hoverWake
                         || hoverAuto || hoverSummon || hoverTargetRing
                         || hoverTray || hoverStartup
-                        || hoverAdaptiveMem || hoverManageMem || hoverCdp || hoverRollback || hoverQuit
+                        || hoverAdaptiveMem || hoverManageMem || hoverCdp || hoverRollback || overDoctor || hoverQuit
                         || hoverLiveShareScreen || hoverSeg != -1) {
                     hoverClose = hoverChange = hoverRefreshLocal = hoverUpdate = hoverWake = hoverAuto
                             = hoverSummon = hoverTargetRing = hoverTray = hoverStartup
-                            = hoverAdaptiveMem = hoverManageMem = hoverCdp = hoverRollback = hoverQuit
+                            = hoverAdaptiveMem = hoverManageMem = hoverCdp = hoverRollback = overDoctor = hoverQuit
                             = hoverLiveShareScreen = false;
                     hoverSeg = -1;
                     repaint();
@@ -479,6 +489,7 @@ public class SettingsPanel extends JComponent {
                 boolean hrl = p.y >= 58 && localRefreshR.contains(p);
                 boolean hu = p.y >= 58 && updateR.contains(p);
                 boolean hrb = p.y >= 58 && rollbackR.contains(p);
+                boolean hdoc = p.y >= 58 && doctorR.contains(p);
                 boolean hw = p.y >= 58 && (toggleR.contains(p) || wakeRowR.contains(p));
                 boolean hsm = p.y >= 58 && (summonToggleR.contains(p) || summonRowR.contains(p));
                 boolean htr = p.y >= 58 && (targetRingR.contains(p) || targetRingRowR.contains(p));
@@ -497,18 +508,22 @@ public class SettingsPanel extends JComponent {
                     }
                 }
                 if (hc != hoverClose || hch != hoverChange || hrl != hoverRefreshLocal || hu != hoverUpdate
-                        || hrb != hoverRollback || hw != hoverWake || hsm != hoverSummon || htr != hoverTargetRing
+                        || hrb != hoverRollback || hdoc != overDoctor || hw != hoverWake || hsm != hoverSummon || htr != hoverTargetRing
                         || hmm != hoverManageMem || ham != hoverAdaptiveMem || hcdp != hoverCdp || hlss != hoverLiveShareScreen
                         || ha != hoverAuto || hty != hoverTray || hst != hoverStartup || hqt != hoverQuit
                         || hs != hoverSeg) {
                     hoverClose = hc; hoverChange = hch; hoverRefreshLocal = hrl; hoverUpdate = hu;
-                    hoverRollback = hrb; hoverWake = hw; hoverSummon = hsm; hoverTargetRing = htr;
+                    hoverRollback = hrb; overDoctor = hdoc; hoverWake = hw; hoverSummon = hsm; hoverTargetRing = htr;
                     hoverManageMem = hmm; hoverAdaptiveMem = ham; hoverCdp = hcdp; hoverLiveShareScreen = hlss;
                     hoverAuto = ha; hoverTray = hty; hoverStartup = hst; hoverQuit = hqt; hoverSeg = hs;
                     repaint();
                 }
                 String tip = null;
-                if (p.y >= 58 && rollbackR.contains(p)) {
+                if (p.y >= 58 && doctorR.contains(p)) {
+                    tip = lastDoctorReport != null
+                            ? ("PROTON Doctor: " + ProtonDoctor.summarize(lastDoctorReport) + " (click to re-check)")
+                            : "Diagnose and auto-repair classpath, version drift, commits, config, and GitHub reachability";
+                } else if (p.y >= 58 && rollbackR.contains(p)) {
                     String bv = BootGuard.backupVersion();
                     tip = BootGuard.hasBackup()
                             ? ("Revert live build to " + (bv.isEmpty() ? "last verified backup" : bv))
@@ -1378,7 +1393,7 @@ public class SettingsPanel extends JComponent {
                 uby + (ubh + uf.getAscent() - uf.getDescent()) / 2);
 
         boolean canRollback = BootGuard.hasBackup();
-        int rlw = 96, rlh = 22, rlx = cardX + cardW - 16 - rlw, rly = c4y + 62;
+        int rlw = 76, rlh = 22, rlx = cardX + cardW - 16 - rlw, rly = c4y + 62;
         rollbackR.setBounds(rlx, rly, rlw, rlh);
         RoundRectangle2D rbPill = new RoundRectangle2D.Float(rlx + 0.5f, rly + 0.5f, rlw - 1f, rlh - 1f, rlh, rlh);
         g2.setColor(canRollback ? (hoverRollback ? Theme.BORDER : Theme.SURFACE) : Theme.BG);
@@ -1393,17 +1408,36 @@ public class SettingsPanel extends JComponent {
         g2.drawString(rbLbl, rlx + (rlw - rbfm.stringWidth(rbLbl)) / 2,
                 rly + (rlh + rbfm.getAscent() - rbfm.getDescent()) / 2);
 
+        int docW = 68, docH = 22, docX = rlx - 8 - docW, docY = rly;
+        doctorR.setBounds(docX, docY, docW, docH);
+        RoundRectangle2D docPill = new RoundRectangle2D.Float(docX + 0.5f, docY + 0.5f, docW - 1f, docH - 1f, docH, docH);
+        g2.setColor(doctorBusy ? Theme.BG : (overDoctor ? Theme.BORDER : Theme.SURFACE));
+        g2.fill(docPill);
+        g2.setColor(overDoctor && !doctorBusy ? Theme.ACCENT : Theme.BORDER_HOVER);
+        g2.setStroke(new BasicStroke(1f));
+        g2.draw(docPill);
+        g2.setFont(Fnt.get(Font.BOLD, 10f));
+        g2.setColor(doctorBusy ? Theme.TEXT3 : (overDoctor ? Theme.TEXT : Theme.BTN_SEC_TEXT));
+        FontMetrics docFm = g2.getFontMetrics();
+        String docLbl = doctorBusy ? "Checking" : "Doctor";
+        g2.drawString(docLbl, docX + (docW - docFm.stringWidth(docLbl)) / 2,
+                docY + (docH + docFm.getAscent() - docFm.getDescent()) / 2);
+
         g2.setFont(Fnt.get(Font.PLAIN, 10.5f));
         g2.setColor(Theme.TEXT2);
         g2.drawString("Version: " + AppState.APP_VERSION, cardX + 16, c4y + 58);
 
-        String stText = UpdateKit.state == UpdateKit.IDLE
-                ? ("Ready \u00B7 " + UpdateKit.BRANCH)
-                : UpdateKit.message;
-        Color stColor = UpdateKit.state == UpdateKit.IDLE ? Theme.TEXT3 : UpdateKit.statusColor();
+        String stText = !doctorSummary.isEmpty()
+                ? doctorSummary
+                : (UpdateKit.state == UpdateKit.IDLE
+                    ? ("Ready \u00B7 " + UpdateKit.BRANCH)
+                    : UpdateKit.message);
+        Color stColor = !doctorSummary.isEmpty() && doctorSummaryColor != null
+                ? doctorSummaryColor
+                : (UpdateKit.state == UpdateKit.IDLE ? Theme.TEXT3 : UpdateKit.statusColor());
         g2.setFont(Fnt.get(Font.PLAIN, 10f));
         g2.setColor(stColor);
-        String[] lines = wrap(g2, stText, cardW - 32 - ubw - 10, 2);
+        String[] lines = wrap(g2, stText, docX - (cardX + 16) - 8, 2);
         int ly = c4y + 73;
         for (String line : lines) {
             g2.drawString(line, cardX + 16, ly);
@@ -1494,6 +1528,37 @@ public class SettingsPanel extends JComponent {
         }
 
         g2.dispose();
+    }
+
+    private void runDoctorAsync() {
+        doctorBusy = true;
+        doctorSummary = "Doctor: running 6 health checks\u2026";
+        doctorSummaryColor = Theme.TEXT2;
+        repaint();
+        Thread t = new Thread(() -> {
+            ProtonDoctor.DoctorReport report = ProtonDoctor.diagnoseAndRepair(true, true);
+            SwingUtilities.invokeLater(() -> {
+                doctorBusy = false;
+                lastDoctorReport = report;
+                doctorSummary = ProtonDoctor.summarize(report);
+                boolean hasFail = false, hasWarnOrFixed = false;
+                for (ProtonDoctor.CheckItem item : report.items()) {
+                    if (item.status() == ProtonDoctor.CheckStatus.FAIL) hasFail = true;
+                    else if (item.status() != ProtonDoctor.CheckStatus.OK) hasWarnOrFixed = true;
+                }
+                doctorSummaryColor = hasFail ? new Color(0xFCA5A5)
+                        : (hasWarnOrFixed ? new Color(0xFCD34D) : new Color(0x3DDC97));
+                repaint();
+                Window owner = SwingUtilities.getWindowAncestor(SettingsPanel.this);
+                new DoctorReportDialog(owner, report, next -> {
+                    lastDoctorReport = next;
+                    doctorSummary = ProtonDoctor.summarize(next);
+                    repaint();
+                }).setVisible(true);
+            });
+        }, "proton-doctor-ui");
+        t.setDaemon(true);
+        t.start();
     }
 }
 
@@ -1695,6 +1760,143 @@ final class MemoryManagerDialog extends JDialog {
         b.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
         b.setBorder(new EmptyBorder(5, 10, 5, 10));
         b.addActionListener(e -> onClick.run());
+        return b;
+    }
+}
+
+final class DoctorReportDialog extends JDialog {
+    private final JPanel listBox = new JPanel();
+    private final JLabel summaryLbl = new JLabel();
+    private final JButton restartBtn = new JButton("Restart Now");
+    private final java.util.function.Consumer<ProtonDoctor.DoctorReport> onUpdate;
+
+    DoctorReportDialog(Window owner, ProtonDoctor.DoctorReport initial,
+                       java.util.function.Consumer<ProtonDoctor.DoctorReport> onUpdate) {
+        super(owner, "PROTON Doctor", Dialog.ModalityType.APPLICATION_MODAL);
+        this.onUpdate = onUpdate;
+        setSize(540, 390);
+        setLocationRelativeTo(owner);
+
+        JPanel root = new JPanel(new BorderLayout(0, 10));
+        root.setBackground(Theme.BG);
+        root.setBorder(new EmptyBorder(16, 16, 14, 16));
+
+        JPanel top = new JPanel(new BorderLayout(8, 2));
+        top.setOpaque(false);
+        JLabel title = new JLabel("PROTON Doctor");
+        title.setFont(Fnt.get(Font.BOLD, 15f));
+        title.setForeground(Theme.TEXT);
+        summaryLbl.setFont(Fnt.get(Font.PLAIN, 11.5f));
+        summaryLbl.setForeground(Theme.TEXT2);
+        top.add(title, BorderLayout.NORTH);
+        top.add(summaryLbl, BorderLayout.SOUTH);
+        root.add(top, BorderLayout.NORTH);
+
+        listBox.setLayout(new BoxLayout(listBox, BoxLayout.Y_AXIS));
+        listBox.setBackground(Theme.SURFACE);
+        JScrollPane sp = new JScrollPane(listBox);
+        sp.setBorder(BorderFactory.createLineBorder(Theme.BORDER, 1));
+        sp.getViewport().setBackground(Theme.SURFACE);
+        sp.setVerticalScrollBarPolicy(ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED);
+        root.add(sp, BorderLayout.CENTER);
+
+        JPanel foot = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        foot.setOpaque(false);
+
+        JButton recompileBtn = styleBtn("Recompile & Repair", Theme.ELEVATED, Theme.TEXT);
+        recompileBtn.addActionListener(e -> {
+            recompileBtn.setEnabled(false);
+            summaryLbl.setText("Recompiling local src/ into out/ and classes/...");
+            Thread t = new Thread(() -> {
+                ProtonDoctor.DoctorReport rep = ProtonDoctor.forceRecompileLocalSource();
+                SwingUtilities.invokeLater(() -> {
+                    recompileBtn.setEnabled(true);
+                    renderReport(rep);
+                    if (this.onUpdate != null) this.onUpdate.accept(rep);
+                });
+            }, "proton-doctor-recompile");
+            t.setDaemon(true);
+            t.start();
+        });
+
+        restartBtn.setFocusPainted(false);
+        restartBtn.setBorderPainted(false);
+        restartBtn.setBackground(Theme.ACCENT);
+        restartBtn.setForeground(Theme.CTA_TEXT);
+        restartBtn.setFont(Fnt.get(Font.BOLD, 11f));
+        restartBtn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        restartBtn.setBorder(new EmptyBorder(6, 12, 6, 12));
+        restartBtn.addActionListener(e -> {
+            dispose();
+            Runnable r = BootGuard.onRestartApp;
+            if (r != null) r.run();
+        });
+
+        JButton closeBtn = styleBtn("Close", Theme.ELEVATED, Theme.TEXT2);
+        closeBtn.addActionListener(e -> dispose());
+
+        foot.add(recompileBtn);
+        foot.add(restartBtn);
+        foot.add(closeBtn);
+        root.add(foot, BorderLayout.SOUTH);
+
+        setContentPane(root);
+        renderReport(initial);
+    }
+
+    private void renderReport(ProtonDoctor.DoctorReport report) {
+        summaryLbl.setText(ProtonDoctor.summarize(report));
+        restartBtn.setVisible(report != null && report.restartRecommended());
+        listBox.removeAll();
+        if (report != null) {
+            for (ProtonDoctor.CheckItem item : report.items()) {
+                JPanel row = new JPanel(new BorderLayout(10, 2));
+                row.setOpaque(false);
+                row.setBorder(BorderFactory.createCompoundBorder(
+                        BorderFactory.createMatteBorder(0, 0, 1, 0, Theme.BORDER),
+                        new EmptyBorder(8, 10, 8, 10)));
+                row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 54));
+
+                Color badgeFg = switch (item.status()) {
+                    case OK -> new Color(0x3DDC97);
+                    case FIXED -> new Color(0x38BDF8);
+                    case WARN -> new Color(0xFCD34D);
+                    case FAIL -> new Color(0xFCA5A5);
+                };
+                JLabel badge = new JLabel("[" + item.status().name() + "]");
+                badge.setFont(Fnt.get(Font.BOLD, 10.5f));
+                badge.setForeground(badgeFg);
+                badge.setPreferredSize(new Dimension(56, 20));
+
+                JPanel textCol = new JPanel(new BorderLayout(0, 2));
+                textCol.setOpaque(false);
+                JLabel nameLbl = new JLabel(item.name());
+                nameLbl.setFont(Fnt.get(Font.BOLD, 11.5f));
+                nameLbl.setForeground(Theme.TEXT);
+                JLabel detailLbl = new JLabel(item.detail());
+                detailLbl.setFont(Fnt.get(Font.PLAIN, 10.5f));
+                detailLbl.setForeground(Theme.TEXT2);
+                textCol.add(nameLbl, BorderLayout.NORTH);
+                textCol.add(detailLbl, BorderLayout.SOUTH);
+
+                row.add(badge, BorderLayout.WEST);
+                row.add(textCol, BorderLayout.CENTER);
+                listBox.add(row);
+            }
+        }
+        listBox.revalidate();
+        listBox.repaint();
+    }
+
+    private static JButton styleBtn(String text, Color bg, Color fg) {
+        JButton b = new JButton(text);
+        b.setFocusPainted(false);
+        b.setBorderPainted(false);
+        b.setBackground(bg);
+        b.setForeground(fg);
+        b.setFont(Fnt.get(Font.BOLD, 11f));
+        b.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        b.setBorder(new EmptyBorder(6, 12, 6, 12));
         return b;
     }
 }

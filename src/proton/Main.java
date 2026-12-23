@@ -8,6 +8,7 @@ package proton;
 
 import proton.core.AppState;
 import proton.core.BootGuard;
+import proton.core.ProtonDoctor;
 import proton.core.UpdateKit;
 import proton.ui.ProtonFrame;
 import proton.ui.UiWidgets;
@@ -91,6 +92,7 @@ public class Main {
             showWithFade(frame);
         }
         BootGuard.markHealthy();
+        ProtonDoctor.runSilentStartupCheck();
         String healedTo = BootGuard.consumeHealedNotice();
         if (healedTo != null && !healedTo.isEmpty()) {
             UiWidgets.showProactiveToast(

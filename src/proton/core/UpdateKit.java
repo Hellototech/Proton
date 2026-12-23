@@ -147,6 +147,10 @@ public final class UpdateKit {
     }
 
     private static void runCheck(boolean manual) throws Exception {
+        // Fast local parity + commit-marker sanity so shadowed folders or stale markers never block updates
+        ProtonDoctor.checkClasspathParity(true);
+        ProtonDoctor.checkCommitMarkers(true);
+
         set(CHECKING, "Checking GitHub for new commits\u2026");
         Commit c = fetchLatest();
         File appRoot = appDir();
@@ -255,9 +259,11 @@ public final class UpdateKit {
             // Record pending commit ONLY; BootGuard.confirmHealthyNow() promotes it to installed_commit.txt after 8s clean uptime
             writeCommitFileAtomic(pendingCommitFile(), sha);
             BootGuard.markPendingVerify(AppState.APP_VERSION, nextVer);
+            ProtonDoctor.CheckItem parityAfter = ProtonDoctor.checkClasspathParity(true);
             System.out.println("[proton] update staged: " + AppState.APP_VERSION + " -> " + nextVer
                     + " (" + sha7 + ") out=" + liveOut.getAbsolutePath()
-                    + (mirrorClasses ? (" classes=" + liveClasses.getAbsolutePath()) : ""));
+                    + (mirrorClasses ? (" classes=" + liveClasses.getAbsolutePath()) : "")
+                    + " parity=" + parityAfter.status());
 
             BootGuard.MemoryToastCallback mt = onMemoryToast;
             if (restartWhenDone) {

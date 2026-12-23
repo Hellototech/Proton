@@ -30,7 +30,7 @@ public final class AppState {
      *  VERSIONING & BRAND IDENTITY (Single Source of Truth)
      * ============================================================ */
     public static final String APP_NAME            = "PROTON AI";
-    public static final String APP_VERSION         = "v1.53.1"; // <-- Change version here
+    public static final String APP_VERSION         = "v1.53.2"; // <-- Change version here
     public static final String VERSION             = APP_VERSION;
     public static final String APP_COMPANY         = "Dev365";
     public static final String APP_COPYRIGHT_SHORT = "\u00A9 2026 " + APP_COMPANY;
